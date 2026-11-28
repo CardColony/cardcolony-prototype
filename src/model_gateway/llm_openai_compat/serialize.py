@@ -151,7 +151,12 @@ def serialize_request(options: GenerateOptions, defaults: Optional[RequestDefaul
         if tools:
             body["tools"] = tools
     # Fallback 可能携带首选路由的采样设置。Kimi Coding 的采样参数固定。
-    if options.temperature is not None and defaults.vendor != "kimi":
+    # [2026-11-26] OpenAI 官方 GPT-6 系（及 o1/o3/o4/codex 推理族）拒收 temperature
+    # （"Only the default (1) value is supported"）——与 llm_siwc/adapter.py 同款判据，
+    # 该族不传采样温度，否则 400 重试 3 次白烧额度。
+    _wire_model = str(body.get("model") or "").lower()
+    _no_temperature = _wire_model.startswith(("gpt-6", "o1", "o3", "o4", "codex"))
+    if options.temperature is not None and defaults.vendor != "kimi" and not _no_temperature:
         body["temperature"] = options.temperature
     if options.max_tokens is not None:
         body["max_tokens"] = options.max_tokens

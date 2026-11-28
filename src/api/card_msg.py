@@ -176,6 +176,21 @@ def make_msg_id(from_card: str) -> str:
 # ---------------------------------------------------------------------------
 
 CONTEXT_HEAD = "卡间消息："
+_COMPLETION_PREVIEW_CHARS = 12000
+
+
+def project_completion_receipt(body: str, *, msg_type: str, msg_id: str,
+                               from_card: str) -> str:
+    """Let the model see the start and finish of a long archived completion receipt."""
+    if (msg_type not in ("worker_done", "coder_done") or not msg_id
+            or len(body) <= _COMPLETION_PREVIEW_CHARS):
+        return body
+    notice = (f"\n\n[完工回执预览，来自 {from_card}。中间内容已省略；"
+              f"完整原文见本卡会话中的消息 {msg_id}。]\n\n")
+    remaining = _COMPLETION_PREVIEW_CHARS - len(notice)
+    head = remaining // 4
+    tail = remaining - head
+    return body[:head] + notice + body[-tail:]
 
 
 def render_for_context(content: str) -> str:
@@ -186,9 +201,12 @@ def render_for_context(content: str) -> str:
     """
     if not isinstance(content, str) or not content:
         return content if isinstance(content, str) else ""
-    if parse_header(content) is None:
+    header = parse_header(content)
+    if header is None:
         return content
-    body = strip_header(content)
+    body = project_completion_receipt(
+        strip_header(content), msg_type=header["type"],
+        msg_id=header["id"], from_card=header["from"])
     return f"{CONTEXT_HEAD}\n{body}" if body else CONTEXT_HEAD
 
 

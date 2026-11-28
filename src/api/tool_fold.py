@@ -17,10 +17,9 @@ prior messages 列表，提供三类 append 口（普通块 / 工具轮开轮 / 
 
 [2026-11-02 · card_021 实案] 「工具结果只在当前轮展示」不等于「当前轮无顶」：
 重读循环把同一 8 万 token 的块×12 轮压上 1M 模型窗口。``wire_messages()``
-因此在投影侧加了四道纯机械闸——单条硬顶 / 同回合去重 / 旧轮截头 /
-累计预算（详 `wire_messages` docstring）。这是**体积边界**，不是折叠：
-不发明【结论】/【依据】式标记、不改条数与配对、不写回原列表，
-提示语全走 `[...]` 说明文本（与 tool_error 同通道）。
+因此在投影侧控制单条与累计体积，并在长回合优先保留最近的工具轮。
+较早、已落盘且配对完整的只读轮可在超额时成组移出请求。
+投影不写回原列表；提示语走 `[...]` 说明文本（与 tool_error 同通道）。
 
 - append 面：首轮用户原文固化与抢救回注走 append_plain（非轮）；
   assistant＋tool 结果走 begin_round／append_tool_result（成轮）。
@@ -37,6 +36,9 @@ import re
 from typing import Any
 
 logger = logging.getLogger("api.tool_fold")
+
+_RECENT_TOOL_ROUNDS = 5
+_TOOL_TURN_MAX_BYTES = 1024 * 1024
 
 
 # [2026-11-02 · card_021 实案] 回合内 wire 顶——折叠移除后 wire 零收口：
@@ -360,7 +362,8 @@ class ToolTurnSlot:
     """
 
     def __init__(self, messages: list[dict[str, Any]], *,
-                 evidence_wire: bool = False):
+                 evidence_wire: bool = False,
+                 readonly_tools: frozenset[str] = frozenset()):
         self._messages = messages
         # 每轮：{"assistant_idx", "tool_idxs"}——只记结构，不再承担任何折叠状态。
         self._rounds: list[dict[str, Any]] = []
@@ -371,6 +374,8 @@ class ToolTurnSlot:
         #: msg_idx → 结构化证据元数据（tool/args/data/prefix/suffix）。
         #: 内部字段留在宿主——绝不写进 msg 字典。
         self._evidence: dict[int, dict[str, Any]] = {}
+        self._readonly_tools = readonly_tools - {"wait", "memory_expand"}
+        self._wire_sizes: dict[int, int] = {}
 
     # ------------------------------------------------------------------
     # append 面
@@ -381,7 +386,7 @@ class ToolTurnSlot:
 
     def begin_round(self, assistant_msg: dict[str, Any]) -> None:
         """开新轮：含工具调用的 assistant 消息（结构由调用方按原样构造）。"""
-        r = {"assistant_idx": len(self._messages), "tool_idxs": []}
+        r = {"assistant_idx": len(self._messages), "tool_idxs": [], "recorded": False}
         self._rounds.append(r)
         self._open = r
         self._messages.append(assistant_msg)
@@ -398,12 +403,94 @@ class ToolTurnSlot:
         if evidence:
             self._evidence[idx] = evidence
 
+    def mark_recorded(self) -> None:
+        """Allow the current round to leave the request after its archive write."""
+        if self._open is not None:
+            self._open["recorded"] = True
+
     # ------------------------------------------------------------------
     # 装配面
     # ------------------------------------------------------------------
     @property
     def round_count(self) -> int:
         return len(self._rounds)
+
+    def _retire_read_rounds(
+        self, out: list[dict[str, Any]], tool_pos: list[tuple[int, int]],
+        recent_start: int, budget: int,
+    ) -> tuple[set[int], int | None, int]:
+        """Under pressure, omit old, completed read-only groups from the request."""
+        if not self._readonly_tools or recent_start <= tool_pos[0][0]:
+            return set(), None, 0
+
+        def wire_size(idx: int) -> int:
+            unchanged = out[idx] is self._messages[idx]
+            if unchanged and idx in self._wire_sizes:
+                return self._wire_sizes[idx]
+            size = len(json.dumps(out[idx], ensure_ascii=False).encode("utf-8")) + 2
+            if unchanged:
+                self._wire_sizes[idx] = size
+            return size
+
+        results_by_round: dict[int, list[int]] = {}
+        for round_idx, idx in tool_pos:
+            results_by_round.setdefault(round_idx, []).append(idx)
+        sizes = {
+            round_idx: sum(wire_size(idx) for idx in indices)
+            + wire_size(self._rounds[round_idx]["assistant_idx"])
+            for round_idx, indices in results_by_round.items()
+        }
+        total_bytes = sum(sizes.values())
+        total_chars = sum(len(str(out[idx].get("content") or "")) for _, idx in tool_pos)
+        removed: set[int] = set()
+        notice_at = None
+        retired = 0
+        for round_idx, indices in results_by_round.items():
+            if round_idx >= recent_start:
+                break
+            if total_bytes <= _TOOL_TURN_MAX_BYTES and total_chars <= budget:
+                break
+            round_slot = self._rounds[round_idx]
+            if not round_slot.get("recorded"):
+                continue
+            assistant_idx = round_slot["assistant_idx"]
+            assistant = out[assistant_idx]
+            # Preserve provider replay metadata, host evidence, and malformed/unpaired
+            # groups. Their semantics cannot be recovered from a plain assistant message.
+            if (assistant.get("role") != "assistant"
+                    or set(assistant) - {"role", "content", "tool_calls"}
+                    or not isinstance(assistant.get("content"), (str, type(None)))):
+                continue
+            calls = assistant.get("tool_calls") or []
+            ids = [call.get("id") for call in calls]
+            if (len(ids) != len(indices)
+                    or not all(isinstance(cid, str) and cid for cid in ids)
+                    or len(set(ids)) != len(ids)
+                    or any(idx <= assistant_idx for idx in indices)
+                    or set(ids) != {out[idx].get("tool_call_id") for idx in indices}
+                    or any((call.get("function") or {}).get("name")
+                           not in self._readonly_tools for call in calls)):
+                continue
+            if any((self._evidence.get(idx) or {}).get("prefix")
+                   or (self._evidence.get(idx) or {}).get("suffix")
+                   or "〔任务证据〕" in str(self._messages[idx].get("content") or "")
+                   or str(self._messages[idx].get("content") or "").startswith("[系统提示]")
+                   for idx in indices):
+                continue
+
+            total_chars -= sum(len(str(out[idx].get("content") or "")) for idx in indices)
+            total_bytes -= sizes[round_idx]
+            removed.update(indices)
+            prose = assistant.get("content")
+            if prose:
+                out[assistant_idx] = {"role": "assistant", "content": prose}
+                total_bytes += wire_size(assistant_idx)
+            else:
+                removed.add(assistant_idx)
+            if notice_at is None:
+                notice_at = assistant_idx
+            retired += 1
+        return removed, notice_at, retired
 
     async def wire_messages(self) -> list[dict[str, Any]]:
         """装配：**无触发时恒返回原列表对象本身**；触发上限时返回投影副本。
@@ -414,12 +501,13 @@ class ToolTurnSlot:
 
         [2026-11-02 · card_021 实案] 但「只在当前轮展示」≠「当前轮无顶」——
         同一工具结果每轮全量驻留，重读循环把 8 万 token 的块×12 轮压上
-        1M 窗口。三道机械闸（仅工具结果内容、仅投影；原列表与配对不动）：
+        1M 窗口。以下裁剪仅发生在投影副本，原列表不变：
           ① 去重——同回合逐字节相同的大结果只留**最新一份**，旧的出现位换
              成一行指引（小结果不去重，提示比原文还长）；
           ② 单条硬顶——任何一条超过 WIRE_RESULT_MAX_CHARS 截头；
-          ③ 累计预算——WIRE_BUDGET_CHARS 超了才动旧轮：先截头、仍超再从
-             最早开始整段省略、还超压最新轮。**不过线则完全零加工**
+          ③ 累计预算——优先保留近五跳。超额时较早的完整只读调用与结果可以
+             成组移出，再按从旧到新处理余下的正文，最近一跳最后裁剪。
+             **不过线则完全零加工**
              （恒返回原列表对象——2026-10-31 裁定的 T6 判据原样成立）。
         提示语走 ``[...]`` 纯说明文本（与 tool_error 同通道），**绝不引入**
         任何调用形态标记——裁定删的是诱发假调用的标记，不是体积边界。
@@ -436,6 +524,8 @@ class ToolTurnSlot:
             return msgs
 
         last_round = tool_pos[-1][0]
+        rounds_with_results = list(dict.fromkeys(r_i for r_i, _ in tool_pos))
+        recent_start = rounds_with_results[max(0, len(rounds_with_results) - _RECENT_TOOL_ROUNDS)]
         out: list[dict[str, Any]] = list(msgs)
         changed = 0
         ev_wire = self._evidence_wire
@@ -490,6 +580,7 @@ class ToolTurnSlot:
                 out[idx] = {**msgs[idx], "content": _wire_note(
                     f"本轮工具结果与下文 {keep_id} 完全相同"
                     f"（{len(content)} 字符），不再重复展示")}
+                refs[idx] = keep_idx
                 changed += 1
 
         # ② 单条硬顶（任何轮——单条怪物本身就够撞窗）。
@@ -528,6 +619,10 @@ class ToolTurnSlot:
         #    [返修] 提成 _settle：④引用降级会**放大**总量（实测定额附近
         #    +12 字符），最终出站前必须再结一次。
         budget = _wire_budget()
+        removed, notice_at, retired = self._retire_read_rounds(
+            out, tool_pos, recent_start, budget)
+        if removed:
+            tool_pos = [(r_i, idx) for r_i, idx in tool_pos if idx not in removed]
         settled_touched: set[int] = set()   # 历次 _settle 已改写过的位置
 
         def _settle() -> int:
@@ -545,68 +640,73 @@ class ToolTurnSlot:
                         for _, i in tool_pos)
             if total <= budget:
                 return total
-            for r_i, idx in tool_pos:
-                if total <= budget or r_i == last_round \
-                        or idx in settled_touched:
-                    continue
-                m = out[idx]
-                content = str(m.get("content") or "")
-                if len(content) > old_cap:
-                    ev = self._evidence.get(idx) if ev_wire else None
-                    proj = (_project_evidence(ev or {}, old_cap)
-                            if ev_wire else None)
-                    if proj is not None and len(proj) < len(content):
-                        m2 = {**msgs[idx], "content": proj}
-                    elif ev is not None:
-                        m2 = {**msgs[idx], "content": _flat_cap(
-                            content, old_cap, ev,
-                            f"本轮较早的工具结果共 {len(content)} 字符，"
-                            f"仅保留前 {old_cap}；需要原文请重新调用该工具")}
-                    else:
-                        m2 = {**msgs[idx], "content": (
-                            content[:old_cap] + _wire_note(
-                                f"本轮较早的工具结果共 {len(content)} 字符，"
-                                f"仅保留前 {old_cap}；需要原文请重新调用该工具"))}
-                    out[idx] = m2
-                    done.add(idx)
-                    total -= len(content) - len(str(m2["content"]))
-                    changed += 1
-            if total > budget:
-                for r_i, idx in tool_pos:
-                    if total <= budget or r_i == last_round \
+            older_results = [idx for r_i, idx in tool_pos if r_i < recent_start]
+            recent_results = [idx for r_i, idx in tool_pos if recent_start <= r_i < last_round]
+            for indices in (older_results, recent_results):
+                for idx in indices:
+                    if total <= budget \
                             or idx in settled_touched:
                         continue
-                    content = str(out[idx].get("content") or "")
-                    ev = self._evidence.get(idx) if ev_wire else None
-                    d = ev.get("data") if ev else None
-                    if isinstance(d, dict) and str(
-                            ev.get("tool") or "") == "read_file":
-                        _s, _e = (str(d.get("read_lines")
-                                     or "1-1").split("-", 1) + ["1"])[:2]
-                        note = _wire_note(
-                            f"本轮较早的读取原文已省略（{d.get('path')} 行段 "
-                            f"{d.get('read_lines')}，tool_call_id="
-                            f"{out[idx].get('tool_call_id')}）；"
-                            f"read_file(path, {_s}, {_e}) 可回读")
-                    elif isinstance(d, dict) and str(
-                            ev.get("tool") or "") == "search_files":
-                        note = _wire_note(
-                            f"本轮较早的检索结果已省略（{d.get('scope')} 内 "
-                            f"{len(d.get('hits') or [])} 条命中，tool_call_id="
-                            f"{out[idx].get('tool_call_id')}）；"
-                            f"search_files 原参数重查可复核")
-                    else:
-                        note = _wire_note(
-                            f"本轮较早的工具结果已省略（原 {len(content)} 字符，"
-                            f"tool_call_id={out[idx].get('tool_call_id')}）；"
-                            "需要内容请重新调用该工具")
-                    # [返修] 宿主标记（抢救纠正/任务证据 rc:）随省略位保留
-                    note = (str((ev or {}).get("prefix") or "") + note
-                            + str((ev or {}).get("suffix") or ""))
-                    out[idx] = {**msgs[idx], "content": note}
-                    done.add(idx)
-                    total -= len(content) - len(note)
-                    changed += 1
+                    m = out[idx]
+                    content = str(m.get("content") or "")
+                    if len(content) > old_cap and idx not in refs:
+                        ev = self._evidence.get(idx) if ev_wire else None
+                        proj = (_project_evidence(ev or {}, old_cap)
+                                if ev_wire else None)
+                        if proj is not None and len(proj) < len(content):
+                            m2 = {**msgs[idx], "content": proj}
+                        elif ev is not None:
+                            m2 = {**msgs[idx], "content": _flat_cap(
+                                content, old_cap, ev,
+                                f"本轮较早的工具结果共 {len(content)} 字符，"
+                                f"仅保留前 {old_cap}；完整回执见原会话")}
+                        else:
+                            m2 = {**msgs[idx], "content": (
+                                content[:old_cap] + _wire_note(
+                                    f"本轮较早的工具结果共 {len(content)} 字符，"
+                                    f"仅保留前 {old_cap}；完整回执见原会话"))}
+                        out[idx] = m2
+                        done.add(idx)
+                        total -= len(content) - len(str(m2["content"]))
+                        changed += 1
+                if total > budget:
+                    for idx in indices:
+                        if total <= budget \
+                                or idx in settled_touched:
+                            continue
+                        content = str(out[idx].get("content") or "")
+                        ev = self._evidence.get(idx) if ev_wire else None
+                        d = ev.get("data") if ev else None
+                        if isinstance(d, dict) and str(
+                                ev.get("tool") or "") == "read_file":
+                            _s, _e = (str(d.get("read_lines")
+                                         or "1-1").split("-", 1) + ["1"])[:2]
+                            note = _wire_note(
+                                f"本轮较早的读取原文已省略（{d.get('path')} 行段 "
+                                f"{d.get('read_lines')}，tool_call_id="
+                                f"{out[idx].get('tool_call_id')}）；"
+                                f"read_file(path, {_s}, {_e}) 可回读")
+                        elif isinstance(d, dict) and str(
+                                ev.get("tool") or "") == "search_files":
+                            note = _wire_note(
+                                f"本轮较早的检索结果已省略（{d.get('scope')} 内 "
+                                f"{len(d.get('hits') or [])} 条命中，tool_call_id="
+                                f"{out[idx].get('tool_call_id')}）；"
+                                f"search_files 原参数重查可复核")
+                        else:
+                            note = _wire_note(
+                                f"本轮较早的工具结果已省略（原 {len(content)} 字符，"
+                                f"tool_call_id={out[idx].get('tool_call_id')}）；"
+                                "完整回执见原会话")
+                        # [返修] 宿主标记（抢救纠正/任务证据 rc:）随省略位保留
+                        note = (str((ev or {}).get("prefix") or "") + note
+                                + str((ev or {}).get("suffix") or ""))
+                        if len(note) >= len(content):
+                            continue
+                        out[idx] = {**msgs[idx], "content": note}
+                        done.add(idx)
+                        total -= len(content) - len(note)
+                        changed += 1
             if total > budget:
                 for r_i, idx in reversed(tool_pos):
                     if total <= budget or r_i != last_round \
@@ -633,7 +733,7 @@ class ToolTurnSlot:
                             content[:old_cap] + _wire_note(
                                 f"结果共 {len(content)} 字符，本轮 wire 已超预算，"
                                 f"仅展示前 {old_cap}；需要更多请按行段重读来源"))}
-                        total -= len(content) - old_cap
+                        total -= len(content) - len(out[idx]["content"])
                     done.add(idx)
                     changed += 1
             settled_touched.update(done)
@@ -648,9 +748,17 @@ class ToolTurnSlot:
         def _revalidate_refs() -> None:
             nonlocal changed
             for idx, keep_idx in refs.items():
-                if out[keep_idx] is msgs[keep_idx]:
+                if idx in removed or idx in settled_touched:
+                    continue
+                if keep_idx not in removed and out[keep_idx] is msgs[keep_idx]:
                     continue                       # 代表项原文仍在
-                ev = self._evidence.get(idx) or {}
+                ev = self._evidence.get(idx) if ev_wire else None
+                if ev is None:
+                    degraded = _wire_note("同一结果的原文已裁剪，完整回执见原会话。")
+                    if out[idx].get("content") != degraded:
+                        out[idx] = {**msgs[idx], "content": degraded}
+                        changed += 1
+                    continue
                 d = ev.get("data") or {}
                 _s, _e = (str(d.get("read_lines")
                              or "1-1").split("-", 1) + ["1"])[:2]
@@ -684,11 +792,16 @@ class ToolTurnSlot:
                         for _, i in tool_pos)
         if total > budget:
             logger.warning("[tool_fold] wire 结算后仍超预算 "
-                           "%s > %s（宿主标记保底所致，如实出站）",
+                           "%s > %s（保留的回执或必要标记，如实出站）",
                            total, budget)
 
-        if not changed:
+        if not changed and not removed:
             return msgs
-        logger.info("[tool_fold] wire 投影生效 msgs=%s tool=%s 改写=%s",
-                    len(msgs), len(tool_pos), changed)
+        if removed:
+            # Only one notice, outside all assistant/tool groups, with no replay shell.
+            out = [msg for idx, msg in enumerate(out) if idx not in removed]
+            out.insert(notice_at, {"role": "system", "content": _wire_note(
+                "本回合较早的只读工具轮已从请求移出，原始调用与回执保留在会话。")})
+        logger.info("[tool_fold] wire 投影生效 msgs=%s tool=%s 改写=%s 移出只读轮=%s",
+                    len(msgs), len(tool_pos), changed, retired)
         return out

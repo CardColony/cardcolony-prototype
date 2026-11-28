@@ -331,10 +331,10 @@ async def test_cold_navigation_while_creator_history_is_scanning(sandbox, monkey
     monkeypatch.setattr(card_db, "_read_creator_history", gated_scan)
     logged = []
 
-    async def record_access(name, rec):
+    def record_access(name, rec):
         logged.append(rec["p"])
 
-    monkeypatch.setattr(access_log, "write_log", record_access)
+    monkeypatch.setattr(access_log, "enqueue_log", record_access)
     app = FastAPI()
     app.include_router(routes.router)
     access_log.install_access_log(app)

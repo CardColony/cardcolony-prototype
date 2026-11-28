@@ -72,6 +72,53 @@ test("S1b：不同 URL 不合并（两个口各打各的）", { skip: SKIP }, as
   assert.equal(hits.length, 2, "不同 URL 不能合并");
 });
 
+test("已收到响应头的慢正文仍受超时约束，重试可恢复", { skip: SKIP }, async () => {
+  const { call } = await freshApi();
+  let attempts = 0;
+  let bodyAborted = false;
+  globalThis.fetch = async (_url, { signal }) => {
+    if (++attempts === 2) return Response.json({ ok: true });
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"ok":'));
+        signal.addEventListener("abort", () => {
+          bodyAborted = true;
+          controller.error(new DOMException("timed out", "AbortError"));
+        }, { once: true });
+      },
+    }));
+  };
+  assert.deepEqual(await call("GET", "/api/stalled-body", undefined, { timeoutMs: 80 }),
+    { ok: true });
+  assert.equal(attempts, 2);
+  assert.equal(bodyAborted, true);
+});
+
+test("单个读口超时只探活一次，服务仍通时不翻转全局可达性", { skip: SKIP }, async () => {
+  const { call, isReachable } = await freshApi();
+  let probes = 0;
+  globalThis.fetch = async (url, { signal }) => {
+    if (url === "/api/live") {
+      probes++;
+      await new Promise(resolve => setTimeout(resolve, 30));
+      return Response.json({ ok: true });
+    }
+    if (url === "/api/client-errors") return new Response(null, { status: 204 });
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new DOMException("timed out", "AbortError")),
+        { once: true });
+    });
+  };
+  const opts = { timeoutMs: 20, retry: false, silent: true };
+  const result = await Promise.allSettled([
+    call("GET", "/api/stalled-a", undefined, opts),
+    call("GET", "/api/stalled-b", undefined, opts),
+  ]);
+  assert(result.every(r => r.status === "rejected"));
+  assert.equal(isReachable(), true);
+  assert.equal(probes, 1);
+});
+
 test("S2：一个消费者退订只摘它自己——别人还要的那条请求继续跑完", { skip: SKIP }, async () => {
   const { call } = await freshApi();
   let aborted = false;

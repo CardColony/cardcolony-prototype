@@ -1,4 +1,4 @@
-/* tests/chat_work_isolation.test.mjs —— 跨 work 隔离与失败回滚的回归
+/* tests/chat_work_isolation.test.mjs —— 跨 work 隔离与切页失败恢复
  * （2026-11-20 返工项 #1 / #3）
  *
  * 用法：node tests/chat_work_isolation.test.mjs <baseUrl> <workA> <cardA> <workB> <cardB>
@@ -8,11 +8,10 @@
  *      **同号卡**（卡号只在项目内唯一）⇒ A 的正文不得盖到 B 的当前卡上。
  *      ⇒ 详情请求按 (work_id, card_id) 隔离；写入 currentCard 与渲染右栏前
  *         都要核对当前选择。
- *   W2 **开卡失败整套回滚**：跨 work 取卡失败（404）⇒ 不只是地址栏，
- *      WORK_ID / 对话画板 / 输入框都要退回上一次成功打开的卡，
- *      并且在原卡上**能继续输入、发送请求发到原卡**。
- *
- * 全程只读：W2 的发送请求用 CDP Fetch 拦下来**直接失败**（不落库）。
+ *   W2 元数据失败留在目标卡，禁用发送，原地重试成功。
+ *   W3 过期的中间卡响应不覆盖最终失败的目标。
+ *   W4 时序响应失败显示重试，重试成功后正文可读。
+ * 全程只读，发送请求由 CDP 拦截。
  */
 import { spawn, spawnSync } from "node:child_process";
 import os from "node:os";
@@ -73,6 +72,9 @@ const seenUrls = [];
 const blockedWrites = [];
 let holdDetail = false;
 let holdIntermediate = false;
+let failOnce = null;
+let holdNavVersion = true;
+const heldVersions = [];
 
 ws.onmessage = (e) => {
   const m = JSON.parse(e.data);
@@ -81,6 +83,19 @@ ws.onmessage = (e) => {
     const p = m.params;
     const url = p.request.url;
     seenUrls.push(url.replace(BASE, ""));
+    if (holdNavVersion && new URL(url).pathname === "/api/nav/version") {
+      heldVersions.push(p.requestId);
+      return;
+    }
+    if (failOnce?.(new URL(url))) {
+      failOnce = null;
+      send("Fetch.fulfillRequest", {
+        requestId: p.requestId, responseCode: 503,
+        responseHeaders: [{ name: "content-type", value: "application/json" }],
+        body: Buffer.from('{"error":"controlled failure"}').toString("base64"),
+      });
+      return;
+    }
     const isDetailA = holdDetail &&
       url.endsWith(`/api/works/${WORK_A}/cards/${CARD_A}`);   // ★ 精确等值：别把 /timeline 也扣住
     const isIntermediateTimeline = holdIntermediate &&
@@ -161,6 +176,13 @@ if (!aMark || !bMark || aMark === bMark) {
 /* ══════════════ W1：右栏不串到另一个 work ══════════════ */
 holdDetail = true;
 await send("Page.navigate", { url: `${BASE}/work/${WORK_A}/card/${CARD_A}` });
+const navReady = await waitFor(
+  `!!document.querySelector('#navTree [data-cid="${CARD_A}"]')`, 8000);
+check("W0", "冷开时卡树可用，导航版本请求仍未放行", navReady);
+holdNavVersion = false;
+for (const requestId of heldVersions.splice(0)) {
+  await send("Fetch.continueRequest", { requestId });
+}
 await waitFor("document.querySelectorAll('.flow-view-column > *').length > 3", 60000);
 // 展开右栏 ⇒ 触发「详情整卡」读口（A 的这条要被扣住）
 await ev("(() => { const t = document.getElementById('inspTab'); if (t) t.click(); return true; })()");
@@ -193,6 +215,7 @@ const insp = String(st.inspAll || st.insp || "");
 const hasA = aMark ? insp.includes(aMark) : false;
 const hasB = bMark ? insp.includes(bMark) : false;
 check("W1a", "跨 work 切卡后 WORK_ID 停在 B", st.wid === WORK_B, `WORK_ID=${st.wid}`);
+check("W1held", "切换前确实扣住了 A 的详情回包", heldCount > 0);
 check("W1b", "右栏**不含**另一个 work 的正文", !hasA,
   `右栏含 A 的指纹=${hasA}（含 B 的指纹=${hasB}）`);
 /* ★ 反向断言：右栏**必须**显示 B 的正文 —— 否则「不含 A」是空断言
@@ -200,129 +223,62 @@ check("W1b", "右栏**不含**另一个 work 的正文", !hasA,
 check("W1c", "右栏显示的是 **B** 的正文（断言非空）", hasB,
   `含 B 的指纹=${hasB}（右栏长度 ${insp.length}）`);
 
-/* ══════════════ W2：跨 work 取卡失败 ⇒ 整套回滚 ══════════════ */
-// 先回到 A 的卡（成功打开一次 ⇒ 成为「上一次成功打开的卡」）
-await ev(`window.__openCard(${JSON.stringify(CARD_A)}, ${JSON.stringify(WORK_A)})`);
-await waitFor(`window.__WORK_ID__ === ${JSON.stringify(WORK_A)}`, 30000);
-await sleep(2000);
-const beforeW2 = await ev(`JSON.stringify({
-  wid: window.__WORK_ID__,
-  cid: window.__CARD_ID__,
-  insp: (document.getElementById("inspBody") || {}).innerText || "",
-  inspAll: (() => { const b = document.getElementById("inspBody"); if (!b) return ""; return (b.innerText||"") + "\\n" + [...b.querySelectorAll("textarea")].map(t=>t.value||"").join("\\n"); })(),
+const open = (wid, cid) => ev(`window.__openCard(${JSON.stringify(cid)}, ${JSON.stringify(wid)})`);
+const errorVisible = "!!document.querySelector('#cardOpenError button')";
+const readReady = "!!document.querySelector('.flow-user-bubble, .flow-view-column .msg')";
+const targetState = () => ev(`({
+  wid: window.__WORK_ID__, cid: window.__CARD_ID__, path: location.pathname,
+  sendDisabled: document.querySelector(".flow-input-primary")?.disabled,
+  error: document.getElementById("cardOpenError")?.textContent,
+  sse: [...window.__probeWorkEvents].map(es => new URL(es.url).pathname),
 })`);
+const retry = () => ev("document.querySelector('#cardOpenError button').click()");
 
-// 跨 work 取一张**不存在的卡**（404）
-await ev(`window.__openCard("card___nope__", ${JSON.stringify(WORK_B)})`);
-await sleep(4000);
-
-const afterW2 = await ev(`JSON.stringify({
-  wid: window.__WORK_ID__,
-  cid: window.__CARD_ID__,
-  path: location.pathname,
-  insp: (document.getElementById("inspBody") || {}).innerText || "",
-  inspAll: (() => { const b = document.getElementById("inspBody"); if (!b) return ""; return (b.innerText||"") + "\\n" + [...b.querySelectorAll("textarea")].map(t=>t.value||"").join("\\n"); })(),
-  rows: document.querySelectorAll(".flow-view-column > *").length,
-  composerDisabled: (() => { const t = document.querySelector(".flow-input-ta, textarea"); return t ? !!t.disabled : null; })(),
-})`);
-const a2 = JSON.parse(afterW2 || "{}");
-const b2 = JSON.parse(beforeW2 || "{}");
-check("W2a", "失败后 WORK_ID 退回上一次成功打开的项目", a2.wid === WORK_A,
-  `WORK_ID=${a2.wid}（期望 ${WORK_A}）`);
-check("W2b", "失败后当前卡退回上一次成功打开的卡", a2.cid === CARD_A,
-  `__CARD_ID__=${a2.cid}（期望 ${CARD_A}）`);
-check("W2c", "失败后地址栏也退回", String(a2.path || "").includes(`${WORK_A}/card/${CARD_A}`),
-  `path=${a2.path}`);
-check("W2d", "失败后右栏仍是原卡的内容", b2.inspAll ? String(a2.inspAll || "").includes(String(b2.inspAll).trim().slice(0, 30)) : false,
-  `右栏首 30 字一致`);
-
-/* W2e：原卡上**能继续输入、发送请求发到原卡**（发送被 CDP 拦下，不落库） */
-await ev(`(() => {
-  const t = document.querySelector(".flow-input-ta, textarea");
-  if (!t) return false;
-  t.focus();
-  t.value = "回归探针";
-  t.dispatchEvent(new Event("input", { bubbles: true }));
-  return true;
-})()`);
-await sleep(400);
-const canType = await ev(`(() => {
-  const t = document.querySelector(".flow-input-ta, textarea");
-  return t ? (!t.disabled && t.value === "回归探针") : false;
-})()`);
-check("W2e", "失败后原卡的输入框可用（能继续输入）", !!canType, `输入框可写=${canType}`);
-
+await open(WORK_A, CARD_A);
+failOnce = url => url.pathname === `/api/works/${WORK_B}/cards/${CARD_B}`
+  && url.searchParams.get("projection") === "meta";
+await open(WORK_B, CARD_B);
+const metaError = await waitFor(errorVisible, 8000);
+const failed = await targetState();
+check("W2a", "元数据失败留在目标 work 和卡", metaError && failed.wid === WORK_B
+  && failed.cid === CARD_B && failed.path === `/work/${WORK_B}/card/${CARD_B}`, failed.path);
 blockedWrites.length = 0;
-await ev(`(() => {
-  const t = document.querySelector(".flow-input-ta, textarea");
-  if (!t) return false;
-  t.focus();
-  t.value = "回归探针";
-  t.dispatchEvent(new Event("input", { bubbles: true }));
-  const btn = document.querySelector(".flow-input-primary");
-  if (btn) btn.click();
-  return true;
-})()`);
-await sleep(2500);
-const sentTo = blockedWrites.map((u) => u.replace(BASE, ""));
-const sentOk = sentTo.length > 0 && sentTo.every((u) => u.includes(`/works/${WORK_A}/cards/${CARD_A}`));
-const sendDiag = await ev(`JSON.stringify({
-  disabled: (() => { const b = document.querySelector(".flow-input-primary"); return b ? b.disabled : null; })(),
-  val: (() => { const t = document.querySelector(".flow-input-ta, textarea"); return t ? t.value : null; })(),
-  taDisabled: (() => { const t = document.querySelector(".flow-input-ta, textarea"); return t ? t.disabled : null; })(),
-})`);
-check("W2f", "失败后发送请求发到**原卡**（不是失败目标）", sentOk,
-  `拦下的写请求：${sentTo.join(" | ") || "（没发出）"}  诊断=${sendDiag}`);
+await ev("document.querySelector('.flow-input-primary')?.click()");
+check("W2b", "元数据失败期间不发消息", failed.sendDisabled === true && !blockedWrites.length);
+if (metaError) await retry();
+const metaRecovered = await waitFor(`!(${errorVisible}) && (${readReady})
+  && window.__probeOpenedCard === ${JSON.stringify(CARD_B)}`, 8000);
+check("W2c", "原地重试恢复目标卡与正文", metaRecovered && (await targetState()).wid === WORK_B);
 
-// W3: B 的元数据已经成为 currentCard，时序仍在途。C 失败后查看实际发送目标。
 await send("Page.navigate", { url: `${BASE}/work/${WORK_A}/card/${CARD_A}` });
-const originalReady = await waitFor(`window.__probeOpenedCard === ${JSON.stringify(CARD_A)} &&
-  document.querySelector('.flow-view-column > [data-chat-anchor-key]') &&
-  document.querySelector('.flow-input-ta:not(:disabled)')`, 30000);
-// 快照能先把行画出来。等 open 完成，才让 A 成为已确认的回滚目标。
-if (originalReady) await ev(`window.__openCard(${JSON.stringify(CARD_A)}, ${JSON.stringify(WORK_A)})`);
+const originalReady = await waitFor(`window.__probeOpenedCard === ${JSON.stringify(CARD_A)} && (${readReady})`, 15000);
 holdIntermediate = true;
 await ev(`(() => {
   window.__probeIntermediate = window.__openCard(${JSON.stringify(INTERMEDIATE_CARD)}, ${JSON.stringify(WORK_A)});
   return true;
 })()`);
-const intermediateReady = await waitFor(`window.__probeOpenedCard === ${JSON.stringify(INTERMEDIATE_CARD)}`, 15000);
-check("W3a", "中间卡元数据已发布，时序仍扣在浏览器里", originalReady && intermediateReady && held.length > 0,
-  `原卡=${originalReady} 中间卡=${intermediateReady} 扣住=${held.length}`);
-await ev(`window.__openCard("card___nope__", ${JSON.stringify(WORK_B)})`);
+const intermediateReady = await waitFor(`window.__probeOpenedCard === ${JSON.stringify(INTERMEDIATE_CARD)}`, 12000);
+check("W3a", "中间卡元数据已发布，时序请求仍在途", originalReady && intermediateReady && held.length > 0);
+const missing = "card___nope__";
+await open(WORK_B, missing);
 holdIntermediate = false;
 for (const h of held.splice(0)) await send("Fetch.continueRequest", { requestId: h.id });
 await ev("window.__probeIntermediate");
-const actualSubscriptions = await ev(`[...window.__probeWorkEvents].map(es => new URL(es.url).pathname)`);
-const actualPage = await ev("location.pathname");
-check("W3b", "失败回滚后地址与工作级 SSE 都属于原卡的 work",
-  actualPage === `/work/${WORK_A}/card/${CARD_A}` &&
-    JSON.stringify(actualSubscriptions) === JSON.stringify([`/api/works/${WORK_A}/events`]),
-  `地址=${actualPage} SSE=${JSON.stringify(actualSubscriptions)}`);
-blockedWrites.length = 0;
-await ev(`(() => {
-  const input = document.querySelector(".flow-input-ta");
-  if (!input) return false;
-  input.focus();
-  input.value = "三次切卡回归探针";
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-  return true;
-})()`);
-const sendReady = await waitFor(`(() => {
-  const button = document.querySelector(".flow-input-primary");
-  return button && !button.disabled && button.querySelector("svg path");
-})()`, 10000);
-if (sendReady) await ev(`document.querySelector(".flow-input-primary").click()`);
-for (let i = 0; i < 80 && sendReady && !blockedWrites.length; i++) await sleep(100);
-const actualTargets = blockedWrites.map(url => new URL(url).pathname);
-const sendState = await ev(`(() => {
-  const input = document.querySelector(".flow-input-ta");
-  const button = document.querySelector(".flow-input-primary");
-  return { label: button?.getAttribute("aria-label"), disabled: button?.disabled, value: input?.value };
-})()`);
-check("W3c", "A→B→C 失败后发送目标仍为 A",
-  actualTargets.length > 0 && actualTargets.every(url => url === `/api/works/${WORK_A}/cards/${CARD_A}/messages`),
-  `就绪=${sendReady} 路径=${actualTargets.join(" | ")} 状态=${JSON.stringify(sendState)}`);
+const final = await targetState();
+check("W3b", "迟到响应后地址、工作级 SSE 和失败提示仍属于最终目标",
+  final.path === `/work/${WORK_B}/card/${missing}`
+    && final.sse.length === 1 && final.sse[0] === `/api/works/${WORK_B}/events` && !!final.error,
+  JSON.stringify(final));
+check("W3c", "最终目标元数据缺失，发送仍禁用", final.sendDisabled === true);
+
+failOnce = url => url.pathname === `/api/works/${WORK_A}/cards/${INTERMEDIATE_CARD}/timeline`;
+await open(WORK_A, INTERMEDIATE_CARD);
+const timelineError = await waitFor(errorVisible, 8000);
+check("W4a", "时序读取失败显示重试入口", timelineError
+  && (await targetState()).error.includes("对话暂未取到"));
+if (timelineError) await retry();
+check("W4b", "时序原地重试后正文可读",
+  await waitFor(`!(${errorVisible}) && (${readReady})`, 8000));
 
 /* ══════════════ 收尾 ══════════════ */
 ws.close();

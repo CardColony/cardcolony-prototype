@@ -307,7 +307,7 @@ def test_wire_budget_omits_old_rounds(monkeypatch):
     wire = _sync_wire(slot)
     t = [m["content"] for m in wire if m["role"] == "tool"]
     assert t[2] == "丙" * 4000                    # 最新轮完整
-    assert t[0] != "甲" * 4000 and "需要原文" in t[0] or "已省略" in t[0]
+    assert t[0] != "甲" * 4000 and "完整回执见原会话" in t[0]
     assert ("仅保留前" in t[0]) or ("已省略" in t[0])
     assert ("仅保留前" in t[1]) or ("已省略" in t[1])
     total = sum(len(c) for c in t)
@@ -323,3 +323,69 @@ def test_wire_small_identical_results_not_deduped():
     _big_round(slot, "call_a", tiny)
     _big_round(slot, "call_b", tiny)
     assert _sync_wire(slot) is messages           # 零加工 ⇒ 同对象
+
+
+def test_long_turn_retires_archived_read_pairs_and_protects_recent_results(monkeypatch):
+    monkeypatch.setenv("WIRE_BUDGET_CHARS", "11000")
+    messages = []
+    slot = ToolTurnSlot(messages, readonly_tools=frozenset({"read_card"}))
+    for i in range(3):
+        _big_round(slot, f"old_{i}", str(i) * 5000)
+        slot.mark_recorded()
+    slot.append_plain({"role": "user", "content": "新的回合内输入"})
+    for i in range(5):
+        _big_round(slot, f"recent_{i}", chr(65 + i) * 2000)
+        slot.mark_recorded()
+
+    wire = _sync_wire(slot)
+
+    tools = [m for m in wire if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tools] == [f"recent_{i}" for i in range(5)]
+    assert [m["content"] for m in tools] == [chr(65 + i) * 2000 for i in range(5)]
+    assert [c["id"] for m in wire for c in m.get("tool_calls", [])] == [
+        m["tool_call_id"] for m in tools]
+    assert sum("原始调用与回执保留在会话" in m.get("content", "") for m in wire) == 1
+    assert {"role": "user", "content": "新的回合内输入"} in wire
+    assert len(messages) == 17 and messages[1]["content"] == "0" * 5000
+
+
+def test_old_unrecorded_and_write_pairs_are_kept_under_pressure(monkeypatch):
+    from src.api import tool_fold
+
+    monkeypatch.setattr(tool_fold, "_TOOL_TURN_MAX_BYTES", 3000)
+    messages = []
+    slot = ToolTurnSlot(messages, readonly_tools=frozenset({"read_card"}))
+    _big_round(slot, "unrecorded", "需要保留")
+    _big_round(slot, "write", "正式写入回执")
+    messages[-2]["tool_calls"][0]["function"]["name"] = "edit_status"
+    slot.mark_recorded()
+    _big_round(slot, "retire", "查证")
+    messages[-2]["tool_calls"][0]["function"]["arguments"] = json.dumps(
+        {"path": "x" * 4500})
+    messages[-2]["content"] = "已确认这份文档适用"
+    slot.mark_recorded()
+    for i in range(5):
+        _big_round(slot, f"recent_{i}", "结果")
+        slot.mark_recorded()
+
+    wire = _sync_wire(slot)
+
+    ids = [m["tool_call_id"] for m in wire if m["role"] == "tool"]
+    assert ids == ["unrecorded", "write", *(f"recent_{i}" for i in range(5))]
+    assert [c["id"] for m in wire for c in m.get("tool_calls", [])] == ids
+    assert {"role": "assistant", "content": "已确认这份文档适用"} in wire
+    assert "查证" == messages[5]["content"]
+
+
+def test_legacy_reference_does_not_claim_cropped_result_is_complete(monkeypatch):
+    monkeypatch.setenv("WIRE_RESULT_MAX_CHARS", "3000")
+    body = "原文" * 2500
+    slot = ToolTurnSlot([])
+    _big_round(slot, "call_a", body)
+    _big_round(slot, "call_b", body)
+
+    wire = _sync_wire(slot)
+
+    assert "原文已裁剪" in wire[1]["content"]
+    assert "完全相同" not in wire[1]["content"]
+    assert "仅展示前" in wire[3]["content"]

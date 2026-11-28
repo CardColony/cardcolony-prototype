@@ -93,7 +93,7 @@ async def _sweep_once() -> int:
     from ..storage import card_store, work_store
 
     try:
-        works = work_store.list_works() or []
+        works = await asyncio.to_thread(work_store.list_work_headers)
     except Exception as exc:  # noqa: BLE001 列不出本轮空扫
         logger.warning("[idle_sweeper] 列 work 失败: %s", exc)
         return 0

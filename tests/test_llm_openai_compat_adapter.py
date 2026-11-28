@@ -124,6 +124,71 @@ async def test_adapter_sends_expected_request(patch_transport):
     assert seen["body"]["stream_options"] == {"include_usage": True}
 
 
+async def test_openai_official_gpt_62_sol_function_round_trip(work, sandbox, monkeypatch, patch_transport):
+    from src.api import message_runner, model_config, model_service, routes
+    from src.model_gateway.gateway import build_gateway
+    from src.storage import card_store
+
+    wid, root = work["work_id"], work["work_card_id"]
+    await card_store.update_card(wid, root, {"status_block": "响应测试原文"}, "准备回放")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-api-fixture")
+    monkeypatch.delenv("MOCK_LLM", raising=False)
+    seat = "gpt-62-sol-oai"
+    gateway = build_gateway(model_config.compile(model_config._load_raw_file()))
+    monkeypatch.setattr(model_service, "get_gateway", lambda: gateway)
+    monkeypatch.setattr(message_runner, "_pick_step_model", lambda state: seat)
+    calls = []
+    tool_call = {
+        "id": "fc_read", "call_id": "call_provider_read", "type": "function_call",
+        "name": "read_card", "arguments": json.dumps({"card_id": root, "block": "现状"}),
+    }
+    reasoning = {
+        "id": "rs_read", "type": "reasoning", "summary": [],
+        "encrypted_content": "fixture-encrypted-reasoning",
+    }
+
+    def endpoint(request):
+        body = json.loads(request.content)
+        assert str(request.url) == "https://api.openai.com/v1/responses"
+        assert request.headers["Authorization"] == "Bearer sk-api-fixture"
+        assert body["model"] == "gpt-6.2-sol"
+        assert body["reasoning"]["effort"] == "xhigh"
+        assert "reasoning_effort" not in body and body["store"] is False
+        read = next(tool for tool in body["tools"] if tool["name"] == "read_card")
+        assert read["strict"] is False and "function" not in read
+        calls.append(body)
+        if len(calls) == 1:
+            events = [
+                {"type": "response.output_item.done", "output_index": 0, "item": reasoning},
+                {"type": "response.output_item.added", "output_index": 1,
+                 "item": {**tool_call, "arguments": ""}},
+                {"type": "response.function_call_arguments.delta", "item_id": "fc_read",
+                 "delta": tool_call["arguments"]},
+                {"type": "response.output_item.done", "output_index": 1, "item": tool_call},
+            ]
+        else:
+            assert len(calls) == 2
+            start = body["input"].index(reasoning)
+            assert body["input"][start + 1] == tool_call
+            returned = body["input"][start + 2]
+            assert returned["type"] == "function_call_output"
+            assert returned["call_id"] == tool_call["call_id"]
+            assert "响应测试原文" in returned["output"]
+            events = [{"type": "response.output_text.delta", "delta": "已读到原文。"}]
+        events.append({"type": "response.completed", "response": {
+            "model": "gpt-6.2-sol", "usage": {"input_tokens": 50, "output_tokens": 9}}})
+        return httpx.Response(200, content=_sse_body(*(json.dumps(event) for event in events)))
+
+    patch_transport(endpoint)
+    result = await routes._run_message(wid, root, "读现状", source_kind="human")
+    assert "error" not in result, result
+    event, = result["tool_events"]
+    assert event["tool"] == "read_card" and event["ok"] and event["origin"] == "native"
+    assert len(calls) == 2
+    prompt, = sandbox.logs.glob(f"prompt_{root}_*.json")
+    assert "fixture-encrypted-reasoning" not in prompt.read_text(encoding="utf-8")
+
+
 async def test_adapter_maps_http_error_with_retry_after(patch_transport):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

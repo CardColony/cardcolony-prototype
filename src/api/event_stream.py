@@ -573,6 +573,13 @@ def emit(work_id: str, card_id: str, ev_type: str, data: dict[str, Any] | None =
         if anchor is not None:
             evt["pair_id"], evt["turn"] = str(anchor[0] or ""), int(anchor[1] or 0)
         journal.append(evt)
+        # [2026-11-26 · 资源收口] 过程 journal 帧数硬顶：滚动窗只在 run_start
+        # 按轮裁，马拉松单轮（实测 52 跳、工具事件几千帧、肥回执 18KB/帧）
+        # 在一轮内就能堆出几百 MB 内存＋等量回放体。seq 空洞本就是设计正常态
+        # （模块头注记），裁头丢的旧过程帧磁盘 events jsonl 全量在——
+        # timeline 恢复从来不靠内存 journal。超 7000 帧按千帧批删头。
+        if len(journal) > 7500:
+            del journal[:1000]
         _persist_frame(work_id, card_id, evt)
         # [消息底座能力对齐 · 件2] 过程事件同步落 events jsonl（裁定 C1）
         if not journal_only:
@@ -597,9 +604,15 @@ def emit(work_id: str, card_id: str, ev_type: str, data: dict[str, Any] | None =
             except Exception:  # noqa: BLE001
                 pass
         # 审计打点（与事件分离的日志通道；只写不判）
+        # [2026-11-26 · 资源收口] 打点对 data 封顶：edit_status 这类帧的 data
+        # 带整块卡面（实测 18KB+/帧），马拉松回合逐帧全量序列化写 stdout——
+        # 纯诊断输出却在事件循环上重复付全量 json.dumps 的钱。日志只是排查线索，
+        # 截断不丢定位信息（类型/seq/卡号齐全，全文在 events jsonl 磁盘档案里）。
+        _log_data = json.dumps(evt["data"], ensure_ascii=False)
+        if len(_log_data) > 1200:
+            _log_data = _log_data[:1200] + "…[truncated]"
         logger.info("[flow] type=%s work=%s card=%s seq=%s data=%s",
-                    ev_type, work_id, card_id, evt["seq"],
-                    json.dumps(evt["data"], ensure_ascii=False))
+                    ev_type, work_id, card_id, evt["seq"], _log_data)
         return evt
     except Exception as exc:  # noqa: BLE001 展示层零阻断
         logger.warning("[flow] emit 失败（不阻断主流程）type=%s card=%s: %s", ev_type, card_id, exc)
@@ -902,6 +915,13 @@ def emit_token(work_id: str, card_id: str, ev_type: str, text: str,
             "data": _jsonable(data),
         })
         journal.append(evt)
+        # [2026-11-26 · 资源收口] 逐字 journal 帧数硬顶：滚动窗只在 run_start
+        # 裁（按轮），而马拉松单轮（实测 52 跳）的流式 token 帧在**一轮内**就能
+        # 堆到十万级——内存膨胀与回放体都出自这里。逐字回放的真实需求只是
+        # 「重建当前在吐的那段字」（队尾最近一段），裁头不丢任何在途正文。
+        # 上限取 20000 帧（≈几 MB/卡），超出按千帧一批删头，摊销成本可忽略。
+        if len(journal) > 21000:
+            del journal[:2000]
         # [消息底座能力对齐 · 件2] 思考增量落盘 type=reasoning（裁定 C2）：
         # 三席带 model（extra.model＝席位模型名，前端据此分桶），主模型空串。
         # 正文增量（content_chunk）**不落盘**——最终 assistant_text 一条落盘（裁定 C7）。

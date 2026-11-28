@@ -1,55 +1,14 @@
 /* tests/s2/probe.test.js —— [S2] V-V6 机制层：60s 版本探测（未变零开销 / 变了才全量重拉
  * 且只重灌变化 work）＋ V-V4 机制层：children 去重与折叠即丢。
  * 跑法：node --test tests/s2/probe.test.js
- * DOM 用最小 fake；真机网络观察归 obs 脚本（需用户确认项）。
+ * DOM 复用 jsdom 脚手架。
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createNavStateStore } from "../../static/esm/state_layers.js";
 import { createNavAsync } from "../../static/esm/nav_async.js";
 import { createNavRenderer } from "../../static/esm/nav_render.js";
-
-function fakeEl(tag = "div") {
-  const el = {
-    tagName: tag, children: [], dataset: {}, style: {},
-    title: "", textContent: "", innerHTML: "", __navRow: null, __parent: null,
-    classList: {
-      _s: new Set(),
-      add(...c) { c.forEach(x => this._s.add(x)); },
-      remove(...c) { c.forEach(x => this._s.delete(x)); },
-      toggle(c, f) { f ? this._s.add(c) : this._s.delete(c); },
-      contains(c) { return this._s.has(c); },
-    },
-    appendChild(ch) { ch.__parent = el; el.children.push(ch); return ch; },
-    remove() {
-      if (el.__parent) { el.__parent.children = el.__parent.children.filter(x => x !== el); el.__parent = null; }
-    },
-    addEventListener() {},
-    querySelector(sel) {
-      const cls = String(sel).replace(/^\./, "").split(/\s+/)[0];
-      const walk = (node) => {
-        for (const ch of node.children) {
-          if (ch.classList._s.has(cls)) return ch;
-          const r = walk(ch);
-          if (r) return r;
-        }
-        return null;
-      };
-      return walk(el);
-    },
-  };
-  Object.defineProperty(el, "className", {
-    get: () => [...el.classList._s].join(" "),
-    set: (v) => { el.classList._s = new Set(String(v).split(/\s+/).filter(Boolean)); },
-  });
-  return el;
-}
-function fakeContainer() {
-  const el = fakeEl();
-  Object.defineProperty(el, "clientHeight", { get: () => 760 });
-  el.scrollTop = 0;
-  return el;
-}
+import { setupDom } from "../dom_scaffold.mjs";
 
 function card(over = {}) {
   return {
@@ -77,7 +36,10 @@ const NAV2 = {
 };
 
 function setup() {
-  globalThis.document = { createElement: (t) => fakeEl(t) };
+  const { dom, document } = setupDom();
+  const tree = document.createElement("div");
+  Object.defineProperty(tree, "clientHeight", { get: () => 760 });
+  document.body.appendChild(tree);
   const store = createNavStateStore({ workId: "work_001" });
   let navCount = 0, verCount = 0, childrenCount = 0;
   const api = {
@@ -93,14 +55,14 @@ function setup() {
   let currentByWork = { work_001: "f1", work_002: "f1" };
   const async = createNavAsync(store, api);
   const renderer = createNavRenderer({
-    tree: fakeContainer(), store, api, workId: "work_001", async,
+    tree, store, api, workId: "work_001", async,
     getCardId: () => null,
   });
   return {
     store, api, renderer, async,
     counts: { get nav() { return navCount; }, get ver() { return verCount; }, get children() { return childrenCount; } },
     setNav(nav, ver, byWork) { currentNav = nav; currentVer = ver; currentByWork = byWork; },
-    cleanup() { delete globalThis.document; },
+    cleanup() { dom.window.close(); delete globalThis.document; delete globalThis.window; },
   };
 }
 
@@ -112,6 +74,36 @@ test("V-V6a 首次 refresh：getNav+getNavVersion 各 1 次", async () => {
     assert.equal(t.counts.ver, 1);
     assert.equal(t.store.snapshot.get().version, V1);
   } finally { t.cleanup(); }
+});
+
+test("冷导航先发布导航数据，完整快照补齐已展开层级，版本读取独立完成", async () => {
+  const t = setup();
+  let completeVersion;
+  try {
+    t.store.prefs.setProjectOpen("work_001", true);
+    const preview = { ...NAV1, nav_pending: true };
+    t.setNav(preview, V1, {});
+    t.api.getNavVersion = () => new Promise(resolve => { completeVersion = resolve; });
+    await t.renderer.refresh();
+    assert.equal(t.store.snapshot.project("work_001").title, "A");
+    assert.equal(completeVersion, undefined);
+
+    t.store.snapshot.setChildren("work_001", "", [card({ card_id: "preview-only" })]);
+    t.setNav(NAV2, V2, {});
+    await t.renderer.refresh();
+    assert.equal(t.store.snapshot.project("work_001").title, "A2（标题已变）");
+    const rootIds = t.store.snapshot.getChildren("work_001", "").map(c => c.card_id);
+    assert.ok(rootIds.includes("card_b"));
+    assert.ok(!rootIds.includes("preview-only"));
+    assert.equal(t.store.snapshot.get().version, null);
+    completeVersion({ version: V2, by_work: {} });
+    await Promise.resolve();
+    assert.equal(t.store.snapshot.get().version, V2);
+  } finally {
+    t.setNav(NAV2, V2, {});
+    await t.renderer.refresh();
+    t.cleanup();
+  }
 });
 
 test("V-V6b version 未变：probe 零开销（连 diff 都不跑，getNav 不再调）", async () => {

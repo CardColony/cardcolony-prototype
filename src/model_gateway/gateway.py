@@ -56,9 +56,8 @@ from .llm_openai_compat.adapter import (
     OpenAICompatAdapter,
 )
 from .llm_siwc import (
-    SIWC_PROTOCOL,
-    SiwcAdapter,
-    SiwcAdapterOptions,
+    RESPONSES_API_KEY_PROTOCOL, RESPONSES_REPLAY_KEY, SIWC_PROTOCOL,
+    ResponsesAdapter, ResponsesAdapterOptions,
 )
 from .llm_openai_compat.serialize import REASONING_PLACEHOLDER, RequestDefaults
 from .llm_anthropic.adapter import (
@@ -421,18 +420,17 @@ class ModelGateway:
             if any(str(self._models[n].get("provider") or "") == DEVINCLI_PROTOCOL
                    for n in names)
         }
-        # [SIWC 2026-11-19 · 用户令] Sign in with ChatGPT：protocol
-        # responses-siwc ⇒ 走 SiwcAdapter（Responses API + 套餐额度）。
-        siwc_vendors = {
-            v for v, names in self._by_vendor.items()
-            if any(str(self._models[n].get("provider") or "") == SIWC_PROTOCOL
-                   for n in names)
+        response_vendors = {
+            protocol: [v for v, names in self._by_vendor.items()
+                       if any(self._models[n].get("provider") == protocol for n in names)]
+            for protocol in (RESPONSES_API_KEY_PROTOCOL, SIWC_PROTOCOL)
         }
         # 其余共用一个适配器实例（各厂差异进 facts/dialects），注册键 = vendor。
         runtime.register_adapter(
             [v for v in self._by_vendor
              if v != MAVIS_VENDOR and v not in wbcli_vendors
-             and v not in devincli_vendors and v not in siwc_vendors],
+             and v not in devincli_vendors
+             and not any(v in vendors for vendors in response_vendors.values())],
             OpenAICompatAdapter(CompatAdapterOptions(options=self._facts_for)),
         )
         # [调用来源 2026-11-19] 声明文本协议的 vendor 集（wb-cli/devin-cli）：
@@ -460,11 +458,12 @@ class ModelGateway:
                 DevinCliAdapter(DevinCliAdapterOptions(
                     options=self._devincli_facts_for)),
             )
-        if siwc_vendors:
-            runtime.register_adapter(
-                sorted(siwc_vendors),
-                SiwcAdapter(SiwcAdapterOptions(options=self._facts_for)),
-            )
+        for protocol, vendors in response_vendors.items():
+            if vendors:
+                runtime.register_adapter(
+                    vendors, ResponsesAdapter(ResponsesAdapterOptions(
+                        options=self._facts_for, use_siwc=protocol == SIWC_PROTOCOL)),
+                )
         return runtime
 
     def _wbcli_facts_for(self, provider: str, model: str) -> WbCliConnectionOptions:
@@ -585,12 +584,18 @@ class ModelGateway:
             messages.extend(turn_tail)
         # 对实际出站模型求值，连兜底换路也从原消息重新投影。
         for index, msg in enumerate(messages):
-            if not isinstance(msg, dict) or "_reasoning_model" not in msg:
+            if not isinstance(msg, dict):
+                continue
+            remove_replay = (RESPONSES_REPLAY_KEY in msg
+                             and mc.get("provider") != RESPONSES_API_KEY_PROTOCOL)
+            if "_reasoning_model" not in msg and not remove_replay:
                 continue
             projected = dict(msg)
-            if projected.pop("_reasoning_model") != wire_model:
+            if "_reasoning_model" in projected and projected.pop("_reasoning_model") != wire_model:
                 for key in ("reasoning_content", "reasoning", "reasoning_details"):
                     projected.pop(key, None)
+            if remove_replay:
+                projected.pop(RESPONSES_REPLAY_KEY)
             messages[index] = projected
         schemas = None
         if tools:
@@ -743,6 +748,7 @@ class ModelGateway:
             "finish_reason": finish_reason or "stop",
             "tokens_used": tokens,
             "latency_ms": latency,
+            **({RESPONSES_REPLAY_KEY: assembler.replay_state} if assembler.replay_state else {}),
             "protocol_meta": {
                 "endpoint_protocol": endpoint_protocol,
                 "declared_text": endpoint_protocol == "declared_text",
@@ -1171,6 +1177,7 @@ class ModelGateway:
         hop_budget: Any = None,
         budget_next_seat: bool = False,
         ledger: Any = None,
+        session_id: str = "",
     ) -> AsyncIterator[dict[str, Any]]:
         # [F22 · 2026-10-31] 新增**可选** on_chunk/trace_id/caller（只加不改）：
         # on_chunk ＝ 每个 chunk 事件旁路（凝练 F8 静默判死的计数依据）；
@@ -1236,6 +1243,10 @@ class ModelGateway:
 
             options = replace(options, on_dispatch=observe_dispatch,
                               ledger=ledger, ledger_attempt=ledger_attempt)
+            if session_id and work_id and card_id and mc.get("provider") == SIWC_PROTOCOL:
+                identity = json.dumps(["eco", work_id, card_id, session_id], ensure_ascii=False)
+                options = replace(options, session_id=hashlib.sha256(
+                    identity.encode("utf-8")).hexdigest()[:32])
             if hop_budget is not None:
                 # [批五·发送边界扣账] attempt_gate 在适配器 client.send
                 # 前原子领用；余额不足抛 HopBudgetExhausted（控制结果，

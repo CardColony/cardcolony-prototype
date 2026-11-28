@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone, timedelta
@@ -423,11 +424,18 @@ def _to_ms(v) -> float:
 _REPORT_TAIL_BYTES = 64 * 1024 * 1024
 _report_offsets: dict[str, int] = {}
 _report_latest: dict[str, dict[str, float]] = {}   # wid → {from_card: 最新回执ms}
+_report_locks: dict[str, threading.Lock] = {}
 
 
 def _scan_report_events(work_id: str) -> dict[str, float]:
     """扫 works/{wid}/events/*.jsonl 新追加字节里的回执事件，
     返回 {from_card: 最新回执时刻(ms)}（进程内累计，nav 每次构建增量续扫）。"""
+    lock = _report_locks.setdefault(work_id, threading.Lock())
+    with lock:
+        return _scan_report_events_locked(work_id).copy()
+
+
+def _scan_report_events_locked(work_id: str) -> dict[str, float]:
     latest = _report_latest.setdefault(work_id, {})
     ev_dir = card_store.WORKS_DIR / work_id / "events"
     if not ev_dir.is_dir():
@@ -451,29 +459,34 @@ def _scan_report_events(work_id: str) -> dict[str, float]:
         try:
             with open(p, "rb") as f:
                 f.seek(off)
-                chunk = f.read(size - off)
+                while off < size:
+                    raw = f.readline(size - off)
+                    if not raw or not raw.endswith(b"\n"):
+                        break   # 写入中的行由下一轮扫描接着读
+                    off += len(raw)
+                    _record_report_time(raw, latest)
+                _report_offsets[key] = off
         except OSError:
             continue
-        _report_offsets[key] = size
-        for raw in chunk.split(b"\n"):    # 半行首条 json.loads 会失败，自然丢弃
-            if (b"msg_report" not in raw and b"worker_done" not in raw
-                    and b"coder_done" not in raw):
-                continue
-            try:
-                ev = json.loads(raw.decode("utf-8", "replace"))
-            except Exception:
-                continue
-            if str(ev.get("type") or "") not in _REPORT_EVENT_TYPES:
-                continue
-            ts_ms = _to_ms(ev.get("ts") or ev.get("timestamp"))
-            frm = _REPORT_FROM_RE.search(
-                str((ev.get("data") or {}).get("content") or ""))
-            if not frm or not ts_ms:
-                continue
-            who = frm.group(1)
-            if ts_ms > float(latest.get(who) or 0):
-                latest[who] = ts_ms
     return latest
+
+
+def _record_report_time(raw: bytes, latest: dict[str, float]) -> None:
+    if b"msg_report" not in raw and b"worker_done" not in raw and b"coder_done" not in raw:
+        return
+    try:
+        ev = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return
+    if not isinstance(ev, dict) or str(ev.get("type") or "") not in _REPORT_EVENT_TYPES:
+        return
+    data = ev.get("data")
+    if not isinstance(data, dict):
+        return
+    ts_ms = _to_ms(ev.get("ts") or ev.get("timestamp"))
+    frm = _REPORT_FROM_RE.search(str(data.get("content") or ""))
+    if frm and ts_ms > latest.get(frm.group(1), 0):
+        latest[frm.group(1)] = ts_ms
 
 
 def _deploy_done_map(work_id: str) -> dict[str, bool]:
@@ -571,6 +584,7 @@ _NAV_MIN_REBUILD_S = float(os.environ.get("ECO_NAV_MIN_REBUILD_S") or 60)
 _nav_cache: dict = {"at": 0.0, "payload": None}
 _nav_tasks: dict = {}
 _nav_last_done: dict = {}   # loop → 上次重建完成时刻（monotonic）
+_nav_preview_tasks: dict = {}
 
 
 def _nav_rebuild() -> "asyncio.Task":
@@ -589,6 +603,7 @@ def _nav_rebuild() -> "asyncio.Task":
             payload = await _build_nav()
             _nav_cache["at"] = time.monotonic()
             _nav_cache["payload"] = payload
+            _nav_cache.pop("preview", None)
         except Exception:  # noqa: BLE001 重建失败保旧快照，下次请求再试
             logger.exception("[nav] 后台重建失败（快照保留旧值）")
         finally:
@@ -600,15 +615,74 @@ def _nav_rebuild() -> "asyncio.Task":
 
 
 @router.get("/nav")
-async def get_nav():
+async def get_nav(view: str = ""):
     hit = _nav_cache["payload"]
     if hit is not None and time.monotonic() - _nav_cache["at"] < _NAV_TTL_S:
         return hit
+    if hit is None and view == "bootstrap":
+        loop = asyncio.get_running_loop()
+        preview = _nav_cache.get("preview")
+        if preview is None:
+            task = _nav_preview_tasks.get(loop)
+            if task is None or task.done():
+                task = loop.run_in_executor(_NAV_IO, _build_nav_preview)
+                _nav_preview_tasks[loop] = task
+            preview = await asyncio.shield(task)
+            hit = _nav_cache["payload"]
+            if hit is not None:
+                return hit
+            _nav_cache["preview"] = preview
+        _nav_rebuild()
+        return preview
     t = _nav_rebuild()
     if hit is not None:
         return hit                       # 过期：旧快照先回，新快照后台建
-    await t                              # 冷启动：唯一一次同步等
+    await asyncio.shield(t)               # 一个浏览器退订时，其他请求仍共享此构建
     return _nav_cache["payload"] or {"projects": []}
+
+
+def _nav_cards(wid, root_id, metas, act, rep_ms=None, dep_done=None):
+    child_count: dict[str, int] = {}
+    for meta in metas:
+        parent = meta.get("parent")
+        if parent:
+            child_count[parent] = child_count.get(parent, 0) + 1
+    cards = [_card_obj(m, act, child_count.get(m["card_id"], 0), wid, rep_ms, dep_done)
+             for m in metas if m["card_id"] != root_id
+             and m.get("card_type") not in {"function", "review"}]
+    cards.sort(key=lambda c: c["card_id"])
+    cards.sort(key=lambda c: c["last_active_at"] or "", reverse=True)
+    cards.sort(key=lambda c: c["card_type"] == "role")
+    return cards
+
+
+def _nav_project_header(work, metas, act):
+    root_id = work.get("work_card_id", "")
+    root_title = next((str(m.get("title") or "").strip() for m in metas
+                       if m["card_id"] == root_id), "")
+    return {
+        "work_id": work["work_id"], "work_card_id": root_id,
+        "title": root_title or work.get("title", ""),
+        "last_active_at": max([work.get("created_at") or ""]
+                              + [a["own"] for a in act.values()]),
+        "card_count": len(metas),
+    }
+
+
+def _build_nav_preview():
+    """先交付可导航的卡树，活动细节随完整快照补齐。"""
+    projects = []
+    for work in work_store.list_work_headers():
+        wid = work["work_id"]
+        root = work.get("work_card_id", "")
+        metas = activity.nav_card_metas(wid)
+        act = {m["card_id"]: {"own": m.get("updated_at") or ""} for m in metas}
+        projects.append({
+            **_nav_project_header(work, metas, act),
+            "cards": _nav_cards(wid, root, metas, act),
+        })
+    projects.sort(key=lambda w: w["last_active_at"], reverse=True)
+    return {"projects": projects, "nav_pending": True}
 
 
 async def _build_nav():
@@ -624,50 +698,14 @@ async def _build_nav():
     既有端点返回结构零改动；/api/works 仅按 B-3 附 last_active_at 并改排序。
     """
     projects = []
-    # 〔2026-11-04〕list_works 内部每项目跑 work_last_active（逐卡会话尾扫），
-    # 同步 IO 在事件循环上 ≈ 全库卡数 × ms——nav 高频轮询下是主堵点之一。
-    for w in await asyncio.to_thread(work_store.list_works):
+    loop = asyncio.get_running_loop()
+    for w in await loop.run_in_executor(_NAV_IO, work_store.list_work_headers):
         wid = w.get("work_id", "")
-        metas = await asyncio.to_thread(lambda: list(activity.iter_card_metas(wid)))
-        child_count: dict[str, int] = {}
-        for m in metas:
-            p = m.get("parent", "")
-            if p:
-                child_count[p] = child_count.get(p, 0) + 1
+        metas, act, rep_ms, dep_done, open_alarms = await loop.run_in_executor(
+            _NAV_IO, _nav_project_facts, wid)
         root_id = w.get("work_card_id", "")
-        # [主界面优化 E2] 同源一次现算每卡 own/branch 活跃（activity.compute_card_activity）；
-        # 端点现算增列、不写任何真身文件（RD-02 数据层零写）。
-        # 〔2026-11-04〕挪线程池：内部是「每卡一次会话尾扫」（scan_tail 同步
-        # IO，work_027 ≈ 240 卡），跑在事件循环上时前端的高频 nav 轮询把
-        # 循环占满 ⇒ 实测 /api/nav 21s、一切接口排队。语义不变（现算）。
-        act = await asyncio.to_thread(activity.compute_card_activity, wid)
-        # [左栏标记·蓝点 2026-11-05] 「已上报」判定源＝事件流增量扫（回执
-        # 事件落在收件卡会话文件，inbox 表已停用）＋场卡差事账。两处都挪
-        # 线程池：首扫尾取 64MB×N 文件是同步 IO，不能堵事件循环。
-        rep_ms = await asyncio.to_thread(_scan_report_events, wid)
-        dep_done = await asyncio.to_thread(_deploy_done_map, wid)
-        cards = []
-        for m in metas:
-            cid = m.get("card_id", "")
-            if cid and cid == root_id:
-                continue
-            # [职能实体化 A 案 2026-10-22] 职能在 cards 表里有一行（为复用基础设施），
-            # 但**不进卡列表**——它们走下面单独的 functions 段。
-            # [伴生评审卡 2026-10-27] 评审卡同样不进卡列表（离树、靠 review_of 配对）
-            if str(m.get("card_type") or "") in ("function", "review"):
-                continue
-            cards.append(_card_obj(m, act, child_count.get(cid, 0), wid,
-                                   rep_ms, dep_done))
-        # 两段稳定排序：先并列收尾键 card_id 升序，再按活跃降序（空串排末位）
-        cards.sort(key=lambda c: c["card_id"])
-        cards.sort(key=lambda c: c["last_active_at"] or "", reverse=True)
-        # [角色机制 5710] 角色卡离树，排在项目内所有作业卡之后（左栏一眼分区）。
-        cards.sort(key=lambda c: 0 if c.get("card_type") == "role" else -1)
-        # [职能入口 2026-10-22 · 用户令「新的 fn 角色卡，前端没有任何入口，
-        # 应该像以前的角色卡一样挂在列表上」] 职能**不进 cards 表**（立身之本），
-        # 所以它天然不出现在 cards 里 ⇒ 左栏看不到。这里单独给一份清单，
-        # 数据源与 GET /works/{wid}/functions 同源（function_profiles），
-        # 前端在项目卡列表之后渲染成职能行。读失败不影响 nav（fail-open 给空表）。
+        cards = _nav_cards(wid, root_id, metas, act, rep_ms, dep_done)
+        # 职能在独立段展示，归档职能与根卡职能从这段略去。
         try:
             _functions = [
                 {
@@ -750,13 +788,8 @@ async def _build_nav():
             logger.warning("[nav] 读对齐入口失败 work=%s: %s", wid, exc)
             _aligns = []
         projects.append({
-            "work_id": wid,
-            "title": w.get("title", ""),
-            "work_card_id": root_id,
-            "last_active_at": w.get("last_active_at", ""),
-            "card_count": w.get("card_count", 0),
-            # [角色机制 5710] 未处理警报数：左栏项目行红点的数据源。
-            "open_alarms": len(role_room.list_alarms(wid, "open")),
+            **_nav_project_header(w, metas, act),
+            "open_alarms": open_alarms,
             "cards": cards,
             # [职能入口 2026-10-22] 职能清单（不在 cards 表里）
             "functions": _functions,
@@ -765,7 +798,19 @@ async def _build_nav():
             # [对齐场入口 2026-11-11] 开着的对齐场（临时入口，职能上方）
             "aligns": _aligns,
         })
+    projects.sort(key=lambda w: w["last_active_at"], reverse=True)
     return {"projects": projects}
+
+
+_NAV_IO = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nav-scan")
+
+
+def _nav_project_facts(work_id: str):
+    # 同一份卡元数据和活跃度既供项目排序，也供卡树。
+    metas = activity.nav_card_metas(work_id)
+    return (metas, activity.compute_card_activity(work_id, metas),
+            _scan_report_events(work_id), _deploy_done_map(work_id),
+            len(role_room.list_alarms(work_id, "open")))
 
 
 @router.get("/nav/children")
@@ -787,14 +832,13 @@ async def get_nav_children(work_id: str = "", parent: str = ""):
     root_id = w.get("work_card_id", "")
     if parent and not card_store.card_exists(work_id, parent):
         return _err(404, f"卡片不存在: {parent}")
-    metas = list(await asyncio.to_thread(
-        activity.iter_card_metas, work_id))
+    metas = await asyncio.to_thread(activity.nav_card_metas, work_id)
     child_count: dict[str, int] = {}
     for m in metas:
         p = m.get("parent", "")
         if p:
             child_count[p] = child_count.get(p, 0) + 1
-    act = await asyncio.to_thread(activity.compute_card_activity, work_id)  # 同 /api/nav：挪线程池
+    act = await asyncio.to_thread(activity.compute_card_activity, work_id, metas)
     # [左栏标记·蓝点 2026-11-05] 与 /api/nav 同口径：事件流扫＋差事账。
     rep_ms = await asyncio.to_thread(_scan_report_events, work_id)
     dep_done = await asyncio.to_thread(_deploy_done_map, work_id)
@@ -838,6 +882,8 @@ async def get_health(request: Request):
 
     另外顺带报三样运维要的数：keep-alive 超时、日志目录、当前访问日志行数。
     """
+    from . import access_log
+
     stamp = {}
     try:
         stamp = dict(getattr(request.app.state, "build_stamp", {}) or {})
@@ -867,6 +913,7 @@ async def get_health(request: Request):
         "build": stamp,
         "logs_dir": str(logs),
         "access_log_lines": n_access,
+        "access_log_dropped": access_log.dropped_logs(),
         "loop_lag_ms": lag,
         "serving_loop_lag_ms": lag_serving,
         "now": time.time(),
@@ -1366,7 +1413,7 @@ async def get_work_card(work_id: str, card_id: str, projection: str = ""):
     **99.5% 是 body**（requirements 285KB ＋ 1800+ 行 history 201KB ＋
     status_block 17KB），meta 只有 2.7KB。首屏等这 500KB 是纯浪费。
     """
-    if work_store.read_work(work_id) is None:
+    if await asyncio.to_thread(work_store.read_work_header, work_id) is None:
         return _err(404, f"剧本不存在: {work_id}")
     if projection == "meta":
         # 窄投影：正文不读。角色卡/职能卡的角色与职能摘要同属「右栏载荷」，
@@ -2191,7 +2238,7 @@ async def get_card_timeline(work_id: str, card_id: str, frm: int = Query(0, alia
     可回溯的时序真相（C4 二合一——过程与思考合流，不再分 /stream 与 /tokens
     两路重放）。实时增量仍走两条 SSE（见下方端点）。
     """
-    if work_store.read_work(work_id) is None:
+    if await asyncio.to_thread(work_store.read_work_header, work_id) is None:
         return _err(404, f"剧本不存在: {work_id}")
     if card_id == _coord_store().PROJECT_AGENT_ID:
         from . import coordination_runner, payload_cap
@@ -2452,7 +2499,8 @@ async def _merged_sse(sources: list[tuple[str, Any]], timeout: float = 10.0):
 
 
 @router.get("/works/{work_id}/cards/{card_id}/stream")
-async def stream_card_events(work_id: str, card_id: str, frm: int = Query(0, alias="from"),
+async def stream_card_events(request: Request, work_id: str, card_id: str,
+                             frm: int = Query(0, alias="from"),
                              from_t: int = Query(0, alias="fromT"),
                              tokens: int = Query(0), replay: int = Query(0),
                              session: str = Query("")):
@@ -2491,13 +2539,31 @@ async def stream_card_events(work_id: str, card_id: str, frm: int = Query(0, ali
         except (ValueError, CardNotFoundError) as exc:
             return _err(404, str(exc))
 
+    # [2026-11-26 · SSE 断点续传] 浏览器掉线自动重连带 Last-Event-ID（服务端
+    # 逐帧发 id:）。改前重连拿原 URL ⇒ from=0/replay=1 全量重放再来一遍，越卡
+    # 越掉越掉越放。现在：有断点游标就续，URL 重放参数只在首连生效。统一 seq
+    # 轴 ⇒ 一个游标驱动过程/逐字两路（客户端内存态掉线期间不丢，无需补字）。
+    _lid = 0
+    resumed = None
+    last_id = request.headers.get("last-event-id") or ""
+    try:
+        if tokens and ":" in last_id:
+            last_process, last_token = map(int, last_id.split(":"))
+            if last_process >= 0 and last_token >= 0:
+                resumed = (last_process + 1, last_token + 1)
+        else:
+            _lid = int(last_id or 0)
+    except (TypeError, ValueError):
+        _lid = 0
+
     if not tokens:
         async def gen():
             yield "retry: 3000\n\n"
             # [5702 · C-1 2026-10-20] 真推送：订阅 journal（先补 from 之后的存量，再随
             # emit 的 fanout 实时送达），不再每 0.4s 全量拷贝一次 journal。
             # from=0 → 游标落在末帧（零重放）；from>0 → 断点续传（语义不变）。
-            start = frm if frm > 0 else event_stream.journal_last_seq(work_id, _skey) + 1
+            start = (_lid + 1) if _lid > 0 else (frm if frm > 0 else
+                event_stream.journal_last_seq(work_id, _skey) + 1)
             it = event_stream.subscribe(work_id, _skey, from_seq=start)
             nxt = None
             try:
@@ -2517,7 +2583,9 @@ async def stream_card_events(work_id: str, card_id: str, frm: int = Query(0, ali
                         evt = task.result()
                     except StopAsyncIteration:
                         break
-                    yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                    _sq = evt.get("seq")
+                    _idl = f"id: {_sq}\n" if isinstance(_sq, int) and _sq > 0 else ""
+                    yield f"{_idl}data: {json.dumps(evt, ensure_ascii=False)}\n\n"
             finally:
                 if nxt is not None:
                     nxt.cancel()
@@ -2533,15 +2601,18 @@ async def stream_card_events(work_id: str, card_id: str, frm: int = Query(0, ali
         )
 
     # ---- 合并模式：过程帧(e) + 逐字帧(t) 共用一条连接 ----
-    start_e = frm if frm > 0 else event_stream.journal_last_seq(work_id, _skey) + 1
-    if replay and not frm and card_id == _coord_store().PROJECT_AGENT_ID:
+    start_e = ((_lid + 1) if _lid > 0 else
+               (frm if frm > 0 else event_stream.journal_last_seq(work_id, _skey) + 1))
+    if resumed is None and _lid <= 0 and replay and not frm and card_id == _coord_store().PROJECT_AGENT_ID:
         for frame in reversed(event_stream.journal_of(work_id, _skey)):
             if frame.get("type") == "run_start":
                 start_e = frame["seq"]
                 break
     # 逐字游标：fromT > 0 用它；否则退回 from（同一 seq 轴）；都没有 ⇒
     # replay=1 从本 run 首帧回放，否则落在末帧（不重放）——与原 /tokens 同口径。
-    if from_t > 0:
+    if _lid > 0:
+        start_t = _lid + 1
+    elif from_t > 0:
         start_t = from_t
     elif frm > 0:
         start_t = frm
@@ -2556,9 +2627,14 @@ async def stream_card_events(work_id: str, card_id: str, frm: int = Query(0, ali
                 break
     else:
         start_t = event_stream.token_journal_last_seq(work_id, _skey) + 1
+    if resumed is not None:
+        start_e, start_t = resumed
 
     async def gen_merged():
         yield "retry: 3000\n\n"
+        delivered = {"e": start_e - 1, "t": start_t - 1}
+        if delivered["t"] > event_stream.token_journal_last_seq(work_id, _skey):
+            delivered["t"] = 0
         sources = [
             ("e", event_stream.subscribe(work_id, _skey, from_seq=start_e)),
             ("t", event_stream.subscribe_tokens(work_id, _skey, from_seq=start_t)),
@@ -2569,7 +2645,14 @@ async def stream_card_events(work_id: str, card_id: str, frm: int = Query(0, ali
                 continue
             payload = dict(frame)
             payload["ch"] = tag
-            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            if tag == "e" and frame.get("type") == "resync":
+                delivered["e"] = event_stream.journal_last_seq(work_id, _skey)
+            seq = frame.get("seq")
+            _idl = ""
+            if isinstance(seq, int) and seq > 0:
+                delivered[tag] = max(delivered[tag], seq)
+                _idl = f"id: {delivered['e']}:{delivered['t']}\n"
+            yield f"{_idl}data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(
         gen_merged(),
@@ -2784,7 +2867,7 @@ async def get_card_sessions(work_id: str, card_id: str):
     [2026-11-19 性能批次二] 走窄读（sessions/created_at 两列）——原 read_card
     全行读只为拿这两个字段（基线：会话标签列表中位 1.01s / P95 8.86s）。
     """
-    if work_store.read_work(work_id) is None:
+    if await asyncio.to_thread(work_store.read_work_header, work_id) is None:
         return _err(404, f"剧本不存在: {work_id}")
     light = await card_store.read_card_sessions_light(work_id, card_id)
     if light is None:
@@ -3208,7 +3291,7 @@ async def post_goal_command(work_id: str, card_id: str, req: dict):
 # 只读内存态，不进任何模型输入，不拦截任何调用——不是闸。
 @router.get("/works/{work_id}/cards/{card_id}/progress")
 async def get_work_progress(work_id: str, card_id: str, session: str = Query("")):
-    if work_store.read_work(work_id) is None:
+    if await asyncio.to_thread(work_store.read_work_header, work_id) is None:
         return _err(404, f"剧本不存在: {work_id}")
     # [席位会话] 进度按会话键记——问 seat（card@N）只报它自己的回合。
     st = progress.get_stage(work_id, str(session or "") or card_id)
@@ -4421,6 +4504,8 @@ async def _run_message(work_id: str, card_id: str, content: str,
     except Exception as exc:  # noqa: BLE001 角色同步异常不影响本回合返回
         logger.error("[role] 回合收口同步异常 work=%s card=%s: %s",
                      work_id, card_id, exc)
+    # POST 结算后前端会读 timeline，等待本会话已排队的事件。
+    await event_log.drain(work_id, sid)
     return result
 
 

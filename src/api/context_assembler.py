@@ -211,7 +211,7 @@ def _load_direct_child_status(work_id: str, parent_id: str) -> list[dict[str, An
     return rows
 
 
-def _load_current_card_state(work_id: str, card_id: str
+def _load_current_card_state(work_id: str, card_id: str, *, facts_only: bool = False
                              ) -> tuple[dict[str, Any], dict[str, str]]:
     """当前卡正文三块 ＋ 影子四节（**150 区常驻用，一次 IO 拿全**）。
 
@@ -219,34 +219,26 @@ def _load_current_card_state(work_id: str, card_id: str
     模型不必每轮 read_card / read_shadow。取数与渲染分离（本函数只取数）。
     取不到（卡不存在/库异常）⇒ 空 dict，渲染器按「空块不出现」自然降级。
     """
+    body_columns = ("status_block",) if facts_only else ("mission", "status_block", "requirements")
+    shadow_columns = ("progress", "coordination", "artifacts", "note")
+    if not facts_only:
+        shadow_columns += ("iterations",)
+
     def _fn(conn: Any) -> tuple[dict[str, Any], dict[str, str]]:
         row = conn.execute(
-            "SELECT mission, status_block, requirements FROM cards WHERE card_id = ?",
+            f"SELECT {', '.join(body_columns)} FROM cards WHERE card_id = ?",
             (card_id,),
         ).fetchone()
         if row is None:
             return ({}, {})
-        body = {
-            "mission": row["mission"] or "",
-            "status_block": row["status_block"] or "",
-            "requirements": row["requirements"] or "",
-        }
+        body = {key: row[key] or "" for key in body_columns}
         sh = conn.execute(
             # [卡片笔记 2026-10-27] 带上 note：笔记常驻 150 区（本卡私有）。
-            "SELECT progress, coordination, artifacts, iterations, note "
+            f"SELECT {', '.join(shadow_columns)} "
             "FROM shadows WHERE owner_card_id = ?",
             (card_id,),
         ).fetchone()
-        shadow = (
-            {
-                "progress": sh["progress"] or "",
-                "coordination": sh["coordination"] or "",
-                "artifacts": sh["artifacts"] or "",
-                "iterations": sh["iterations"] or "",
-                "note": (sh["note"] if "note" in sh.keys() else "") or "",
-            }
-            if sh is not None else {}
-        )
+        shadow = {key: sh[key] or "" for key in shadow_columns} if sh is not None else {}
         return (body, shadow)
 
     try:
@@ -543,7 +535,7 @@ def _load_cards_index_light(work_id: str) -> list[dict[str, Any]]:
 
 def refresh_tail_facts(ctx: context_regions.RegionCtx, work_id: str,
                        card_id: str) -> None:
-    """**同一逻辑回合内**刷新当轮事实（清单 ＋ 直接子卡现状 ＋ 对象卡正文）。
+    """同一逻辑回合内刷新本卡现状和影子、清单、子卡现状及对象卡正文。
 
     [批二·按任务缩量 2026-11-20 · 成本优化任务书 §二.3] 清单与子卡现状走
     **tail 通道**（每个请求重渲染），但它们的数据取自**回合开始时**装配的
@@ -556,6 +548,11 @@ def refresh_tail_facts(ctx: context_regions.RegionCtx, work_id: str,
     只刷 tail 绑定的数据：system 通道的区走同回合缓存（稳定前缀不动）。
     已有卡保留原正稿（依赖区若重渲染仍拿得到全文），新卡只带清单要的列。
     """
+    if ctx.stable_card_prefix:
+        body, shadow = _load_current_card_state(work_id, ctx.card_id, facts_only=True)
+        if body:
+            ctx.cur_body = {**ctx.cur_body, **body}
+            ctx.cur_shadow = shadow
     try:
         light = _load_cards_index_light(work_id)
     except Exception:  # noqa: BLE001 刷新失败＝沿用旧版本，不阻断回合
@@ -802,7 +799,8 @@ def build_context_bundle(work_id: str, current_id: str,
                          with_viewpoints: bool = True,
                          scope_hint: dict[str, Any] | None = None,
                          history_id: str = "",
-                         memory_snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+                         memory_snapshot: dict[str, Any] | None = None,
+                         stable_card_prefix: bool = False) -> dict[str, Any]:
     """一次建好主模型/三席上下文帧；system、history 均由同一注册表渲染。
 
     [2026-11-19 性能批次三] ``with_viewpoints=False``：跳过 viewpoint 剖面的
@@ -819,6 +817,7 @@ def build_context_bundle(work_id: str, current_id: str,
                     function_meta=function_meta, history_extra=history_extra,
                     current_pair_id=current_pair_id, scope_hint=scope_hint,
                     history_id=history_id, memory_snapshot=memory_snapshot)
+    ctx.stable_card_prefix = stable_card_prefix
     main = context_regions.compose_model_context(ctx, profile="main")
     viewpoints = (context_regions.compose_model_context(ctx, profile="viewpoint")
                   if with_viewpoints else None)
@@ -826,7 +825,7 @@ def build_context_bundle(work_id: str, current_id: str,
         "context": ctx,
         "main": main,
         "viewpoints": viewpoints,
-        "regions": main["system_regions"],
+        "regions": main["system_regions"] + main["card_fact_regions"],
     }
 
 

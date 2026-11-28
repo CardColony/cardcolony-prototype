@@ -155,6 +155,8 @@ def startup_init() -> None:
     init_canvas()
     init_git()
     write_pid()
+    if not _procs.is_primary_runner():
+        return
     # [迭代二 S1/R2-③] 孤儿板三查（任务书 S1 步骤 6「进程启动扫 plans/ 全目录」
     # ——终态删/卡无删/卡活留，零时间戳；fail-open：扫描异常不阻断启动）。
     try:

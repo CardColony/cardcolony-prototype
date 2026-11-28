@@ -216,6 +216,9 @@ _NATIVE_GET_TPLS: frozenset[str] = frozenset({
     "/api/works/{}/cards/{}/timeline",
     "/api/card/{}/timeline",
     "/api/works/{}/cards/{}/session",
+    "/api/works/{}/cards/{}/sessions",
+    "/api/works/{}/cards/{}/align-status",
+    "/api/works/{}/coordination/agent/runs",
     "/api/works/{}/cards/{}/progress",
     "/api/works/{}/card-messages/unread",
     # 开页必发的只读 GET——漏进 A 会在 runner 满载时排队 14s（2026-11-05 实证：

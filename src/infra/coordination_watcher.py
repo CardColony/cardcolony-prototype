@@ -723,7 +723,7 @@ async def run_owned_batch(work_id: str, plan_card_id: str, assignment_id: str,
 def _maybe_dispatch(work_id: str, plan_card_id: str, assignment_id: str) -> None:
     """到期先保留磁盘批次，再由属主独占一轮。重启可认领未结批。"""
     from . import policy_runner, procs
-    from ..api import coordination_runner
+    from ..api import coordination_runner, message_runner
 
     key = (work_id, plan_card_id)
     project_agent = plan_card_id == coordination_store.PROJECT_AGENT_ID
@@ -733,7 +733,7 @@ def _maybe_dispatch(work_id: str, plan_card_id: str, assignment_id: str) -> None
             work_id, _current_appt(work_id, plan_card_id))):
         return
     try:
-        loop = asyncio.get_running_loop()
+        asyncio.get_running_loop()
     except RuntimeError:
         return
     window = None if project_agent else merge_window_sec(work_id, plan_card_id)
@@ -770,7 +770,7 @@ def _maybe_dispatch(work_id: str, plan_card_id: str, assignment_id: str) -> None
             _maybe_dispatch(work_id, plan_card_id, assignment_id)
 
     _weak_dispatching.add(key)
-    _track(loop.create_task(_run()))
+    message_runner._spawn_tracked(_run(), work_id=work_id, card_id=plan_card_id)
 
 
 # ---------------------------------------------------------------- 到期与 tick
@@ -779,12 +779,6 @@ _running_turns: set[tuple[str, str]] = set()
 _dispatching: set[tuple[str, str]] = set()
 _STRONG_REASONS = ("review_due", "appoint", "user_wake", "direct_node", "weak_wake")
 _PROJECT_STRONG_REASONS = ("weak_wake", "user_wake")
-
-
-def _track(task: asyncio.Task) -> None:
-    from ..storage.event_log import _pending
-    _pending.add(task)
-    task.add_done_callback(_pending.discard)
 
 
 async def run_owned_turn(work_id: str, plan_card_id: str, assignment_id: str,
@@ -856,11 +850,13 @@ async def dispatch_turn(work_id: str, plan_card_id: str, assignment_id: str,
 
 def _spawn_strong_turn(work_id: str, plan_card_id: str, assignment_id: str,
                        trigger: str, request_id: str) -> bool:
+    from ..api import message_runner
+
     key = (work_id, plan_card_id)
     if key in _running_turns or key in _dispatching:
         return False
     try:
-        loop = asyncio.get_running_loop()
+        asyncio.get_running_loop()
     except RuntimeError:
         return False
 
@@ -873,7 +869,7 @@ def _spawn_strong_turn(work_id: str, plan_card_id: str, assignment_id: str,
             _dispatching.discard(key)
 
     _dispatching.add(key)
-    _track(loop.create_task(_run()))
+    message_runner._spawn_tracked(_run(), work_id=work_id, card_id=plan_card_id)
     return True
 
 
@@ -906,6 +902,8 @@ def install() -> None:
     ``procs.is_primary_runner()`` 自查闸（all 单进程或 runner-0）；
     web/condense 装载调用直接跳过。
     """
+    from ..api import message_runner
+
     global _TASK
     if _TASK is not None:
         return
@@ -929,7 +927,7 @@ def install() -> None:
                                 tick(d.name, project_only=True)
                                 if d.name not in _delivery_recovery:
                                     _delivery_recovery.add(d.name)
-                                    _track(asyncio.create_task(_recover_deliveries(d.name)))
+                                    message_runner._spawn_tracked(_recover_deliveries(d.name), work_id=d.name)
                             except Exception as exc:
                                 logger.warning("[coordination_watcher] tick 失败 work=%s: %s", d.name, exc)
             except Exception as exc:  # noqa: BLE001 单轮失败不终止循环

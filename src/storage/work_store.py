@@ -92,6 +92,18 @@ def list_works() -> list[dict[str, Any]]:
     # 局部 import：activity 顶层要读 work.json（read_work），避免顶层循环
     from . import activity
 
+    works = list_work_headers()
+    for data in works:
+        wid = data["work_id"]
+        _apply_root_title(wid, data)
+        data["card_count"] = _card_count(wid)
+        data["last_active_at"] = activity.work_last_active(wid)
+    works.sort(key=lambda w: w.get("last_active_at") or "", reverse=True)
+    return works
+
+
+def list_work_headers() -> list[dict[str, Any]]:
+    """读取未删除项目的 work.json，按目录 ID 排序。"""
     works: list[dict[str, Any]] = []
     if not WORKS_DIR.exists():
         return works
@@ -106,15 +118,10 @@ def list_works() -> list[dict[str, Any]]:
         except Exception as exc:
             logger.warning("解析 work.json 失败，跳过 %s: %s", jf, exc)
             continue
-        if data.get("deleted_at"):
+        if not isinstance(data, dict) or data.get("deleted_at"):
             continue          # [删项目 2026-10-21] 标记删除的项目不再出现在列表里
-        _apply_root_title(p.name, data)
-        data["card_count"] = _card_count(p.name)
-        data["last_active_at"] = activity.work_last_active(p.name)
+        data["work_id"] = p.name
         works.append(data)
-    # 两段稳定排序：先并列收尾键 work_id 升序，再按活跃降序（空串最旧、排末位）
-    works.sort(key=lambda w: str(w.get("work_id", "")))
-    works.sort(key=lambda w: w.get("last_active_at") or "", reverse=True)
     return works
 
 
@@ -141,7 +148,15 @@ def set_rules(work_id: str, rules: dict[str, str]) -> None:
 
 
 def read_work(work_id: str) -> Optional[dict[str, Any]]:
-    """读 work.json；不存在返回 None。"""
+    """读 work.json，并以根卡标题为项目名称。"""
+    data = read_work_header(work_id)
+    if data is not None:
+        _apply_root_title(work_id, data)
+    return data
+
+
+def read_work_header(work_id: str) -> Optional[dict[str, Any]]:
+    """只读取项目文件，供存在性检查和读取项目自身字段使用。"""
     jf = _work_json(work_id)
     if not jf.exists():
         return None
@@ -150,9 +165,7 @@ def read_work(work_id: str) -> Optional[dict[str, Any]]:
     except Exception as exc:
         logger.warning("解析 work.json 失败 %s: %s", jf, exc)
         return None
-    if isinstance(data, dict):
-        _apply_root_title(work_id, data)   # 根卡名＝项目名（读时派生）
-    return data
+    return data if isinstance(data, dict) else None
 
 
 def write_work(work_id: str, data: dict[str, Any]) -> None:

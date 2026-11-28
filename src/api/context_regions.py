@@ -60,6 +60,7 @@ class RegionCtx:
     # cur_shadow＝{progress,coordination,artifacts,iterations}。
     cur_body: dict[str, Any] = field(default_factory=dict)
     cur_shadow: dict[str, str] = field(default_factory=dict)
+    stable_card_prefix: bool = False
     #: [harness 提示词注入 2026-10-28 · 第三道接口] 本轮的注入提示（装配时取走并清空）。
     #: 只在**这一轮**的 system 里出现：整轮共用、不进会话历史、不唤醒。
     pending_inject: list[str] = field(default_factory=list)
@@ -629,7 +630,25 @@ REGION_TABLE: list[dict[str, Any]] = [
         "delivery": "system",
         "profiles": ("main", "viewpoint", "draft"),
         "source": "当前卡身份 ＋ 正文三块 ＋ 影子三节（常驻；取数在装配层一次完成）",
-        "render": lambda ctx: render_current_card_region(ctx),
+        "render": lambda ctx: render_current_card_region(
+            ctx, part="stable" if ctx.stable_card_prefix else "all"),
+        "count": 1,
+    },
+    {
+        "key": "current_card_facts",
+        "control_key": "current_card",
+        "order": 151,
+        "name": "当前卡现状与影子",
+        "channel": "messages",
+        "seats": ("main",),
+        "owner": "context",
+        "source_owner": "assembler",
+        "delivery": "tail",
+        "profiles": ("main",),
+        "source": "当前卡现状和私有影子，工具续跳前刷新",
+        "render": lambda ctx: _as_tail_facts(
+            "〔当前卡现状与影子〕", render_current_card_region(ctx, part="facts"))
+        if ctx.stable_card_prefix else [],
         "count": 1,
     },
     {
@@ -648,6 +667,7 @@ REGION_TABLE: list[dict[str, Any]] = [
         "delivery": "system",
         "profiles": ("main", "viewpoint", "draft"),
         "source": "当前卡 meta 的 auto_mode/goal/goal_state/goal_rounds（非 auto ⇒ 空串）",
+        "stable_prefix_tail_marker": "〔当前卡目标〕",
         "render": lambda ctx: render_goal_region(ctx.cur_meta),
         "count": lambda ctx, text: 1 if text else 0,
     },
@@ -1216,11 +1236,6 @@ def _render_prior_for(ctx: RegionCtx, key: str) -> list[dict[str, Any]]:
     return []
 
 
-def _is_enabled(ctx: RegionCtx, spec: dict[str, Any]) -> bool:
-    ctl = (ctx.controls or {}).get(spec["key"])
-    return not (isinstance(ctl, dict) and ctl.get("enabled") is False)
-
-
 def render_registered_regions(
     ctx: RegionCtx,
     *,
@@ -1237,33 +1252,40 @@ def render_registered_regions(
     for spec in sorted(REGION_TABLE, key=lambda s: s["order"]):
         if profile not in spec.get("profiles", ()):
             continue
-        if spec.get("delivery") not in deliveries or not _is_enabled(ctx, spec):
+        tail_marker = spec.get("stable_prefix_tail_marker") if ctx.stable_card_prefix else None
+        delivery = "tail" if tail_marker else spec.get("delivery")
+        if delivery not in deliveries:
             continue
         if source_owner is not None and spec.get("source_owner") != source_owner:
             continue
-        ctl = (ctx.controls or {}).get(spec["key"])
+        ctl = (ctx.controls or {}).get(spec.get("control_key", spec["key"]))
         order = spec["order"]
-        if isinstance(ctl, dict) and isinstance(ctl.get("order"), int):
-            order = ctl["order"]
+        if isinstance(ctl, dict):
+            if ctl.get("enabled") is False:
+                continue
+            if isinstance(ctl.get("order"), int):
+                order = ctl["order"]
         # [F12 · 2026-10-31 区级异常隔离（对齐 dsh projection-assembler:247-258）]
         # 单区渲染炸了 ⇒ 记日志、跳过该区、**不中断整轮装配**——改前一个区抛异常
         # 整个 render_registered_regions 陪葬，模型一个字都收不到。
         try:
             payload = spec["render"](ctx)
+            if tail_marker:
+                payload = _as_tail_facts(tail_marker, payload)
         except Exception as exc:  # noqa: BLE001 单区失败不炸整轮
             logger.error(
                 "[region] 区渲染异常（跳过该区、其余照常）key=%s order=%s name=%s: "
                 "%s: %s", spec["key"], order, spec["name"], type(exc).__name__, exc)
             continue
         # user prompt 允许空文本（它仍是一个消息位）；其他空 payload 表示无来源。
-        if not payload and spec.get("delivery") != "user":
+        if not payload and delivery != "user":
             continue
         count_fn = spec.get("count", 0)
         entries = count_fn(ctx, payload) if callable(count_fn) else count_fn
         out.append({
             "key": spec["key"], "order": order, "name": spec["name"],
-            "channel": spec["channel"], "seats": spec["seats"],
-            "delivery": spec["delivery"], "source_owner": spec.get("source_owner", "context"),
+            "channel": "messages" if tail_marker else spec["channel"], "seats": spec["seats"],
+            "delivery": delivery, "source_owner": spec.get("source_owner", "context"),
             "payload": payload, "entries": entries,
         })
     out.sort(key=lambda r: r["order"])
@@ -1298,6 +1320,8 @@ def compose_model_context(
     """
     request_ctx = replace(
         ctx,
+        stable_card_prefix=(ctx.stable_card_prefix and profile == "main"
+                            and system_override is None and system_prefix is None),
         request_prior=prior_messages,
         request_prior_key=prior_key,
         request_user=user_content,
@@ -1405,10 +1429,17 @@ def compose_model_context(
             for m in r["payload"]]
     tail = [m for r in rendered_dyn if r["delivery"] == "tail"
             for m in r["payload"]]
+    card_fact_regions = [
+        {"order": row["order"], "name": row["name"], "channel": row["channel"],
+         "seats": row["seats"], "entries": row["entries"], "text": row["payload"][0]["content"]}
+        for row in rendered_dyn
+        if row["delivery"] == "tail" and row["key"] in ("current_card_facts", "goal")
+    ]
     return {
         "system_prompt": sys_part["system_prompt"],
         "neutral_context": sys_part["neutral_context"],
         "system_regions": sys_part["system_regions"],
+        "card_fact_regions": card_fact_regions,
         "prior_messages": prior,
         "user_prompt": user_prompt,
         "turn_once": once,
@@ -1869,7 +1900,7 @@ def _number_lines(text: str) -> str:
     return "\n".join(out)
 
 
-def render_current_card_region(ctx: "RegionCtx") -> str:
+def render_current_card_region(ctx: "RegionCtx", *, part: str = "all") -> str:
     """150 区渲染：当前卡身份 ＋ 正文三块 ＋ 影子三节（**常驻**）。
 
     [常驻当前卡 2026-10-19 · permexp] 用户令：卡片自己的现状与影子必须在上下文里，
@@ -1891,7 +1922,8 @@ def render_current_card_region(ctx: "RegionCtx") -> str:
 
     third = _THIRD_BLOCK_NAME_BY_TREE.get(ctx.project_class or "", "需求文档")
     body = ctx.cur_body or {}
-    lines = ["## 当前卡", f"{cur['card_id']} · {cur['title']}"]
+    identity = f"{cur['card_id']} · {cur['title']}"
+    lines = [identity] if part == "facts" else ["## 当前卡", identity]
 
     # ============================================================
     # [卡面区域语义 2026-10-28 · 用户令「模型根本没真正理解卡面各区域的含义和用法，
@@ -1941,24 +1973,29 @@ def render_current_card_region(ctx: "RegionCtx") -> str:
             "*谁写：本卡自己；上级、接手的人、下游卡都靠它判断「这卡到哪了、能不能用」。*"
         ),
     }
-    lines += [
-        "",
-        "## 卡面三块：每块只回答一个问题",
-        "**三块是一条链**：使命（为什么存在）→ 需求文档（做到什么算完成）→ 现状（现在到哪）。"
-        "后一块以前一块为判据；**同一件事不要在两块重复**。",
-        "**最常见的三种写混**（都是实测发生过的）："
-        "① 把「我打算先做 A 再做 B」写进现状——那是计划，不是事实；"
-        "② 把「已经改完 a.py」写进需求文档——那是进度，不是要求；"
-        "③ 把「要支持导出」写进现状——那是需求，该在需求文档。",
-        # [行号定位 2026-10-29 · 用户令「为什么不是代码代劳」] 给行号＝不用复制原文。
-        "**行号是给你用的**：现状与需求文档的内容逐行标了号（形如 `12│ 内容`）。"
-        "要改某几行 ⇒ lines 填 12 或 12-15（1 起算、含两端），代码按行替换，"
-        "**不用抄原文**。行号只是给你看的，不要写进 new_string。"
-        "需求文档的号按**正稿**标（上下文只给正稿）；改草稿的行号在 "
-        "edit_requirements 的回执里——它带草稿全文的标号。",
-    ]
+    if part != "facts":
+        lines += [
+            "",
+            "## 卡面三块：每块只回答一个问题",
+            "**三块是一条链**：使命（为什么存在）→ 需求文档（做到什么算完成）→ 现状（现在到哪）。"
+            "后一块以前一块为判据；**同一件事不要在两块重复**。",
+            "**最常见的三种写混**（都是实测发生过的）："
+            "① 把「我打算先做 A 再做 B」写进现状——那是计划，不是事实；"
+            "② 把「已经改完 a.py」写进需求文档——那是进度，不是要求；"
+            "③ 把「要支持导出」写进现状——那是需求，该在需求文档。",
+            # [行号定位 2026-10-29 · 用户令「为什么不是代码代劳」] 给行号＝不用复制原文。
+            "**行号是给你用的**：现状与需求文档的内容逐行标了号（形如 `12│ 内容`）。"
+            "要改某几行 ⇒ lines 填 12 或 12-15（1 起算、含两端），代码按行替换，"
+            "**不用抄原文**。行号只是给你看的，不要写进 new_string。"
+            "需求文档的号按**正稿**标（上下文只给正稿）；改草稿的行号在 "
+            "edit_requirements 的回执里——它带草稿全文的标号。",
+        ]
 
     for name, key in (("使命", "mission"), ("现状", "status_block"), (third, "requirements")):
+        if part == "stable" and key == "status_block":
+            continue
+        if part == "facts" and key != "status_block":
+            continue
         text = str(body.get(key) or "").strip()
         # 骨架模板（「（本卡作用/目标…）」这类）不是内容：常驻进去会让模型
         # 把模板当既有事实照抄（实测 system prompt 里整段模板原样出现）。
@@ -1992,6 +2029,8 @@ def render_current_card_region(ctx: "RegionCtx") -> str:
             # 拿错去改」的问题了。
             lines += ["", text if key == "mission" else _number_lines(text)]
 
+    if part == "stable":
+        return "\n".join(lines)
     shadow = ctx.cur_shadow or {}
     sh_lines: list[str] = []
     # [影子区域语义 2026-10-28] 与三块同口径：**定义跟着内容走**。

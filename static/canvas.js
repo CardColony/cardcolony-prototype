@@ -25,7 +25,7 @@ import { escapeHtml } from "./esm/util.js?v=30";
 // 右栏"读全文"用与对话页同一份 Markdown 渲染（不另造一套）
 import { renderMarkdown } from "./esm/md.js?v=31";
 import { store } from "./esm/store.js?v=30";
-import { RenderNav } from "./esm/nav_system.js?v=78";
+import { RenderNav } from "./esm/nav_system.js?v=79";
 import { notify, markReachable, call as apiCall } from "./esm/api.js?v=57";
 
 let __VIEW_RESTORED__ = false;   // [F2⑥] 视图态仅首次恢复
@@ -7592,7 +7592,18 @@ const WORK_ID = window.__WORK_ID__;
     try {
       const es = new EventSource(`/api/works/${WORK_ID}/events?cards=1`);
       _workEs = es;
+      let catchUpTimer = 0;
+      const catchUp = () => {
+        clearTimeout(catchUpTimer);
+        catchUpTimer = setTimeout(() => {
+          if (_workEs !== es) return;
+          reloadCanvas({ silent: true }).catch(() => {});
+          pollPulse().catch(() => {});
+        }, 250);
+      };
+      es.addEventListener("fanin-recovered", catchUp);
       es.onopen = () => {
+        if (_workEs !== es) return;
         _workEsHealthy = true;
         _workEsLastMsg = Date.now();
         // 长连接恢复 ⇒ 可达性闩解开（与 workspace.js 同口径，提示一次「服务已恢复」）
@@ -7607,15 +7618,16 @@ const WORK_ID = window.__WORK_ID__;
         // （静默＝不弹骨架屏，画布上已有内容。）
         if (_workEsDropped) {
           _workEsDropped = false;
-          reloadCanvas({ silent: true }).catch(() => { /* 补齐失败零阻断 */ });
-          pollPulse().catch(() => { /* 周期校准继续兜底 */ });
+          catchUp();
         }
       };
       es.onerror = () => {
+        if (_workEs !== es) return;
         _workEsHealthy = false; /* 断线 ⇒ 兜底接管 */
         _workEsDropped = true;  /* 记住"断过"⇒ 重连时补齐 */
       };
       es.onmessage = (m) => {
+        if (_workEs !== es) return;
         _workEsHealthy = true;
         _workEsLastMsg = Date.now();
         let evt = null;

@@ -196,6 +196,100 @@ async def test_outbound_material_once_per_request(sandbox, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_current_card_facts_leave_shared_wire_prefix_intact(sandbox, monkeypatch):
+    """只改自己的现状，独立回合仍共享后面的正稿和依赖文档。"""
+    from src.storage import card_store
+
+    async def first_request(enabled, status):
+        monkeypatch.setenv("CONTEXT_STABLE_CARD_PREFIX", "1" if enabled else "0")
+        world = await _mk_world(sandbox)
+        await card_store.update_card(
+            world["wid"], world["mid"],
+            {"status_block": status, "requirements": "本卡验收正稿\n" + ("保留完整判据。\n" * 400)},
+            "准备当前卡材料",
+        )
+        recorder = await _run_turn(world["wid"], world["mid"], TurnScript(), monkeypatch)
+        return recorder.requests[0]
+
+    old = [await first_request(False, status) for status in ("旧版现状甲", "新版现状乙")]
+    new = [await first_request(True, status) for status in ("旧版现状甲", "新版现状乙")]
+    assert old[0]["body"]["messages"][0] != old[1]["body"]["messages"][0]
+    assert new[0]["body"]["messages"][0] == new[1]["body"]["messages"][0]
+    old_common = lcp_bytes(*(r["raw"].decode("utf-8") for r in old))
+    new_common = lcp_bytes(*(r["raw"].decode("utf-8") for r in new))
+    assert new_common > old_common + 8000
+    for recorded, status in zip(new, ("旧版现状甲", "新版现状乙")):
+        messages = recorded["body"]["messages"]
+        system = messages[0]["content"]
+        assert "本卡验收正稿" in system and "上位需求正稿 v1.0" in system
+        assert status not in system
+        user_pos = next(i for i, m in enumerate(messages) if m["role"] == "user")
+        facts = [m["content"] for m in messages[user_pos + 1:]
+                 if m.get("content", "").startswith("〔当前卡现状与影子〕")]
+        assert len(facts) == 1 and f"1│ {status}" in facts[0]
+    print(f"当前卡现状变化，实际出站公共前缀 {old_common} B -> {new_common} B")
+
+
+@pytest.mark.asyncio
+async def test_outbound_current_card_facts_refresh_with_tools(sandbox, monkeypatch):
+    """工具续跳读新版现状与影子，旧值不会留在请求的前置材料中。"""
+    from src.storage import card_db, card_store, shadow_store
+
+    monkeypatch.setenv("CONTEXT_STABLE_CARD_PREFIX", "1")
+    world = await _mk_world(sandbox)
+    wid, card = world["wid"], world["mid"]
+    await card_store.update_card(wid, card, {"status_block": "旧现状标记-alpha"}, "铺现状")
+    await shadow_store.write_note(wid, card, "旧笔记标记-alpha")
+    assert await shadow_store.read_note(wid, card) == "旧笔记标记-alpha"
+
+    def update_facts():
+        _sync_update_child(wid, card, "新现状标记-beta")
+        card_db.write_sync(wid, lambda conn: conn.execute(
+            "UPDATE shadows SET note=? WHERE owner_card_id=?",
+            ("新笔记标记-beta", card),
+        ))
+
+    recorder = await _run_turn(wid, card, TurnScript(on_first_hop=update_facts), monkeypatch)
+    assert len(recorder.requests) == 2
+    first, later = (r["body"]["messages"] for r in recorder.requests)
+    assert first[0] == later[0]
+    facts = [[m["content"] for m in messages if isinstance(m.get("content"), str)
+              and m["content"].startswith("〔当前卡现状与影子〕")]
+             for messages in (first, later)]
+    assert len(facts[0]) == len(facts[1]) == 1
+    assert "旧现状标记-alpha" in facts[0][0] and "旧笔记标记-alpha" in facts[0][0]
+    assert "新现状标记-beta" in facts[1][0] and "新笔记标记-beta" in facts[1][0]
+    assert "旧现状标记-alpha" not in facts[1][0] and "旧笔记标记-alpha" not in facts[1][0]
+    calls = [tc for m in later for tc in (m.get("tool_calls") or [])]
+    results = [m for m in later if m["role"] == "tool"]
+    assert len(calls) == len(results) == 1 and calls[0]["id"] == results[0]["tool_call_id"]
+
+
+def test_card_prefix_respects_render_profile_and_region_controls(sandbox):
+    ctx = context_regions.RegionCtx(
+        cur={"card_id": "card_test", "title": "测试卡"},
+        cur_body={"status_block": "本卡自己的现状"},
+        cur_meta={"auto_mode": True, "goal": "测试目标", "goal_rounds": 1},
+        stable_card_prefix=True,
+    )
+    main = context_regions.compose_model_context(ctx, profile="main")
+    ctx.cur_meta["goal_rounds"] = 2
+    updated = context_regions.compose_model_context(ctx, profile="main")
+    assert main["system_prompt"] == updated["system_prompt"]
+    assert "测试目标" not in updated["system_prompt"]
+    assert any("已跑轮次：2" in m["content"] for m in updated["turn_tail"])
+    for profile in ("viewpoint", "draft"):
+        request = context_regions.compose_model_context(ctx, profile=profile)
+        assert "本卡自己的现状" in request["system_prompt"]
+        assert "测试目标" in request["system_prompt"]
+    ctx.controls = {"current_card": {"enabled": False}, "goal": {"enabled": False}}
+    ctx._system_render_cache.clear()
+    disabled = context_regions.compose_model_context(ctx, profile="main")
+    assert disabled["card_fact_regions"] == []
+    assert "本卡自己的现状" not in disabled["system_prompt"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("seat", ["ds-v41-flash-eco-amr", "glm-53-flash"])
 async def test_seats_outbound_shape_and_material(sandbox, monkeypatch, seat):
     """生产在用的 **ECO 座与 GLM 座**：出站形状对、材料各一份。"""
@@ -218,26 +312,65 @@ async def test_seats_outbound_shape_and_material(sandbox, monkeypatch, seat):
 
 @pytest.mark.asyncio
 async def test_siwc_seat_outbound_is_responses_class(sandbox, monkeypatch):
-    """SIWC 座（Responses API·**另一类序列化**）：出站形状与材料位置。
-
-    替身覆盖的位置＝**token 新鲜度判定**（本机 token 已过期，替身放行；
-    请求本身被 httpx 拦下，不会出网）。
-    """
+    """SIWC 实际出站材料和会话亲和头在首跳、续跳及不同会话间的契约。"""
+    from src.api import model_service, routes
     from src.model_gateway.llm_siwc import adapter as _siwc
 
-    monkeypatch.setattr(_siwc._TokenStore, "_fresh", lambda self, data: True)
+    async def stub_token(self):
+        return "stub-token-not-used"
+
+    monkeypatch.setattr(_siwc._TokenStore, "access_token", stub_token)
+    monkeypatch.setenv("SIWC_CACHE_SESSION", "1")
     w = await _mk_world(sandbox)
     from src.storage import model_override as _mo
-    _mo.put_row(w["wid"], w["mid"], {"model": "gpt-62-sol-siwc"}, src="manual")
-    script = TurnScript(fail_first=False)
-    rec = await _run_turn(w["wid"], w["mid"], script, monkeypatch)
-    assert rec.requests, "SIWC 没有出站记录"
+    wid, card = w["wid"], w["mid"]
+    _mo.put_row(wid, card, {"model": "gpt-62-sol-siwc"}, src="manual")
+
+    def responses_frames(index, body):
+        if index == 0:
+            return sse(
+                {"type": "response.output_item.added",
+                 "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                          "name": "read_card"}},
+                {"type": "response.function_call_arguments.done", "item_id": "fc_1",
+                 "arguments": '{"card_id":"","block":"现状"}'},
+                {"type": "response.completed", "response": {"status": "completed"}},
+            )
+        return sse(
+            {"type": "response.output_text.delta", "delta": "已核对。"},
+            {"type": "response.completed", "response": {"status": "completed"}},
+        )
+
+    rec = OutboundRecorder(responses_frames)
+    session_headers = []
+
+    async def capture(client, request, **kwargs):
+        session_headers.append(request.headers.get("session-id"))
+        return await rec.send(client, request, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", capture)
+    await routes._run_message(wid, card, "检查现状", None, source_kind="human")
+    assert len(rec.requests) == 2
     body = rec.requests[0]["body"] or {}
     assert isinstance(body.get("input"), list), "SIWC 出站应是 Responses 的 input 数组"
     assert body.get("store") is False and body.get("stream") is True
     joined = json.dumps(body.get("input"), ensure_ascii=False)
     assert joined.count(LIST_MARK) == 1, "SIWC 出站里清单份数≠1"
     assert joined.count(CHILD_MARK) == 1, "SIWC 出站里子卡份数≠1"
+    assert any(m.get("type") == "function_call_output"
+               for m in rec.requests[1]["body"]["input"])
+    first_session, later_session = session_headers
+    assert first_session and len(first_session) == 32 and first_session == later_session
+
+    for session_id in ("another-session", card):
+        await model_service.call_main("固定材料", "OK", model_name="gpt-62-sol-siwc",
+                                      work_id=wid, card_id=card, session_id=session_id)
+    assert session_headers[2] and session_headers[2] != first_session
+    assert session_headers[3] == first_session
+    monkeypatch.setenv("SIWC_CACHE_SESSION", "0")
+    await model_service.call_main("固定材料", "OK", model_name="gpt-62-sol-siwc",
+                                  work_id=wid, card_id=card, session_id=card)
+    assert session_headers[4] is None
 
 
 @pytest.mark.asyncio

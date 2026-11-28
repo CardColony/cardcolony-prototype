@@ -18,7 +18,7 @@ from .works_root import works_dir
 
 import logging
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from .hash_utils import parse_front_matter
 from . import session_facade, session_store, work_store
@@ -59,6 +59,18 @@ def iter_card_metas(work_id: str) -> Iterator[dict[str, Any]]:
         yield meta
 
 
+def nav_card_metas(work_id: str) -> list[dict[str, Any]]:
+    """读取左栏使用的字段，避免取出卡面正文与大块 JSON。"""
+    from . import card_db
+
+    def read(conn):
+        return [{k: v for k, v in dict(row).items() if v is not None} for row in conn.execute(
+            "SELECT card_id, title, parent, card_type, state, updated_at, "
+            "goal_state, goal_updated_at FROM cards ORDER BY card_id")]
+
+    return card_db.read_sync(work_id, read, [])
+
+
 def card_last_active(work_id: str, card_id: str, updated_at: str = "") -> str:
     """卡级活跃 = max(会话末条 timestamp, 卡 updated_at)；均无返回 ""。
 
@@ -80,7 +92,8 @@ def work_last_active(work_id: str) -> str:
     return _max_iso(best, data.get("created_at", ""))
 
 
-def compute_card_activity(work_id: str) -> dict[str, dict[str, str]]:
+def compute_card_activity(work_id: str, source: Iterable[dict[str, Any]] | None = None
+                          ) -> dict[str, dict[str, str]]:
     """每卡活跃同源一次现算（主界面优化 E1）：own＝卡级活跃，branch＝分支活跃。
 
     own 与 card_last_active 逐卡同口径（max(会话末条, updated_at)）；branch＝
@@ -90,7 +103,7 @@ def compute_card_activity(work_id: str) -> dict[str, dict[str, str]]:
     请求时现算、绝不入盘（RD-06 同口径）。返回 {card_id: {"own":…, "branch":…}}。
     """
     metas: dict[str, dict[str, Any]] = {}
-    for m in iter_card_metas(work_id):
+    for m in iter_card_metas(work_id) if source is None else source:
         cid = m.get("card_id", "")
         if cid:
             metas[cid] = m

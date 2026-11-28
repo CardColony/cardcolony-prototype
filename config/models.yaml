@@ -145,6 +145,20 @@ providers:
       GoUsageLimitError「Go usage limit exceeded」（limitName: weekly）——
       **周额度用尽，不是 key 失效**（/models 会回 401 Invalid credential，别误判）。
       已下架：minimax-m3.1-flash-free（410）、deepseek-v4.1-flash-free（400）。
+  openai-official:
+    protocol: openai
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    # 出站走本机代理 7890（系统用户级 HTTP_PROXY/HTTPS_PROXY 已设，httpx trust_env 继承）。
+    # Chat Completions 的推理档位走顶层 reasoning_effort。
+    note: >-
+      OpenAI 官方 API key 通道（2026-11-26 用户令接入）· 走 Pro 赠送的 API credits（首月折算 $77），
+      与 openai-siwc（ChatGPT 套餐额度）分流。凭据在 .env 的 OPENAI_API_KEY。
+  openai-official-responses:
+    protocol: responses-api-key
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    note: OpenAI 官方 API key 通道，走 Responses API，支持同时传推理档位和函数工具。
   openai-siwc:
     protocol: responses-siwc
     base_url: https://api.openai.com/v1
@@ -332,22 +346,6 @@ models:
     temperature: null
     reasoning_echo_fill: real
     note: Kimi K3.1 Pro（coding plan 端点；2026-10-25 由 K3 替换）
-  deepseek-pro:
-    provider: opencode
-    echo_reasoning: true
-    model: deepseek-v4-pro
-    reasoning_echo_fill: ''
-    temperature: 0.3
-    thinking: 'on'
-    note: DeepSeek V4 Pro（按需选用；[2026-10-19 裁定] 已无降级模型概念）
-    retry:
-      max_attempts: 3
-      backoff_seconds: 2
-    reasoning_efforts:
-    - low
-    - high
-    - max
-    default_effort: high
   qwen-max:
     provider: aliyun
     model: qwen4-max-preview
@@ -419,22 +417,6 @@ models:
     - high
     - max
     default_effort: high
-  glm-53-flash-oc2:
-    provider: opencode2
-    model: glm-5.3-flash
-  deepseek-v4-flash:
-    provider: opencode
-    echo_reasoning: true
-    model: deepseek-v4-flash
-    reasoning_echo_fill: ''
-    temperature: 0.7
-    thinking: 'on'
-    note: ''
-    reasoning_efforts:
-    - low
-    - high
-    - max
-    default_effort: high
   beam-free:
     provider: opencode
     model: beam-free
@@ -442,25 +424,15 @@ models:
     temperature: 0.7
     note: cost=0 名义免费（2026-11-04 /models 复核）；但 ⚠ 实测 403 RegionError 「This model is
       not available in your country」，且该账号 Go 周额度已用尽 （429 GoUsageLimitError）⇒ 当前实际调不通。保留座椅（仍免费，未删除）待额度/地区处理。
-  glm-53-flash-oc1:
-    provider: opencode
-    model: glm-5.3-flash
-  cmd-ds-v41-flash:
-    provider: commandcode
-    echo_reasoning: true
-    model: deepseek/deepseek-v4.1-flash
-    reasoning_echo_fill: ''
-    temperature: 1
-    note: Command Code · DeepSeek V4.1 Flash（context_length=1,000,000；2026-10-22 实调
-      200）
   cmd-beam-free:
     provider: commandcode
     echo_reasoning: true
-    model: reflection/beam:free
+    model: recursive/flint-v1.0:free
     reasoning_echo_fill: placeholder
     temperature: 0.7
-    note: Command Code · Beam 1.0 免费（context_length=1,048,576，带 reasoning；2026-10-22
-      实调 200）
+    note: '[2026-11-26 清理] 原 reflection/beam:free 已从 command 清单下架（实测调不通），换成现存免费档
+      recursive/flint-v1.0:free（2026-11-26 实调 200；推理模型 reasoning_tokens≈19，max_tokens 需 ≥200
+      否则正文为空）。座椅名沿用避免影响历史引用。'
   cmd-glyph-free:
     provider: commandcode
     echo_reasoning: true
@@ -470,19 +442,6 @@ models:
     note: Command Code · Glyph Cluster 免费（context_length=256,000；2026-11-04 实调 200）。
       思考字段为 `reasoning`（非 reasoning_content），translate.py 已兼容。 ⚠ 重思考模型：两字回答实测烧 154
       个 reasoning token，工具/长链路上很贵（不扣额度但吃上下文）。
-  cmd-minimax-flash:
-    provider: commandcode
-    model: minimax/minimax-m3.1-flash
-    temperature: 1
-    note: Command Code · MiniMax M3.1 Flash（付费档；原 :free 免费窗口 2026-10-23 已结束， context_length=1,000,000）
-  cmd-ds-v4-flash:
-    provider: commandcode
-    echo_reasoning: true
-    model: deepseek/deepseek-v4-flash
-    reasoning_echo_fill: ''
-    temperature: 1
-    note: Command Code · DeepSeek V4 Flash（context_length=1,000,000；2026-11-04 实调
-      200）。 与已有 cmd-ds-v41-flash 是**不同型号**（v4-flash vs v4.1-flash）。
   cmd-glm-53-flash:
     provider: commandcode
     echo_reasoning: true
@@ -497,22 +456,14 @@ models:
   hy4:
     provider: tencent-token-plan
     model: hy4
-  cmd2-ds-v41-flash:
-    provider: commandcode2
-    echo_reasoning: true
-    model: deepseek/deepseek-v4.1-flash
-    reasoning_echo_fill: ''
-    temperature: 1
-    note: '[第二份套餐] Command Code · DeepSeek V4.1 Flash（context_length=1,000,000；2026-10-22
-      实调 200）'
   cmd2-beam-free:
     provider: commandcode2
     echo_reasoning: true
-    model: reflection/beam:free
+    model: recursive/flint-v1.0:free
     reasoning_echo_fill: placeholder
     temperature: 0.7
-    note: '[第二份套餐] Command Code · Beam 1.0 免费（context_length=1,048,576，带 reasoning；2026-10-22
-      实调 200）'
+    note: '[2026-11-26 清理] 原 reflection/beam:free 已下架，换成 recursive/flint-v1.0:free（command
+      现存免费档；座椅名沿用）。推理模型，max_tokens 需 ≥200。'
   cmd2-glyph-free:
     provider: commandcode2
     echo_reasoning: true
@@ -522,20 +473,6 @@ models:
     note: '[第二份套餐] Command Code · Glyph Cluster 免费（context_length=256,000；2026-11-04
       实调 200）。 思考字段为 `reasoning`（非 reasoning_content），translate.py 已兼容。 ⚠ 重思考模型：两字回答实测烧
       154 个 reasoning token，工具/长链路上很贵（不扣额度但吃上下文）。'
-  cmd2-minimax-flash:
-    provider: commandcode2
-    model: minimax/minimax-m3.1-flash
-    temperature: 1
-    note: '[第二份套餐] Command Code · MiniMax M3.1 Flash（付费档；原 :free 免费窗口 2026-10-23 已结束，
-      context_length=1,000,000）'
-  cmd2-ds-v4-flash:
-    provider: commandcode2
-    echo_reasoning: true
-    model: deepseek/deepseek-v4-flash
-    reasoning_echo_fill: ''
-    temperature: 1
-    note: '[第二份套餐] Command Code · DeepSeek V4 Flash（context_length=1,000,000；2026-11-04
-      实调 200）。 与已有 cmd-ds-v41-flash 是**不同型号**（v4-flash vs v4.1-flash）。'
   cmd2-glm-53-flash:
     provider: commandcode2
     echo_reasoning: true
@@ -642,15 +579,6 @@ models:
     - cjk_call
     - function_calls
     - quoted_tool_tag
-  glm-53-oc1:
-    provider: opencode
-    model: glm-5.3
-  glm-53-oc2:
-    provider: opencode2
-    model: glm-5.3
-  glm-53-oc3:
-    provider: opencode3
-    model: glm-5.3
   ds-v41-flash-oc3:
     provider: opencode3
     echo_reasoning: true
@@ -703,18 +631,47 @@ models:
     model: gpt-6-luna
     reasoning_efforts: *id001
     default_effort: xhigh
-  cmd3-ds-v41-flash:
-    provider: commandcode3
-    echo_reasoning: true
-    model: deepseek/deepseek-v4.1-flash
-    reasoning_echo_fill: ''
-    temperature: 1
-    note: '[第三份套餐] Command Code · DeepSeek V4.1 Flash（2026-11-19 实调 200，走 7890 代理）'
-    text_protocols:
-    - invoke
-    - cjk_call
-    - function_calls
-    - quoted_tool_tag
+  # [2026-11-26 用户令] OpenAI 官方 API key 通道 7 把 GPT-6 · 走 API credits（非套餐额度）。
+  # 官方 API key 通道与 SIWC 同名模型分流。
+  gpt-62-sol-oai:
+    provider: openai-official-responses
+    model: gpt-6.2-sol
+    reasoning_efforts: &id002
+    - low
+    - medium
+    - high
+    - xhigh
+    default_effort: xhigh
+  gpt-61-terra-oai:
+    provider: openai-official
+    model: gpt-6.1-terra
+    reasoning_efforts: *id002
+    default_effort: xhigh
+  gpt-62-astra-oai:
+    provider: openai-official
+    model: gpt-6.2-astra
+    reasoning_efforts: *id002
+    default_effort: xhigh
+  gpt-6-astra-oai:
+    provider: openai-official
+    model: gpt-6-astra
+    reasoning_efforts: *id002
+    default_effort: xhigh
+  gpt-61-sol-oai:
+    provider: openai-official
+    model: gpt-6.1-sol
+    reasoning_efforts: *id002
+    default_effort: xhigh
+  gpt-6-sol-oai:
+    provider: openai-official
+    model: gpt-6-sol
+    reasoning_efforts: *id002
+    default_effort: xhigh
+  gpt-6-luna-oai:
+    provider: openai-official
+    model: gpt-6-luna
+    reasoning_efforts: *id002
+    default_effort: xhigh
   cmd3-glm-53-flash:
     provider: commandcode3
     echo_reasoning: true
@@ -733,10 +690,6 @@ models:
     model: glm-5-3
     note: 第二份火山 coding plan · GLM 5.3 正式版（2026-11-21 实测 200，返回 model=glm-5.3）。⚠ 思考型：reasoning_content
       占输出 token，max_tokens 太小会正文为空。
-  glm-53-flash-oc4:
-    provider: opencode4
-    model: glm-5.3-flash
-    note: 第四份 opencode Go · glm-5.3-flash（2026-11-24 实调 200）
   ds-v41-flash-oc4:
     provider: opencode4
     model: deepseek-v4.1-flash
@@ -749,6 +702,71 @@ models:
     temperature: 1
     note: '[第四份套餐] Command Code · GLM 5.3 Flash（2026-11-26 实调 200，走 7890 代理）。⚠ 推理型：小
       token 上限正文可能为空。'
+  # ===== [2026-11-26 清理] opencode / command 免费档补全 =====
+  # opencode 端点 cost=0 四个：beam-free(已有 oc1) / hy4-flash-free / hungerg-free /
+  # iceman-contributor-free（需开训练许可，不配）。前三实测 200；每份账号各挂一套便于额度切换。
+  hy4-free-oc1:
+    provider: opencode
+    model: hy4-flash-free
+    note: opencode 免费档 · 腾讯 Hy4 Flash（1M 上下文、支持工具+reasoning、图片输入；2026-11-26 实调 200）
+  hungerg-free-oc1:
+    provider: opencode
+    model: hungerg-free
+    note: opencode 免费档 · HungerG 隐身推理模型（1M 上下文、支持工具、视频输入；2026-11-26 实调 200）
+  hy4-free-oc2:
+    provider: opencode2
+    model: hy4-flash-free
+    note: 第二份 opencode · 免费档 Hy4 Flash（2026-11-26）
+  hungerg-free-oc2:
+    provider: opencode2
+    model: hungerg-free
+    note: 第二份 opencode · 免费档 HungerG（2026-11-26）
+  hy4-free-oc3:
+    provider: opencode3
+    model: hy4-flash-free
+    note: 第三份 opencode · 免费档 Hy4 Flash（2026-11-26）
+  hungerg-free-oc3:
+    provider: opencode3
+    model: hungerg-free
+    note: 第三份 opencode · 免费档 HungerG（2026-11-26）
+  hy4-free-oc4:
+    provider: opencode4
+    model: hy4-flash-free
+    note: 第四份 opencode · 免费档 Hy4 Flash（2026-11-26）
+  hungerg-free-oc4:
+    provider: opencode4
+    model: hungerg-free
+    note: 第四份 opencode · 免费档 HungerG（2026-11-26）
+  # command 清单免费档只有两个（无 cost 字段，靠 :free 命名）：flint-v1.0:free / glyph-cluster:free。
+  # cmd1/2 已各有 cmd-beam-free(→flint) + cmd-glyph-free；cmd3/4 补全两把。
+  cmd3-flint-free:
+    provider: commandcode3
+    echo_reasoning: true
+    model: recursive/flint-v1.0:free
+    reasoning_echo_fill: placeholder
+    temperature: 0.7
+    note: 第三份 command · 免费档 flint-v1.0（推理模型，max_tokens≥200；2026-11-26 实调 200）
+  cmd3-glyph-free:
+    provider: commandcode3
+    echo_reasoning: true
+    model: stealth/glyph-cluster:free
+    reasoning_echo_fill: placeholder
+    temperature: 0.7
+    note: 第三份 command · 免费档 glyph-cluster（重思考模型；2026-11-26 实调 200）
+  cmd4-flint-free:
+    provider: commandcode4
+    echo_reasoning: true
+    model: recursive/flint-v1.0:free
+    reasoning_echo_fill: placeholder
+    temperature: 0.7
+    note: 第四份 command · 免费档 flint-v1.0（推理模型，max_tokens≥200）
+  cmd4-glyph-free:
+    provider: commandcode4
+    echo_reasoning: true
+    model: stealth/glyph-cluster:free
+    reasoning_echo_fill: placeholder
+    temperature: 0.7
+    note: 第四份 command · 免费档 glyph-cluster（重思考模型）
 bindings:
   execute: glm-53-flash
   think: glm-53-flash

@@ -1,7 +1,7 @@
 @echo off
 rem [scheduled task 2026-11-04] "CardColony daily restart 5700" runs at 07:00.
 rem [multi-process topology 2026-11-07] restarts the whole cluster:
-rem   kill watchdog -> .manual_stop -> kill group -> runners -> web -> watchdog -> clear flag.
+rem   kill watchdog -> .manual_stop -> kill group -> launch services independently -> watchdog.
 rem No pause, all minimized, output -> logs\service_restart.log.
 rem NOTE: keep this file pure ASCII - chcp races make non-ASCII lines flaky.
 cd /d "%~dp0"
@@ -62,33 +62,20 @@ for /l %%p in (5700,1,5710) do (
 )
 ping -n 3 127.0.0.1 >nul
 
-rem ---- 2) start: venv, runners first then web, all minimized + stdout to logs ----
+rem ---- 2) start: web, runners and condense without a readiness dependency ----
 call .venv\Scripts\activate.bat
+
+start "CardColony-web" /min cmd /c "set ECO_ROLE=web&& set ECO_RUNNER_COUNT=%ECO_RUNNER_COUNT%&& set ECO_RUNNER_URL=&& set ECO_RUNNER_URLS=&& set ECO_PORT=&& set ECO_STDOUT_LOG=logs\service_stdout.log&& python main.py >> logs\service_boot.log 2>&1"
+echo started web >> %LOG%
 
 for /l %%i in (0,1,%LAST%) do (
     start "CardColony-runner%%i" /min cmd /c "set ECO_ROLE=runner&& set ECO_RUNNER_COUNT=%ECO_RUNNER_COUNT%&& set ECO_RUNNER_INDEX=%%i&& set ECO_RUNNER_URL=&& set ECO_RUNNER_URLS=&& set ECO_PORT=&& set ECO_STDOUT_LOG=logs\runner%%i_stdout.log&& python runner_main.py %%i >> logs\runner%%i_boot.log 2>&1"
     echo started runner%%i >> %LOG%
 )
 
-rem wait for runner ports (max ~60s); continue anyway - web proxies per-request
-set READY=0
-for /l %%t in (1,1,30) do (
-    ping -n 2 127.0.0.1 >nul
-    set READY=0
-    for /l %%i in (0,1,%LAST%) do (
-        set /a PORT=%BASE_PORT%+%%i
-        netstat -ano | findstr "LISTENING" | findstr ":!PORT! " >nul && set /a READY+=1
-    )
-    if !READY! geq %ECO_RUNNER_COUNT% goto :runners_up
-)
-echo [%date% %time%] WARN: runner ports not all up, continuing >> %LOG%
-:runners_up
-
 rem condense dedicated process: sole owner of condensation (probe 5710)
 start "CardColony-condense" /min cmd /c "set ECO_ROLE=condense&& set ECO_RUNNER_COUNT=%ECO_RUNNER_COUNT%&& set ECO_RUNNER_URL=&& set ECO_RUNNER_URLS=&& set ECO_PORT=&& set ECO_STDOUT_LOG=logs\condense_stdout.log&& python condense_main.py >> logs\condense_boot.log 2>&1"
 echo started condense >> %LOG%
-
-start "CardColony-web" /min cmd /c "set ECO_ROLE=web&& set ECO_RUNNER_COUNT=%ECO_RUNNER_COUNT%&& set ECO_RUNNER_URL=&& set ECO_RUNNER_URLS=&& set ECO_PORT=&& set ECO_STDOUT_LOG=logs\service_stdout.log&& python main.py >> logs\service_boot.log 2>&1"
 
 rem ---- 3) verify: max ~30s, .server.pid present + 5700 listening ----
 set OK=0
@@ -102,7 +89,7 @@ for /l %%i in (1,1,15) do (
 :done
 if %OK%==1 (
     set /p PID=<.server.pid
-    echo [%date% %time%] restart ok: web PID=!PID! runner x%ECO_RUNNER_COUNT% >> %LOG%
+    echo [%date% %time%] web up PID=!PID! >> %LOG%
 ) else (
     echo [%date% %time%] restart FAILED: no .server.pid or 5700 not listening >> %LOG%
 )

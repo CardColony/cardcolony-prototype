@@ -822,9 +822,8 @@ async def test_settle_cap_still_degrades_dangling_refs(monkeypatch):
             f"{(rep or {}).get('content', '?')[:80]}"
 
 
-async def test_off_state_legacy_settle_byte_identical(monkeypatch):
-    """[返修] 关态逐字比对：旧裁剪笔记不得被二次结算改写——
-    「结果共 1000 字符」提示与 legacy 公式逐字节一致。"""
+async def test_off_state_settle_preserves_original_length_in_preview(monkeypatch):
+    """关态预览保留原始长度和原会话指引，避免二次裁剪改变原长。"""
     monkeypatch.setenv("WIRE_RESULT_MAX_CHARS", "6000")
     monkeypatch.setenv("WIRE_OLD_RESULT_CHARS", "300")
     monkeypatch.setenv("WIRE_BUDGET_CHARS", "900")
@@ -847,7 +846,7 @@ async def test_off_state_legacy_settle_byte_identical(monkeypatch):
     out = await s.wire_messages()
     tms = _tool_msgs(out)
     note = ("[本轮较早的工具结果共 1000 字符，"
-            "仅保留前 300；需要原文请重新调用该工具]")
+            "仅保留前 300；完整回执见原会话]")
     assert tms[0]["content"] == body1[:300] + note, \
         f"关态被二次结算改写：{tms[0]['content'][-90:]}"
     assert tms[1]["content"] == body2[:300] + note

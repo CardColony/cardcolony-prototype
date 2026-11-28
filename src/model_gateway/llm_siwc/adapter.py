@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""llm_siwc · Sign in with ChatGPT（SIWC）适配器。
+"""OpenAI Responses 适配器，支持 API key 和 Sign in with ChatGPT（SIWC）。
 
 背景（2026-11-19 用户令接入）：
   OpenClaw 走的是 OpenAI 官方「Sign in with ChatGPT」开源自助通道——
@@ -50,6 +50,8 @@ from ..llm.types import (
     MaxTokensReason,
     ReasoningBlock,
     ReasoningDelta,
+    ResponseMetaChunk,
+    SerializeTimingChunk,
     StopReason,
     StreamChunk,
     TextBlock,
@@ -60,11 +62,17 @@ from ..llm.types import (
     ToolCallsReason,
     UsageChunk,
 )
-from ..llm_openai_compat.adapter import CompatConnectionOptions, http_error_code
+from ..llm_openai_compat.adapter import (
+    CompatConnectionOptions, http_error_code, provider_retry_after_ms,
+)
+from ..llm_openai_compat.serialize import serialize_messages
 
-__all__ = ["SiwcAdapter", "SiwcAdapterOptions", "SIWC_PROTOCOL"]
+__all__ = ["ResponsesAdapter", "ResponsesAdapterOptions", "SIWC_PROTOCOL",
+           "RESPONSES_API_KEY_PROTOCOL", "RESPONSES_REPLAY_KEY"]
 
 SIWC_PROTOCOL = "responses-siwc"
+RESPONSES_API_KEY_PROTOCOL = "responses-api-key"
+RESPONSES_REPLAY_KEY = "_responses_replay"
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_TOKENS_PATH = ROOT / "config" / "siwc_tokens.json"
 TOKEN_ENDPOINT = "https://auth.openai.com/api/accounts/oauth/token"
@@ -72,8 +80,9 @@ RESOURCE = "https://api.openai.com/v1"
 
 
 @dataclass(frozen=True)
-class SiwcAdapterOptions:
+class ResponsesAdapterOptions:
     options: Callable[[str, str], CompatConnectionOptions]
+    use_siwc: bool = False
     tokens_path: Path = DEFAULT_TOKENS_PATH
     proxy: Optional[str] = None
     refresh_skew_seconds: int = 120
@@ -224,24 +233,59 @@ def _as_text(content: Any) -> str:
     return ""
 
 
-def _build_input(options: Any) -> list[dict[str, Any]]:
+def _replay_items(message: dict[str, Any], options: Any) -> tuple[list, dict[str, str]]:
+    state = message.get(RESPONSES_REPLAY_KEY)
+    if not isinstance(state, dict) or (state.get("provider"), state.get("model")) != (
+            options.provider, options.model):
+        return [], {}
+    items = state["items"]
+    old_calls = [item for item in items if item.get("type") == "function_call"]
+    calls = message["tool_calls"]
+    if len(old_calls) != len(calls):
+        return [], {}
+    call_ids = {}
+    for old, call in zip(old_calls, calls):
+        fn = call["function"]
+        try:
+            matches = (old.get("name") == fn["name"]
+                       and json.loads(old.get("arguments") or "{}") == json.loads(fn["arguments"]))
+        except (TypeError, ValueError, RecursionError):
+            return [], {}
+        if not matches or not old.get("call_id"):
+            return [], {}
+        call_ids[call["id"]] = old["call_id"]
+    if len(set(call_ids.values())) != len(calls):
+        return [], {}
+    return items, call_ids
+
+
+def _build_input(options: Any, *, replay: bool = False) -> list[dict[str, Any]]:
     """harness 的 chat 消息 → Responses API 的 input 数组。"""
     items: list[dict[str, Any]] = []
     if options.system:
         items.append({"role": "system", "content": str(options.system)})
-    for m in options.messages or ():
+    messages = serialize_messages(tuple(options.messages)) if replay else (options.messages or ())
+    provider_call_ids: dict[str, str] = {}
+    for m in messages:
         if not isinstance(m, dict):
             continue
         role = str(m.get("role") or "")
         if role == "tool":
+            call_id = str(m.get("tool_call_id") or m.get("call_id") or "")
             items.append({
                 "type": "function_call_output",
-                "call_id": str(m.get("tool_call_id") or m.get("call_id") or ""),
+                "call_id": provider_call_ids.get(call_id, call_id),
                 "output": _as_text(m.get("content")),
             })
             continue
         tcs = m.get("tool_calls") or []
         if role == "assistant" and tcs:
+            if replay:
+                output, call_ids = _replay_items(m, options)
+                if output:
+                    items.extend(output)
+                    provider_call_ids.update(call_ids)
+                    continue
             text = _as_text(m.get("content"))
             if text:
                 items.append({"role": "assistant", "content": text})
@@ -300,14 +344,16 @@ def _map_usage(usage: dict[str, Any]) -> TokenUsage:
     )
 
 
-class SiwcAdapter(LlmAdapter):
-    """Sign in with ChatGPT：Responses API + 套餐额度。"""
+class ResponsesAdapter(LlmAdapter):
+    """Responses API，按线路分别使用 API key 或 ChatGPT OAuth。"""
 
-    def __init__(self, config: SiwcAdapterOptions) -> None:
+    def __init__(self, config: ResponsesAdapterOptions) -> None:
         self._config = config
-        proxy = config.proxy or os.environ.get("SIWC_PROXY") or "http://127.0.0.1:7890"
-        self._proxy = proxy
-        self._tokens = _TokenStore(config.tokens_path, proxy, config.refresh_skew_seconds)
+        self._proxy = config.proxy
+        self._tokens = None
+        if config.use_siwc:
+            self._proxy = config.proxy or os.environ.get("SIWC_PROXY") or "http://127.0.0.1:7890"
+            self._tokens = _TokenStore(config.tokens_path, self._proxy, config.refresh_skew_seconds)
 
     def provider_info(self, provider: str) -> dict[str, str]:
         return {"id": provider, "name": provider}
@@ -320,11 +366,14 @@ class SiwcAdapter(LlmAdapter):
 
     async def stream(self, options: Any) -> AsyncIterator[StreamChunk]:
         connection = self._config.options(options.provider, options.model)
-        token = await self._tokens.access_token()
+        token = await self._tokens.access_token() if self._tokens is not None else connection.api_key
+        if not token:
+            raise LlmError("OpenAI Responses API key 未配置", "AUTH")
+        replay = not self._config.use_siwc
 
         body: dict[str, Any] = {
             "model": options.model,
-            "input": _build_input(options),
+            "input": _build_input(options, replay=replay),
             "store": False,     # 实测强制：ChatGPT 套餐通道不许存
             "stream": True,     # 实测强制：不支持非流式
         }
@@ -338,7 +387,12 @@ class SiwcAdapter(LlmAdapter):
             body["max_output_tokens"] = int(options.max_tokens)
         tools = _build_tools(options)
         if tools:
+            if replay:
+                for tool in tools:
+                    tool["strict"] = False  # 保持现有工具 schema 的可选参数语义
             body["tools"] = tools
+        if replay:
+            body["include"] = ["reasoning.encrypted_content"]
         # [思考强度 2026-11-19 实测] 本通道接受 low/medium/high/xhigh 四档；
         # ``minimal`` 被端点拒（unsupported_value）⇒ 降级到 low。
         # summary=auto 才会回 reasoning 事件（实测 high/xhigh 有、low/medium 无）。
@@ -349,6 +403,13 @@ class SiwcAdapter(LlmAdapter):
         if _eff in ("low", "medium", "high", "xhigh"):
             body["reasoning"] = {"effort": _eff, "summary": "auto"}
 
+        encode_started = time.monotonic()
+        payload = json.dumps(body, ensure_ascii=False)
+        if replay:
+            yield SerializeTimingChunk(
+                ms=(time.monotonic() - encode_started) * 1000,
+                payload_bytes=len(payload.encode("utf-8")))
+
         url = f"{connection.base_url.rstrip('/')}/responses"
         headers = {
             "authorization": f"Bearer {token}",
@@ -357,32 +418,36 @@ class SiwcAdapter(LlmAdapter):
         }
         if connection.extra_headers:
             headers.update({str(k): str(v) for k, v in connection.extra_headers.items()})
+        # SIWC uses the session header for prompt-cache affinity across requests.
+        session_id = getattr(options, "session_id", None)
+        if (self._config.use_siwc and session_id
+                and os.environ.get("SIWC_CACHE_SESSION") != "0"):
+            headers["session-id"] = session_id
 
         timeout = httpx.Timeout(connect=None, read=None, write=30.0, pool=30.0)
         async with httpx.AsyncClient(timeout=timeout, proxy=self._proxy) as client:
             try:
-                request = client.build_request("POST", url, headers=headers,
-                                               content=json.dumps(body, ensure_ascii=False))
+                request = client.build_request("POST", url, headers=headers, content=payload)
                 response, _aid = await send_stream(client, request, options,
                                              model=str(body["model"]),
                                              api_base=connection.base_url,
-                                             adapter="siwc")
+                                             adapter="responses" if replay else "siwc")
             except (HopBudgetExhausted, HopBudgetUnverified):
                 raise        # 预算控制结果穿透——不许包成传输失败去重试
             except Exception as exc:  # noqa: BLE001
-                raise LlmError(f"SIWC 请求发不出去（proxy={self._proxy}）", "TRANSPORT",
+                raise LlmError("Responses 请求发不出去", "TRANSPORT",
                                cause=exc) from exc
             try:
                 if response.status_code >= 400:
                     raise await self._http_error(response, url)
-                async for chunk in self._translate(response):
+                async for chunk in self._translate(response, options):
                     yield chunk
             except httpx.TimeoutException as exc:
-                raise LlmError("SIWC transport timeout", "TIMEOUT", cause=exc) from exc
+                raise LlmError("Responses transport timeout", "TIMEOUT", cause=exc) from exc
             except LlmError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                raise LlmError("SIWC 流读取失败", "TRANSPORT", cause=exc) from exc
+                raise LlmError("Responses 流读取失败", "TRANSPORT", cause=exc) from exc
             finally:
                 await response.aclose()
 
@@ -411,9 +476,10 @@ class SiwcAdapter(LlmAdapter):
         elif is_context_window_exceeded_error(detail):
             code = CONTEXT_WINDOW_EXCEEDED_CODE
         return LlmError(message, code, status=status,
+                        provider_retry_after_ms=provider_retry_after_ms(response.headers.get("retry-after")),
                         request_id=response.headers.get("x-request-id") or None)
 
-    async def _translate(self, response: httpx.Response) -> AsyncIterator[StreamChunk]:
+    async def _translate(self, response: httpx.Response, options: Any) -> AsyncIterator[StreamChunk]:
         """Responses API SSE 事件 → harness StreamChunk。"""
         next_index = 0
         order: list[_OpenBlock] = []
@@ -423,6 +489,8 @@ class SiwcAdapter(LlmAdapter):
         pending_usage: Optional[TokenUsage] = None
         finish: Optional[FinishReason] = None
         saw_tool = False
+        completed_items: dict[int, dict[str, Any]] = {}
+        replay_state = None
 
         def open_block(kind: str) -> _OpenBlock:
             nonlocal next_index
@@ -445,7 +513,7 @@ class SiwcAdapter(LlmAdapter):
             etype = str(ev.get("type") or "")
 
             if etype == "error":
-                err = ev.get("error") or {}
+                err = ev.get("error") or ev
                 msg = " ".join(str(x) for x in (err.get("code"), err.get("type"),
                                                 err.get("message")) if x) or "provider error"
                 raise LlmError(f"provider stream error: {msg}",
@@ -508,15 +576,31 @@ class SiwcAdapter(LlmAdapter):
                     yield TextDelta(index=text_block.index, text=txt)
                 continue
 
+            if etype == "response.output_item.done" and not self._config.use_siwc:
+                if isinstance(ev.get("output_index"), int) and isinstance(ev.get("item"), dict):
+                    completed_items[ev["output_index"]] = ev["item"]
+                continue
+
             if etype == "response.completed":
                 resp = ev.get("response") or {}
+                if not self._config.use_siwc and resp.get("model"):
+                    yield ResponseMetaChunk(model=str(resp["model"]))
                 if isinstance(resp.get("usage"), dict):
                     pending_usage = _map_usage(resp["usage"])
                 finish = ToolCallsReason() if saw_tool else StopReason()
+                if saw_tool and not self._config.use_siwc:
+                    output = dict(enumerate(resp.get("output") or []))
+                    output.update(completed_items)
+                    replay_state = {
+                        "provider": options.provider, "model": options.model,
+                        "items": [output[i] for i in sorted(output) if isinstance(output[i], dict)],
+                    }
                 break
 
             if etype == "response.incomplete":
                 resp = ev.get("response") or {}
+                if not self._config.use_siwc and resp.get("model"):
+                    yield ResponseMetaChunk(model=str(resp["model"]))
                 if isinstance(resp.get("usage"), dict):
                     pending_usage = _map_usage(resp["usage"])
                 finish = MaxTokensReason()
@@ -532,7 +616,7 @@ class SiwcAdapter(LlmAdapter):
                                else "PROVIDER_STREAM_ERROR")
 
         if finish is None:
-            raise LlmError("SIWC 流结束但没收到 response.completed", "STREAM_CLOSED")
+            raise LlmError("Responses 流未收到终止事件", "STREAM_CLOSED")
 
         for b in order:
             yield BlockEnd(index=b.index, block=_close(b))
@@ -543,4 +627,4 @@ class SiwcAdapter(LlmAdapter):
                 failure=LlmFailure(message="model returned a completed response with no content",
                                    code=EMPTY_RESPONSE_CODE)))
         else:
-            yield FinishChunk(reason=finish)
+            yield FinishChunk(reason=finish, replay_state=replay_state)

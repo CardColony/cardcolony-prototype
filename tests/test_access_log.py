@@ -38,6 +38,8 @@ def _client(app):
 
 
 def _read_jsonl(path):
+    from src.api import access_log
+    access_log._LOG_EXECUTOR.submit(lambda: None).result(timeout=5)
     if not path.exists():
         return []
     out = []
@@ -215,10 +217,45 @@ async def test_l5_logging_does_not_block_the_event_loop(sandbox, monkeypatch, tm
     assert "append_jsonl(" not in mid, \
         "async 中间件里不许直接调 append_jsonl（那是同步写盘 ⇒ 堵死事件循环）"
 
-    wl = inspect.getsource(access_log.write_log)
-    assert ("wrap_future" in wl or "run_in_executor" in wl) and "submit(" in wl, \
-        "写日志必须交给**另一个线程**执行（不许在事件循环里同步写盘）"
+    wl = inspect.getsource(access_log.enqueue_log)
+    assert "submit(" in wl and "blocking=False" in wl
 
     # 专用执行器：日志不排在业务线程池后面
     ex = getattr(access_log, "_LOG_EXECUTOR", None)
     assert ex is not None, "日志应有**专用**执行器（共用默认池 ⇒ 被业务占满时日志排队）"
+
+
+async def test_response_finishes_while_log_writer_is_blocked(monkeypatch):
+    import asyncio
+    import threading
+
+    from src.api import access_log
+
+    entered = threading.Event()
+    release = threading.Event()
+    handled = []
+
+    def blocked_append(name, rec):
+        entered.set()
+        assert release.wait(5)
+        handled.append((name, rec["p"]))
+
+    app = FastAPI()
+    access_log.install_access_log(app)
+
+    @app.get("/probe")
+    async def probe():
+        return {"ok": True}
+
+    monkeypatch.setattr(access_log, "append_jsonl", blocked_append)
+    try:
+        async with _client(app) as client:
+            request = asyncio.create_task(client.get("/probe"))
+            assert await asyncio.to_thread(entered.wait, 2)
+            response = await asyncio.wait_for(request, 1)
+            assert response.json() == {"ok": True}
+            assert not handled
+    finally:
+        release.set()
+        await asyncio.wrap_future(access_log._LOG_EXECUTOR.submit(lambda: None))
+    assert handled == [("access_log.jsonl", "/probe")]

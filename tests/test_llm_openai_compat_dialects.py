@@ -54,6 +54,17 @@ def test_nous_dialect_passes_reasoning_effort():
     assert "thinking" not in _body("nous", "max")
 
 
+def test_openai_official_keeps_reasoning_for_other_requests():
+    spec = ThinkingSpec(vendor="openai-official", default_effort="xhigh")
+    without_tools = {"model": "gpt-6.2-sol"}
+    apply_thinking(without_tools, spec, requested_effort="high")
+    assert without_tools["reasoning_effort"] == "high"
+
+    other_model = {"model": "gpt-6.2-astra", "tools": [{"type": "function"}]}
+    apply_thinking(other_model, spec)
+    assert other_model["reasoning_effort"] == "xhigh"
+
+
 # ---------------- opencode/deepseek：顶层 thinking + reasoning_effort ----------------
 
 def test_deepseek_dialect_uses_thinking_and_effort():

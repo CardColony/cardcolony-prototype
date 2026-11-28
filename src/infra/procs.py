@@ -67,6 +67,8 @@ _WEB_LOCAL_GET_TPLS: tuple[str, ...] = (
     # 读 cards.sessions 列的本地无锁读。不进白名单就会被逐请求转发（基线
     # 2026-11-19：会话标签列表中位 1.01s 全耗在转发层现建客户端上）。
     "/api/works/{}/cards/{}/sessions",
+    "/api/works/{}/cards/{}/align-status",
+    "/api/works/{}/coordination/agent/runs",
     "/api/works/{}/card-messages/unread",
     "/api/works/{}/cards/{}/exec-backend",
     "/api/works/{}/cards/{}/review-status",
@@ -304,7 +306,12 @@ def _new_loop_client(kind: str) -> httpx.AsyncClient:
                   limits=httpx.Limits(max_connections=32,
                                       max_keepalive_connections=32,
                                       keepalive_expiry=None))
-    else:  # relay：浏览器请求转发中继（普通 POST/GET + 卡级 SSE 直通）
+    elif kind == "read":
+        kw = dict(timeout=httpx.Timeout(None, connect=3.0, pool=3.0),
+                  limits=httpx.Limits(max_connections=32,
+                                      max_keepalive_connections=16,
+                                      keepalive_expiry=25.0))
+    else:  # relay：写入与可能持续整轮的模型请求
         kw = dict(timeout=None,
                   limits=httpx.Limits(max_connections=64,
                                       max_keepalive_connections=16,
@@ -330,10 +337,10 @@ def _loop_clients() -> "dict[str, httpx.AsyncClient]":
         for dead in [k for k, (r, _f) in _LOOP_CLIENTS.items() if r() is None]:
             _LOOP_CLIENTS.pop(dead, None)   # 循环已死的旧族：引用清掉
         fam = {kind: _new_loop_client(kind)
-               for kind in ("short", "relay", "sse", "card_stream", "ctl")}
+               for kind in ("short", "read", "relay", "sse", "card_stream", "ctl")}
         _LOOP_CLIENTS[key] = (weakref.ref(loop), fam)
         logger.info("[procs] 回环客户端族已建 loop=0x%x role=%s "
-                    "kinds=short/relay/sse/card_stream/ctl verify_bypass=%s",
+                    "kinds=short/read/relay/sse/card_stream/ctl verify_bypass=%s",
                     key, _ROLE, _LOOPBACK_PLAIN)
         # [2026-11-19 返工·预热] fanin 客户端建好即对每台 runner 各发一次
         # 轻量 GET，把 keepalive 连接**预先**建进池——否则「SSE 连接风暴之后
@@ -418,12 +425,14 @@ async def _forward(request: Request, base: str = "") -> Response:
         if k.lower() not in ("host", "content-length", "connection",
                              "transfer-encoding")
     }
-    # 〔2026-11-19 返工2〕卡级 SSE（/stream、/tokens）直通长流走
-    # **card_stream** 池（与普通转发 relay 隔离）；其余请求走 relay。
     _p = request.url.path
-    client = _loop_clients()["card_stream" if (_CARD_SSE_MARK in _p
-                                               or _TOKENS_MARK in _p)
-                            else "relay"]
+    if _p.endswith((_CARD_SSE_MARK, _TOKENS_MARK)):
+        kind = "card_stream"
+    elif request.method in {"GET", "HEAD"}:
+        kind = "read"
+    else:
+        kind = "relay"
+    client = _loop_clients()[kind]
     upstream = client.build_request(
         request.method, url, content=body, headers=headers)
     # [启动窗口 2026-11-19] 整组重启时 runner 可能还在建索引/绑端口，此刻
@@ -440,6 +449,8 @@ async def _forward(request: Request, base: str = "") -> Response:
             return Response(
                 f"runner 不可达（{url}）：{exc}", status_code=502,
                 media_type="text/plain; charset=utf-8")
+        except httpx.PoolTimeout:
+            return JSONResponse({"error": "runner 转发读队列已满，请稍后重试"}, status_code=503)
         except httpx.HTTPError as exc:
             return Response(
                 f"runner 不可达（{url}）：{exc}", status_code=502,
@@ -633,23 +644,37 @@ async def _fanin_sse_stream(work_id: str, query: str) -> StreamingResponse:
             #   每次重连向下游发一帧注释心跳（下游消费端按 type 过滤，
             #     注释行无害，顺带充当静默期活性信号）。
             backoff = 1.0
+            dropped = False
             while True:
                 try:
                     async with sse_cli.stream(
                             "GET", url(i),
                             timeout=httpx.Timeout(None, connect=10.0,
-                                                  read=45.0)) as resp:
-                        backoff = 1.0
+                                                  read=45.0, pool=10.0)) as resp:
+                        resp.raise_for_status()
+                        if resp.headers.get("content-type", "").split(";")[0].strip().lower() != "text/event-stream":
+                            raise ValueError("runner did not return an event stream")
+                        frame: list[str] = []
+                        recovered = dropped
                         async for line in resp.aiter_lines():
-                            await q.put(line)
+                            if line:
+                                frame.append(line)
+                                continue
+                            if not frame:
+                                continue
+                            has_data = any(field.startswith("data:") for field in frame)
+                            await q.put("\n".join(frame) + "\n\n")
+                            frame.clear()
+                            backoff = 1.0
+                            dropped = False
+                            if recovered and has_data:
+                                await q.put("event: fanin-recovered\ndata: {}\n\n")
+                                recovered = False
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 单 runner 断流不影响其他
                     pass
-                try:
-                    await q.put(f": fanin-runner{i}-reconnect")
-                except asyncio.CancelledError:
-                    raise
+                dropped = True
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 30.0)
 
@@ -657,13 +682,15 @@ async def _fanin_sse_stream(work_id: str, query: str) -> StreamingResponse:
                  for i in range(_RUNNER_COUNT)]
         try:
             while True:
-                line = await q.get()
-                yield (line + "\n").encode("utf-8")
+                yield (await q.get()).encode("utf-8")
         finally:
             for t in tasks:
                 t.cancel()
 
-    return StreamingResponse(_merged(), media_type="text/event-stream")
+    return StreamingResponse(
+        _merged(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 # ---------------------------------------------------------------

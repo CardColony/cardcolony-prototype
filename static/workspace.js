@@ -6,7 +6,7 @@
  * Workspace.open 仍导出（canvas.js 已改为整页跳转，不再消费；留作对外薄壳）。 */
 import { API } from "./esm/api.js?v=57";
 import { escapeHtml } from "./esm/util.js?v=30";
-import { EventFlow } from "./stream.js?v=85";
+import { EventFlow } from "./stream.js?v=86";
 import { renderMarkdown, bindCopyButtons } from "./esm/md.js?v=31";
 import { store } from "./esm/store.js?v=30";
 import { notify, postStop } from "./esm/api.js?v=57";
@@ -16,7 +16,7 @@ import { buildExecBackendHtml as buildExecBackendHtmlPure } from "./esm/exec_bac
 //   （原先在装配闭包里 ⇒ 不可单测）；此处不再需要 cardmsg.js 的解析件。
 // [S2/S3] 导航体系整体抽入 esm/nav_system.js（[阶段1 A1.2]）；本文件只留面包屑用的 ancestorCards。
 import { ancestorCards } from "./esm/nav_breadcrumb.js?v=30";
-import { createNavSystem } from "./esm/nav_system.js?v=78";
+import { createNavSystem } from "./esm/nav_system.js?v=79";
 import { loadRulePanel, getRuleCardId, loadRule } from "./esm/rule_panel.js?v=48";
 /* [对话流照抄 dsh 完全版 v3 2026-10-17] 输入系统整件来自 flow/（dsh 移植件）：
    machine＝输入状态机、submission-policy＝忙时 Enter 策略、
@@ -223,6 +223,12 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
   async function selectSession(cardId, sk) {
     const wid = WORK_ID;
     const openSeq = _openSeq;
+    _sessionOpenCtrl?.abort();
+    const ctrl = new AbortController();
+    _sessionOpenCtrl = ctrl;
+    const active = () => !ctrl.signal.aborted && WORK_ID === wid
+      && openSeq === _openSeq && sessionKeyOf(cardId) === sk;
+    document.getElementById("cardOpenError")?.remove();
     closeSessionMenu();
     sessionSel.set(workKey(cardId, wid), sk);
     paintSessionTabs(cardId);
@@ -230,10 +236,17 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
     switchComposer(sk);
     try {
       const loaded = EventFlow.isLoaded(wid, sk);
-      if (!loaded) await EventFlow.replayTrace(wid, sk);
-      else try { EventFlow.activate(wid, sk); } catch (e) { /* 零阻断 */ }
-    } catch (e) { /* 拉取失败空屏即可 */ }
-    if (WORK_ID === wid && openSeq === _openSeq) attachRunningState(sk).catch(() => {});
+      if (!loaded) {
+        const result = await EventFlow.replayTrace(wid, sk, { signal: ctrl.signal });
+        if (active() && result?.ok === false) showOpenError(
+          "对话暂未取到。", () => selectSession(cardId, sk), result.hasSnapshot);
+      } else {
+        EventFlow.activate(wid, sk);
+      }
+    } catch (e) {
+      if (active()) showOpenError("对话暂未取到。", () => selectSession(cardId, sk));
+    }
+    if (active()) attachRunningState(sk).catch(() => {});
   }
 
   /** 「+」：职能选择器（GET /functions → 点职能 → POST 建会话 → 选中）。 */
@@ -429,6 +442,7 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
      仍占着浏览器那 6 条连接，于是新卡的 getCard 排在它后面等，用户看到的就是
      「切卡转圈、然后超时」。序号变了就把上一个请求**真的取消**（不是等它跑完）。 */
   let _openCtrl = null;
+  let _sessionOpenCtrl = null;
 
   /** [建项目流程 2026-10-17] 显示板绑定：把某卡的画板挂到 #chatArea。
       从 open() 抽出——草稿落库后要**先换绑显示板、再走原发送路径**，
@@ -438,39 +452,48 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
     try { EventFlow.activate(wid, sessionKeyOf(cid)); } catch (e) { /* 零阻断 */ }
   }
 
-  /* [开卡失败整体回滚 · 返工 2026-11-20] 「上一次成功打开的卡」。
-     取卡失败时**整套状态**都要退回来：WORK_ID（项目上下文）、对话画板、
-     输入框（Composer）、左栏选中态、地址栏。
-     ★ 为什么不能只退地址栏（改前只有地址栏退）：跨项目取卡失败时，
-       WORK_ID 已经换成了失败目标、画板已经切过去、输入框已经绑到失败目标
-       ⇒ 用户停在一个「打不开的卡」上：看见的是它的对话、输入框也是它的，
-       但地址栏又回到了原卡 ⇒ **界面与地址不一致**，而且在原卡上**没法继续输入**。
-     ★ 判据不能用「路径里的上一张」（冷开时路径里就是这张失败卡本身），
-       只能用「**上一次成功打开**的卡」。 */
-  let _lastGood = null;   // { wid, cid, card }
+  function showOpenError(message, retryOpen, keepContent = false) {
+    const host = document.getElementById("chatArea");
+    if (!host) return;
+    document.getElementById("cardOpenError")?.remove();
+    if (getComputedStyle(host).position === "static") host.style.position = "relative";
+    const overlay = document.createElement("div");
+    overlay.id = "cardOpenError";
+    overlay.setAttribute("role", "status");
+    overlay.style.cssText = "position:absolute;z-index:30;display:flex;align-items:center;"
+      + "justify-content:center;gap:12px;background:var(--ui-bg);color:var(--ui-text-2);font-size:13px;"
+      + (keepContent ? "top:0;left:0;right:0;padding:6px;" : "inset:0;flex-direction:column;");
+    const msg = document.createElement("span");
+    msg.textContent = message;
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.textContent = "重试";
+    retry.className = "btn";
+    retry.onclick = () => { retryOpen().catch(() => {}); };
+    overlay.append(msg, retry);
+    host.appendChild(overlay);
+  }
 
   async function open(cardId, switchWid) {
     if (cardId === "draft") return;   // [惰性新建] 草稿卡无真身：不走 getCard（否则 404）
     closeSessionMenu();
     const mySeq = ++_openSeq;
     const stale = () => mySeq !== _openSeq;
-    // 用户可能刚读完详情或保存了卡面。离开已打开的卡时记住最新卡对象，
-    // 正在加载的中间卡仍由自己的 open() 确认。
-    if (_lastGood?.wid === WORK_ID && currentCard?.meta?.card_id === _lastGood.cid) {
-      _lastGood.card = currentCard;
-    }
+    // [2026-11-26 · 点即换] 进卡先摘失败面（上一次打开失败留的）。
+    try { document.getElementById("cardOpenError")?.remove(); } catch (e0) { /* 零阻断 */ }
+    _sessionOpenCtrl?.abort();
     currentCard = null;
+    document.getElementById("inspBody")?.replaceChildren();
     /* [5715 · 治「切卡卡死」] **跨项目切卡**：切项目上下文，**不整页跳**。
        内存态（装配器 / 画板 / 事件流会话表）本来就是**跟卡走**的
        （EventFlow.sessions 键＝(work_id, card_id)）⇒ 跨项目切到一张**加载过**的卡
        本该零重建、秒切；原来整页跳 ⇒ 内存态全丢 ⇒ 必然重拉＋重装 ⇒ 卡死感。
        这里：先换项目号（WORK_ID 是 let，全模块随取随新；window.__WORK_ID__ 供
        nav_system / rule_panel 惰性读）⇒ 后面所有按项目取的层自然跟着切。 */
-    let crossProject = false;
     if (switchWid && switchWid !== WORK_ID) {
+      closeWorkEvents();
       WORK_ID = switchWid;
       window.__WORK_ID__ = switchWid;
-      crossProject = true;
     }
     // [切卡取消在途请求 2026-10-21] 先掐掉上一张卡还没回来的 getCard
     if (_openCtrl) { try { _openCtrl.abort(); } catch (e) { /* 零阻断 */ } }
@@ -482,11 +505,7 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
     bindBoard(WORK_ID, cardId);
     switchComposer(sessionKeyOf(cardId));   // [5702] 输入会话按**会话键**换绑（草稿/运行态各会话独立）
     if (inputBar) inputBar.refresh();
-    /* [当前卡单源 2026-10-21] 身份在「点下去」这一刻就写进路径——它是 select.is()
-       的唯一来源。原来拖到 open 末尾才写，中途任何判断（早退/高亮/徽标）看到的
-       都还是上一张卡。取卡失败要把身份**回滚**（否则地址栏指着打不开的卡）。
-       [返工 2026-11-20] 回滚目标改成「上一次**成功打开**的卡」（_lastGood）：
-       路径里的「上一张」在冷开时就是这张失败卡自己，拿它回滚＝把坏地址写回去。 */
+    // 点击时同步写入目标地址，失败时保留目标和重试入口。
     try { navStore.select.set(WORK_ID, cardId); } catch (e) { /* 零阻断 */ }
     // [5715 · 切卡跟手] 页面级的卡号全局也要跟着换：模型徽标等读点读的是
     // window.__CARD_ID__（card.html 注入一次）⇒ 切卡/切项目后它还指着**上一张卡**
@@ -515,13 +534,15 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
       try { return EventFlow.isLoaded(WORK_ID, sKey); } catch (e) { return false; }
     })();
     // 两条并行开跑（后面统一按 stale() 收敛）。
-    const metaP = API.getCardMeta(WORK_ID, cardId, { signal: ctrl.signal });
+    const metaP = API.getCardMeta(WORK_ID, cardId, { signal: ctrl.signal, silent: true });
     const tlP = cached
       ? Promise.resolve(null)                      // 热切回：零网络、零装配
-      : EventFlow.replayTrace(WORK_ID, sKey, { signal: ctrl.signal });
+      : EventFlow.replayTrace(WORK_ID, sKey, { signal: ctrl.signal })
+          .catch(() => ({ ok: false, hasSnapshot: false }));
     try {
       const card = await metaP;
       if (stale()) return;
+      if (!card?.meta || card.meta.card_id !== cardId) throw new Error("卡片资料缺失");
       /* [窄投影 2026-11-20] 首屏只拿 meta。正文（body）**不在**这里读——
          右栏展开时才补（ensureCardFull）。body_keys 给出「第三块在不在」
          的判据 ⇒ 起草按钮的文案语义与改前逐字一致。 */
@@ -571,12 +592,11 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
       // 警报簿+职责书），它压在 replayTrace 之前 ⇒ 用户点卡后先等右栏、才看到对话。
       // 对话区是主区域，右栏是附属；把主区域的 await 提到前面，点卡立刻出内容。
       // [首屏链路 2026-11-20] 时序那条已经在上面**并发**开跑了，这里只等它落地。
-      await tlP;
+      const timeline = await tlP;
       if (stale()) return;
-      /* [开卡失败整体回滚 · 返工 2026-11-20] 记下「这一次成功打开了哪张卡」
-         —— 失败时整套状态要退回到这里（项目 ＋ 画板 ＋ 输入框 ＋ 选中态 ＋ 地址栏）。
-         ★ 记的是**成功**的那次：失败的这次绝不能成为回滚目标。 */
-      _lastGood = { wid: WORK_ID, cid: cardId, card: currentCard };
+      if (timeline?.ok === false && sessionKeyOf(cardId) === sKey) {
+        showOpenError("对话暂未取到。", () => open(cardId, switchWid), timeline.hasSnapshot);
+      }
       subscribeWorkEvents();
       /* [右栏懒加载 2026-11-20] 右栏「卡详情」默认收起 ⇒ 收起时渲染它＝白读
          520KB 正文 ＋ 白建一大坨看不见的 DOM。现在：**展开时才读**。
@@ -591,7 +611,7 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
          [重复读 2026-11-20] bootRestore 里还有一次同样的调用 ⇒ 冷开时
          **两个一模一样的 /progress 请求**在飞。open() 这条已覆盖 ⇒ 那条删掉
          （见 bootRestore）。 */
-      attachRunningState(sessionKeyOf(cardId)).catch(() => {});
+      if (sessionKeyOf(cardId) === sKey) attachRunningState(sKey).catch(() => {});
       /* [5715 · 修] 选中态写**路径**（页面身份即选中态）。
        * 原写法：先 select.set() 写 hash、再 replaceState 写路径 ⇒ hash 被后写者抹掉
        * ⇒ select.get() 恒 null ⇒ **侧栏从不高亮当前卡**、面包屑/定位/收起全部全失准。
@@ -601,16 +621,11 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
       navFind.recordRecent(WORK_ID, cardId, (currentCard.meta || {}).title);
       // [阶段5 A5.1] 视图切换机制退役：本页恒为对话态，无需 setAppView。
       if (stale()) return;
-      // 导航树重渲以应用当前卡高亮与祖先路径展开
-      /* [切卡不再重拉导航 2026-10-21] 传 {network:false}：切卡只需要按已有快照重画
-         （高亮/祖先展开/面包屑），与 /api/nav、/api/nav/version 无关。此前每切一张卡
-         都白拉这两个接口 ⇒ 连点十张卡二十个请求排队，切卡从 14ms 涨到 655ms。
-         〔5715 · 跨项目〕**跨项目**时快照是**另一个项目**的 ⇒ 必须重拉（network:true）。 */
-      await renderNav({ network: crossProject });
-      if (stale()) return;
-      // [顶栏整合 2026-10-13] 卡标题改由顶栏聊天态面包屑承载（原 #wsHeadTitle 随 .ws-head 整条删除）。
-      // 放在 await renderNav() 之后——面包屑吃 navStore.snapshot，快照到位才有祖先链。
+      // 左栏快照涵盖所有项目，切页可按现有数据立即选中。
       renderChatCrumb(cardId);
+      renderNav({ network: false }).then(() => {
+        if (!stale()) renderChatCrumb(cardId);
+      }).catch(() => {});
       /* [滚动位置 · 视图独占 2026-11-20] 原来这里 `chatArea.scrollTop = chatArea.scrollHeight`
          ——chatArea 是 overflow:hidden 的**画框**，不是滚动容器 ⇒ 写它没有任何效果，
          只会白读一次 scrollHeight（强制整棵画板排版）。
@@ -618,63 +633,13 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
       // [phase8.6-C] 同理：textarea auto-grow 必须在面板可见后执行
       autoGrowAll();
     } catch (e) {
-      /* [当前卡单源 2026-10-21] 取卡失败 ⇒ 身份回滚到上一张：身份写早了不能留个
-         "地址栏指向打不开的卡"的状态（原实现只在末尾写，天然没有这个问题）。
-         [路径回滚 2026-11-20 · 性能批次一] 原来只回滚了**左栏选中态**，
-         **地址栏仍留在打不开的卡上**——打开一条失效的旧链接会得到一个
-         「刷新还是这个错卡」的死地址（且刷新会再错一次）。
-         ⇒ 这里把路径也退回到上一张卡；没有上一张就退到项目根。
-         ★ bootRestore 的 catch 里也有同一段回滚，但它**永远等不到**
-         （open() 自己把异常吃掉了）⇒ 这里修好之后，那段就成了双保险。 */
       if (!stale()) {
         ctrl.abort();
-        /* ★ 回滚目标＝「上一次成功打开的卡」（_lastGood），不是路径里的上一张。
-           冷开（刷新一条失效链接）时路径里**就是**这张打不开的卡 ⇒
-           拿路径当回滚目标＝把同一个坏地址再写回去（实测：地址栏纹丝不动）。
-           ★ 跨项目失败时更关键：WORK_ID 已经换成失败目标、画板切过去了、
-           输入框也绑过去了 ⇒ 只退地址栏会留下「界面停在失败目标、地址却在原卡」
-           的不一致状态，而且用户在原卡上**没法继续输入**。
-           ⇒ 整套退回去：项目上下文 ＋ 画板 ＋ 输入框 ＋ 选中态 ＋ 地址栏。 */
-        const back = _lastGood;
-        if (back && back.cid) {
-          // ① 项目和真正用于发送的卡数据必须一起恢复。
-          WORK_ID = back.wid;
-          currentCard = back.card;
-          window.__WORK_ID__ = back.wid;
-          window.__CARD_ID__ = back.cid;
-          // ② 对话画板
-          try { bindBoard(back.wid, back.cid); } catch (e0) { /* 零阻断 */ }
-          // ③ 输入框（会话键）
-          try { switchComposer(sessionKeyOf(back.cid)); } catch (e0) { /* 零阻断 */ }
-          // ④ 左栏选中态 ＋ 地址栏
-          try { navStore.select.set(back.wid, back.cid); } catch (e0) { /* 零阻断 */ }
-          try {
-            history.replaceState(null, "",
-              `/work/${back.wid}/card/${encodeURIComponent(back.cid)}`);
-          } catch (e0) { /* 零阻断 */ }
-          subscribeWorkEvents();
-          if (inputBar) inputBar.refresh();
-          applyEmptyState(currentCard);
-          renderAutoToggle();
-          renderChatCrumb(back.cid);
-          paintSessionTabs(back.cid);
-          refreshSessions(back.cid, mySeq).catch(() => {});
-          rvRefresh(back.cid, mySeq);
-          alRefresh(back.cid, mySeq);
-          if (inspector.classList.contains("open")) renderInspector().catch(() => {});
-          attachRunningState(sessionKeyOf(back.cid)).catch(() => {});
-          try {
-            window.dispatchEvent(new CustomEvent("ui:card-changed", { detail: { cardId: back.cid } }));
-          } catch (e0) { /* 零阻断 */ }
-        } else {
-          /* 没有「上一次成功打开」⇒ 退到项目根（首屏就是这条坏链接的场景）。 */
-          currentCard = null;
-          window.__CARD_ID__ = "";
-          if (inputBar) inputBar.refresh();
-          try { history.replaceState(null, "", `/work/${WORK_ID}`); } catch (e0) { /* 零阻断 */ }
-        }
+        showOpenError("卡片资料暂未取到。", () => open(cardId, switchWid), cached);
+        subscribeWorkEvents();
+        if (inputBar) inputBar.refresh();
+        renderChatCrumb(cardId);
       }
-      /* toast 已处理 */
     }
   }
   export const Workspace = { open };
@@ -1962,38 +1927,58 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
   let _workEsWid = "";
   let _workEsHealthy = false;
   let _workEsDropped = false;
+  let _workEsLastFrame = 0;
 
   function closeWorkEvents() {
     if (_workEs) { try { _workEs.close(); } catch (e) { /* 零阻断 */ } }
     _workEs = null;
     _workEsWid = "";
     _workEsHealthy = false;
+    _workEsDropped = false;
+    _workEsLastFrame = 0;
   }
 
-  function subscribeWorkEvents() {
+  // 服务端空闲时也会发送 ping，识别 TCP 尚在但已经停帧的连接。
+  setInterval(() => {
+    if (!_workEs || !_workEsHealthy || !_workEsLastFrame || document.hidden) return;
+    if (Date.now() - _workEsLastFrame < 45000) return;
+    closeWorkEvents();
+    subscribeWorkEvents(true);
+  }, 15000);
+
+  function subscribeWorkEvents(reconnect = false) {
     const wid = WORK_ID;
     if (!wid || wid === "draft") { closeWorkEvents(); return; }
     if (_workEs && _workEsWid === wid) return;      // 已订阅同一个 work
     closeWorkEvents();
+    _workEsDropped = reconnect;
     try {
       const es = new EventSource(`/api/works/${wid}/events`);
       _workEs = es;
       _workEsWid = wid;
+      let catchUpTimer = 0;
+      const catchUp = () => {
+        clearTimeout(catchUpTimer);
+        catchUpTimer = setTimeout(() => {
+          if (_workEs !== es || WORK_ID !== wid) return;
+          navSystem.probeVersion();
+          navSystem.probeRunning();
+          navSystem.refreshBadge();
+          if (window.__checkRulePending) window.__checkRulePending();
+        }, 250);
+      };
+      es.addEventListener("fanin-recovered", catchUp);
       es.onopen = () => {
         if (_workEs !== es) return;
         _workEsHealthy = true;
+        _workEsLastFrame = Date.now();
         // [推送优先 2026-10-25] 长连接恢复 ⇒ 可达性闩解开（提示一次「服务已恢复」）
         if (typeof API.markReachable === "function") API.markReachable();
         // [画布 5711 · P1 修] **重连即补齐**：工作级通道只推「连上之后新发生的事」
         // （不重放）⇒ 断线窗口里的变化会被丢掉 ⇒ 重连成功那一刻静默补一次。
         if (_workEsDropped && WORK_ID === wid) {
           _workEsDropped = false;
-          try {
-            navSystem.probeVersion();
-            navSystem.probeRunning();
-            navSystem.refreshBadge();
-            if (window.__checkRulePending) window.__checkRulePending();   // 断线窗内的规则草案
-          } catch (e) { /* 补齐失败零阻断 */ }
+          catchUp();
         }
       };
       es.onerror = () => {
@@ -2012,6 +1997,7 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
       es.onmessage = (m) => {
         if (_workEs !== es || WORK_ID !== wid) return;
         _workEsHealthy = true;
+        _workEsLastFrame = Date.now();
         let evt = null;
         try { evt = JSON.parse(m.data); } catch (e) { return; }
         if (!evt) return;
@@ -2327,7 +2313,7 @@ const ACTIVE_STAGES = ["started", "viewpoints", "synthesize", "tools", "cards", 
       // [席位会话] 入参是会话键（card 或 card@N）：进度按会话键问，
       // 事件流也接会话键——seat 的运行态只认它自己那一轮。
       const real = String(cardId).split("@")[0];
-      const st = await API.getProgress(wid, real, { session: cardId });
+      const st = await API.getProgress(wid, real, { session: cardId, silent: true });
       if (!st || wid !== WORK_ID || openSeq !== _openSeq || cardId !== sessionKeyOf(real)) return false;
       const alive = (typeof st.active === "boolean")
         ? st.active
@@ -2356,20 +2342,25 @@ const ACTIVE_STAGES = ["started", "viewpoints", "synthesize", "tools", "cards", 
        · 后端 /progress 的 active 位是权威判据；
        · 连续两次判「不在跑」才收口——自动续轮两轮之间有毫秒级空窗，一次不足为凭。 */
   let _idleProbeHits = 0;
+  let _idleProbeKey = "";
   let _idleProbeInFlight = false;
   setInterval(async () => {
     if (!sessionState.running) { _idleProbeHits = 0; return; }
     const cid = currentCard ? currentCard.meta.card_id : "";
     if (!cid) return;
+    const wid = WORK_ID;
     const sk = sessionKeyOf(cid);   // [席位会话] 探的是当前选中会话的回合
-    try { if (!EventFlow.streamDead(WORK_ID, sk)) { _idleProbeHits = 0; return; } }
+    const key = workKey(sk, wid);
+    if (_idleProbeKey !== key) { _idleProbeKey = key; _idleProbeHits = 0; }
+    try { if (!EventFlow.streamDead(wid, sk)) { _idleProbeHits = 0; return; } }
     catch (e) { /* 查不到断流状态就照常探一次 */ }
     if (_idleProbeInFlight) return;
     _idleProbeInFlight = true;
     let st = null;
-    try { st = await API.getProgress(WORK_ID, cid, { silent: true, session: sk }); }
+    try { st = await API.getProgress(wid, cid, { silent: true, session: sk }); }
     catch (e) { st = null; }
     finally { _idleProbeInFlight = false; }
+    if (WORK_ID !== wid || currentCard?.meta?.card_id !== cid || sessionKeyOf(cid) !== sk) return;
     if (!st) { _idleProbeHits = 0; return; }
     const alive = (typeof st.active === "boolean")
       ? st.active
@@ -2381,7 +2372,7 @@ const ACTIVE_STAGES = ["started", "viewpoints", "synthesize", "tools", "cards", 
     if (!sessionState.running) return;
     if (!currentCard || currentCard.meta.card_id !== cid) return;
     setRunState(false, sk);
-    try { EventFlow.stop(WORK_ID, sk); } catch (e) { /* 零阻断 */ }
+    try { EventFlow.stop(wid, sk); } catch (e) { /* 零阻断 */ }
   }, 3000);
 
   // [更新现状按钮改造 2026-10-16] `op` 缺省＝普通发送（逐字不变）；传专用 op

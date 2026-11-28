@@ -865,8 +865,10 @@ def _read_conn(work_id: str) -> Optional[sqlite3.Connection]:
         # 里有 ALTER/删列等写操作，只读连接做不了）。只在这一刻持锁，之后所有读
         # 都不再抢锁——这正是"拆锁"的意义。
         try:
-            with _lock_for(str(db)):
-                _get_conn(work_id, create=False)
+            # 写连接发布时结构已就绪，新读线程可直接打开 WAL 只读连接。
+            if str(db) not in _conns:
+                with _lock_for(str(db)):
+                    _get_conn(work_id, create=False)
         except Exception:  # noqa: BLE001 schema 检查失败不阻断读（旧数据可能仍可读）
             logger.warning("[card_db] schema 就绪检查失败（继续只读）work=%s", work_id)
         try:

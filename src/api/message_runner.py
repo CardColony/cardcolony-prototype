@@ -48,6 +48,7 @@ from ..thinkchain.model_pick import pick_model as _pick_model  # 步类型路由
 from ..thinkchain import model_pick
 from ..toolcard import driver as toolcard_driver
 from ..infra import intervention_store
+from ..model_gateway.llm_siwc import RESPONSES_REPLAY_KEY
 from . import (
     card_msg,
     card_proposal,
@@ -541,6 +542,13 @@ def build_context(state: RunState) -> None:
         # 时 run_seats 带 seat_identity 重新 compose 真正的三席请求（改前开场
         # 渲染从未作为模型输入，等于每回合白付一次全量分区渲染）。
         with_viewpoints=False,
+        stable_card_prefix=(
+            os.environ.get("CONTEXT_STABLE_CARD_PREFIX") != "0"
+            and _ctx_id == state.card_id
+            and not (state.act_as or state.persona or state.op)
+            and state.tool_allow is None
+            and state.source_kind not in ("review_step", "align_turn")
+        ),
         # [批二·按任务缩量 2026-11-20] 本轮任务范围判定输入：回合来源／身份锚／
         # 读卡能力。判定只用结构化字段；判不出来 ⇒ unknown ⇒ 逐字同旧。
         scope_hint=_scope_hint_for(state),
@@ -582,7 +590,8 @@ def build_context(state: RunState) -> None:
         and (not state.ctx_card or state.ctx_card == state.card_id) \
         and _sk not in ("review_step", "align_turn")
     state.slot = tool_fold.ToolTurnSlot(state.prior_for_gateway,
-                                        evidence_wire=_ev_wire)
+                                       evidence_wire=_ev_wire,
+                                       readonly_tools=card_tools.READONLY_TOOLS)
     # history_len 是注册表统一投影出来的历史条数快照；轮槽之后会就地追加。
     state.history_len = len(state.prior_for_gateway)
 
@@ -1117,6 +1126,10 @@ async def _call_model_resumable(state: "RunState | None" = None, **kwargs: Any):
         source = getattr(state, "source", None) or {}
         driver.accept_model_request(_wid, _cid, source)
         kwargs["on_transport"] = lambda facts: _remember_hop_transport(state, facts)
+        if (_wid and _cid and not (getattr(state, "act_as", "") or getattr(state, "persona", ""))
+                and getattr(state, "ctx_card", "") in (None, "", _cid)
+                and getattr(state, "source_kind", "") not in ("review_step", "align_turn")):
+            kwargs["session_id"] = _sid(state)
     pending_task = None
     if state is not None and getattr(state, "task_contract", None):
         from . import task_basis
@@ -1241,7 +1254,8 @@ def _norm_tool_calls(raw: Any) -> list[dict[str, Any]]:
 
 
 def assistant_tool_message(content: str, calls: list[dict[str, Any]], *,
-                           run_tag: str, round_no: int) -> dict[str, Any]:
+                           run_tag: str, round_no: int,
+                           responses_replay: dict[str, Any] | None = None) -> dict[str, Any]:
     """构造正式工具轮的 assistant 消息，供上下文与回执共享同一调用标识。"""
     return {
         "role": "assistant", "content": content,
@@ -1251,6 +1265,7 @@ def assistant_tool_message(content: str, calls: list[dict[str, Any]], *,
                           "arguments": json.dumps(call["arguments"], ensure_ascii=False)}}
             for index, call in enumerate(calls)
         ],
+        **({RESPONSES_REPLAY_KEY: responses_replay} if responses_replay else {}),
     }
 
 
@@ -2039,7 +2054,8 @@ async def step(state: RunState) -> StepOutcome:
     # [T11-T6] assistant 经 begin_round 入槽（成轮，可折单元）；
     # 消息构造与既有逐字一致（折叠关时槽即本列表，零变化）
     _asst_msg = assistant_tool_message(
-        assistant_context, tool_calls, run_tag=_run_tag, round_no=state.rounds)
+        assistant_context, tool_calls, run_tag=_run_tag, round_no=state.rounds,
+        responses_replay=None if hop_anomaly else result.get(RESPONSES_REPLAY_KEY))
     # [多轮思考回传 2026-10-23] 有的端点强制要求：assistant 消息带 tool_calls 时，
     # 必须同时带回它上一轮给出的 reasoning_content，否则 400
     # "Missing required parameter: 'messages[N].reasoning_content'"。
@@ -2375,6 +2391,7 @@ async def step(state: RunState) -> StepOutcome:
                      "tool_calls": _asst_msg["tool_calls"]},
                     *[{"pair_id": state.pair_id, **b} for b in _round_tool_blocks],
                 ])
+                state.slot.mark_recorded()
             except Exception as _exc:  # noqa: BLE001
                 logger.error("[工具块落盘] 失败 card=%s: %s", state.card_id, _exc)
     # [5715] 本轮的 assistant_text 事件已在工具循环之前落盘（修2：节点位置

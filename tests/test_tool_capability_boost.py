@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -297,6 +298,58 @@ async def test_glob_files_scoped_path_and_prunes(sandbox):
     r = await card_tools._h_glob_files(
         "w", "c1", {"pattern": ".env", "path": "trading-workspace"}, {})
     assert r["matches"] == [], r
+
+
+async def test_glob_files_prunes_before_opening_and_matches_nested_path(sandbox, monkeypatch):
+    ws = sandbox.base / "trading-workspace"
+    for relative in ("cache.dist-info", "node_modules/deep", "src/pkg/deep", "archive/pkg"):
+        folder = ws / relative
+        folder.mkdir(parents=True)
+        (folder / "report.txt").touch()
+
+    original_scandir = file_tools.os.scandir
+
+    def scan(path):
+        assert Path(path).name not in {"node_modules", "cache.dist-info"}
+        return original_scandir(path)
+
+    monkeypatch.setattr(file_tools.os, "scandir", scan)
+    recursive = await card_tools._h_glob_files(
+        "w", "c1", {"pattern": "**/pkg/**/report.txt", "path": str(ws)}, {})
+    assert set(recursive["matches"]) == {
+        str(Path("trading-workspace/src/pkg/deep/report.txt")),
+        str(Path("trading-workspace/archive/pkg/report.txt")),
+    }
+    by_name = await card_tools._h_glob_files(
+        "w", "c1", {"pattern": "**/report.txt", "path": str(ws)}, {})
+    assert set(by_name["matches"]) == set(recursive["matches"])
+
+
+async def test_glob_files_times_out_even_if_directory_read_blocks(sandbox, monkeypatch):
+    entered = threading.Event()
+    unblock = threading.Event()
+    scan_finished = threading.Event()
+    ws = sandbox.base / "trading-workspace"
+    original_scandir = file_tools.os.scandir
+
+    def scan(path):
+        if Path(path) == ws:
+            entered.set()
+            unblock.wait(3)
+            scan_finished.set()
+        return original_scandir(path)
+
+    monkeypatch.setattr(file_tools.os, "scandir", scan)
+    monkeypatch.setattr(card_tools, "_GLOB_SCAN_TIMEOUT_SECONDS", 0.25)
+    try:
+        result = await card_tools._h_glob_files(
+            "w", "c1", {"pattern": "**/*.txt", "path": str(ws)}, {})
+        assert entered.is_set()
+        assert not scan_finished.is_set()
+        assert _code(result) == "locked"
+        assert "未完成" in _msg(result) and result["data"] is None
+    finally:
+        unblock.set()
 
 
 async def test_glob_files_returns_all_matches_no_cap(sandbox):

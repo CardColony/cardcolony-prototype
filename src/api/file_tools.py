@@ -22,9 +22,11 @@ import hashlib
 import logging
 import os
 import re
+import stat
 import time
+from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 logger = logging.getLogger("api.file_tools")
 
@@ -324,6 +326,72 @@ def _walk_files(start: Path):
                     yield Path(e.path)
             except OSError:
                 continue
+
+
+def glob_paths(start: Path, pattern: str, deadline: float) -> Iterator[Path]:
+    """Match path components while pruning directories before opening them."""
+    parsed = Path(pattern)
+    if parsed.anchor or not parsed.parts:
+        raise ValueError("pattern 必须是相对起始目录的文件模式")
+    parts: list[str] = []
+    for part in parsed.parts:
+        if "**" in part and part != "**":
+            raise ValueError("** 必须是单独的路径段")
+        if part != "**" or not parts or parts[-1] != "**":
+            parts.append(part)
+    if parts[-1] == "**" or pattern.endswith(tuple(s for s in (os.sep, os.altsep) if s)):
+        return  # pathlib only yields directories for these patterns
+    if "**" in parts and parts[0] != "**":
+        parts.insert(0, "**")  # preserve the tool's existing rglob semantics
+
+    def check_deadline() -> None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+
+    def walk(path: Path, index: int) -> Iterator[Path]:
+        check_deadline()
+        if _is_pruned(path):
+            return
+        if index == len(parts):
+            if not _credential_excluded(path) and path.is_file():
+                yield path
+            return
+
+        part = parts[index]
+        recursive = part == "**"
+        if not recursive and not any(char in part for char in "*?["):
+            yield from walk(path / part, index + 1)
+            return
+
+        # The common **/name case needs one directory read for both filename
+        # matching and recursion. Longer patterns also try ** matching zero levels.
+        filename = parts[index + 1] if recursive and index + 2 == len(parts) else None
+        if recursive and filename is None:
+            yield from walk(path, index + 1)
+        try:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    check_deadline()
+                    if entry.name in PRUNE_DIRS or entry.name.endswith(".dist-info"):
+                        continue
+                    if not recursive:
+                        if fnmatch(entry.name, part):
+                            yield from walk(Path(entry.path), index + 1)
+                        continue
+                    if filename is not None and fnmatch(entry.name, filename):
+                        if not _credential_excluded(Path(entry.path)) and entry.is_file():
+                            yield Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        if os.name == "nt" and getattr(
+                            entry.stat(follow_symlinks=False), "st_reparse_tag", 0,
+                        ) == stat.IO_REPARSE_TAG_MOUNT_POINT:
+                            continue
+                        yield from walk(Path(entry.path), index)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            return
+
+    yield from walk(start, 0)
+    check_deadline()
 
 
 def search_files(keyword: str, path: str = "", limit: int = 50,

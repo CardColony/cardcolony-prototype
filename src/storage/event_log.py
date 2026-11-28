@@ -47,9 +47,12 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from . import session_store
 
@@ -83,10 +86,15 @@ def event_path(work_id: str, card_id: str) -> Path:
 
 # ---------------------------------------------------------------- 锁
 # 异步锁（同卡串行，session_store._session_lock 同款键控 asyncio.Lock）
-_async_locks: dict[tuple[str, str], asyncio.Lock] = {}
-# 字节写互斥：同步兜底路径（无事件循环）与异步路径共用一把 threading 锁——
-# 两条路都可能写同一个文件，seq 取号与追加必须在同一临界区内完成。
-_write_lock = threading.RLock()
+_async_locks: WeakKeyDictionary = WeakKeyDictionary()
+# 同一会话的同步与异步写共用一把锁，取号与追加在同一临界区完成。
+_write_locks: dict[tuple[str, str], threading.RLock] = {}
+_WRITE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="event-log")
+
+
+def _write_lock(work_id: str, card_id: str) -> threading.RLock:
+    key = (work_id, card_id)
+    return _write_locks.get(key) or _write_locks.setdefault(key, threading.RLock())
 
 
 # seq 进程内游标：(work, card) → 已用掉的最大 seq。首次写卡时从文件尾播种一次
@@ -98,10 +106,15 @@ _seq_cursor: dict[tuple[str, str], int] = {}
 
 def _async_lock(work_id: str, card_id: str) -> asyncio.Lock:
     key = (work_id, card_id)
-    lock = _async_locks.get(key)
+    # 协程在自己的循环排队，跨循环写同一个文件仍由线程锁串行。
+    loop = asyncio.get_running_loop()
+    locks = _async_locks.get(loop)
+    if locks is None:
+        locks = _async_locks.setdefault(loop, WeakValueDictionary())
+    lock = locks.get(key)
     if lock is None:
         lock = asyncio.Lock()
-        _async_locks[key] = lock
+        locks[key] = lock
     return lock
 
 
@@ -281,22 +294,30 @@ def _message_event(path: Path, kind: str, msg_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _write_record(work_id: str, card_id: str, record: dict[str, Any],
+                  once_per_message: bool = False) -> tuple[dict[str, Any], bool]:
+    with _write_lock(work_id, card_id):
+        if once_per_message:
+            old = _message_event(event_path(work_id, card_id), record["type"],
+                                 record["data"]["msg_id"])
+            if old is not None:
+                return old, False
+        return _append_locked(work_id, card_id, record), True
+
+
 async def append(work_id: str, card_id: str, record: dict[str, Any], *,
                  once_per_message: bool = False) -> dict[str, Any]:
     """追加一条记录，返回落盘后的完整记录（seq 已定）。
 
-    同卡 asyncio.Lock 内完成「读文件尾 seq+1 → 追加一行」——两步不可分，
-    分开就会在同卡并发下取到同一个 seq。
+    同卡协程先排队，再由工作线程完成取号与追加，慢盘不会阻塞执行循环。
     """
     try:
         async with _async_lock(work_id, card_id):
-            with _write_lock:
-                if once_per_message:
-                    old = _message_event(event_path(work_id, card_id), record["type"],
-                                         record["data"]["msg_id"])
-                    if old is not None:
-                        return old
-                rec = _append_locked(work_id, card_id, record)
+            rec, written = await asyncio.get_running_loop().run_in_executor(
+                _WRITE_EXECUTOR, copy_context().run,
+                _write_record, work_id, card_id, record, once_per_message)
+        if not written:
+            return rec
         # [基础设施 2026-10-26] 批量落汇总表（阈值由 event_hub 控制）
         if rec:
             try:
@@ -322,8 +343,7 @@ def append_sync(work_id: str, card_id: str, record: dict[str, Any]) -> dict[str,
     投递是否起得来看 ``policy_runner``（无事件循环时只记账不投递，不阻断写盘）。
     """
     try:
-        with _write_lock:
-            rec = _append_locked(work_id, card_id, record)
+        rec, _ = _write_record(work_id, card_id, record)
         if rec:
             _notify_harness(work_id, card_id, rec)
         return rec
@@ -334,7 +354,7 @@ def append_sync(work_id: str, card_id: str, record: dict[str, Any]) -> dict[str,
 
 # 同步调用点（event_stream.emit 是同步函数）排下的在途任务：
 # ① 保持强引用防 GC 中途回收；② 供 drain() 等待落盘（测试/关停确定性）。
-_pending: set[asyncio.Task] = set()
+_pending: dict[asyncio.Task, tuple[str, str]] = {}
 
 
 def append_bg(work_id: str, card_id: str, record: dict[str, Any]) -> None:
@@ -356,8 +376,8 @@ def append_bg(work_id: str, card_id: str, record: dict[str, Any]) -> None:
         async def _run() -> None:
             await append(work_id, card_id, record)
         task = asyncio.get_running_loop().create_task(_run())
-        _pending.add(task)
-        task.add_done_callback(_pending.discard)
+        _pending[task] = (work_id, card_id)
+        task.add_done_callback(lambda done: _pending.pop(done, None))
 
     # [双循环 2026-11-04] emit 是同步函数，可能被服务循环 B 上的白名单
     # 读/SSE 路径调到——直接把 append 协程生在 B 上会去抢 A 绑定的
@@ -373,14 +393,17 @@ def append_bg(work_id: str, card_id: str, record: dict[str, Any]) -> None:
     _mk()
 
 
-async def drain() -> int:
-    """等待全部在途落盘任务完成，返回等待的任务数（测试确定性用）。"""
-    if not _pending:
-        return 0
-    tasks = list(_pending)
+async def drain(work_id: str | None = None, card_id: str | None = None) -> int:
+    """等待当前循环中已排队的落盘任务，可按项目与会话过滤。"""
+    loop = asyncio.get_running_loop()
+    current = asyncio.current_task()
+    tasks = [task for task, (wid, cid) in _pending.copy().items()
+             if task is not current and task.get_loop() is loop
+             and (work_id is None or wid == work_id)
+             and (card_id is None or cid == card_id)]
     for t in tasks:
         try:
-            await t
+            await asyncio.shield(t)
         except Exception as exc:  # noqa: BLE001 落盘任务异常不外溢
             logger.warning("[event_log] 在途落盘任务异常: %s", exc)
     return len(tasks)

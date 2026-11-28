@@ -79,6 +79,8 @@ function _reportClientError(where, url, e) {
    ══════════════════════════════════════════════════════════════════════════ */
 
 let _reachable = true;
+let _reachabilityProbe = null;
+let _responseVersion = 0;
 
 /** 连接层失败 ⇒ 记一笔（首次弹「无法连接」，之后静默）。
  *  [2026-10-25] 提示语带**原因**，但**只带一次**：同一个故障不该刷屏。
@@ -94,10 +96,25 @@ function _noteUnreachable(e) {
 
 /** 任意一个请求成功 ⇒ 恢复（首次弹「服务已恢复」）。 */
 function _noteReachable() {
+  _responseVersion += 1;
   if (!_reachable) {
     _reachable = true;
     toast("服务已恢复", "success");
   }
+}
+
+function _verifyConnection(error) {
+  if (!_isConnLevel(error) && error?.name !== "AbortError") return;
+  if (!_reachable || _reachabilityProbe || typeof window === "undefined") return;
+  const version = _responseVersion;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3000);
+  _reachabilityProbe = Promise.resolve()
+    .then(() => fetch("/api/live", { signal: ctrl.signal, cache: "no-store" }))
+    .then(() => _noteReachable(), () => {
+      if (_responseVersion === version) _noteUnreachable(error);
+    })
+    .finally(() => { clearTimeout(timer); _reachabilityProbe = null; });
 }
 
 /** 当前是否可达（给「要不要退到兜底轮询」这类判断用）。 */
@@ -131,13 +148,11 @@ function _composeSignal(outer, ms) {
       outer.addEventListener("abort", onAbort, { once: true });
     }
   }
-  const cleanupTimeout = () => { clearTimeout(t); };
   const cleanupAbort = () => {
-    cleanupTimeout();
+    clearTimeout(t);
     if (outer && onAbort) outer.removeEventListener("abort", onAbort);
   };
-  const cleanup = cleanupAbort;
-  return { signal: ctrl.signal, state, cleanupTimeout, cleanupAbort, cleanup };
+  return { signal: ctrl.signal, state, cleanupAbort };
 }
 
 export async function request(method, url, body, opts) {
@@ -148,7 +163,7 @@ export async function request(method, url, body, opts) {
     init.body = JSON.stringify(body);
   }
   // messages / draft 不设超时（模型可能 30~120 秒），其他请求 15 秒
-  if (url.includes("/messages") || url.includes("/draft")) {
+  if (method !== "GET" && (url.includes("/messages") || url.includes("/draft"))) {
     if (o.signal) init.signal = o.signal;
     return await fetch(url, init);
   }
@@ -156,7 +171,7 @@ export async function request(method, url, body, opts) {
   const attempts = (o.retry === false || method !== "GET") ? 1 : 2;
   let lastErr = null;
   for (let i = 0; i < attempts; i++) {
-    const { signal, state, cleanupTimeout, cleanupAbort } = _composeSignal(o.signal, ms);
+    const { signal, state, cleanupAbort } = _composeSignal(o.signal, ms);
     init.signal = signal;
     try {
       const _t = (typeof performance !== "undefined") ? performance.now() : 0;
@@ -170,16 +185,11 @@ export async function request(method, url, body, opts) {
         const cl = resp.headers && resp.headers.get("content-length");
         if (cl) s.bytes += +cl || 0;
       }
-      /* ★ 头到即解除 abort 连线 ⇒ **正文还在读的时候，取消已经传不下去了**
-         （返工 2b）：消费者退了、底层正文却还在拉（首屏那条时序是 1.3MB）。
-         ⇒ holdSignal：保留「外部取消 → 派生 signal」的连线，直到**正文读完**。
-         头到之后不再计时（超时对读正文无意义）。 */
-      cleanupTimeout();
-      if (!o.holdSignal) cleanupAbort();
-      // [2026-10-25] **通了** ⇒ 恢复（此前不可达则提示一次「服务已恢复」）。
-      // 放在这一层：裸 request 的调用方（周期探测）也能把闩解开。
       _noteReachable();
-      return resp;
+      // 共享读的超时及取消涵盖正文。底层断流按同一套 GET 重试规则处理。
+      const result = o.consumeJSON ? { resp, data: await _readJSON(resp) } : resp;
+      cleanupAbort();
+      return result;
     } catch (e) {
       cleanupAbort();
       lastErr = e;
@@ -197,6 +207,22 @@ export async function request(method, url, body, opts) {
     }
   }
   throw lastErr;
+}
+
+async function _readJSON(resp) {
+  const start = typeof performance !== "undefined" ? performance.now() : 0;
+  try {
+    const data = await resp.json();
+    if (typeof window !== "undefined" && window.__PERF_SEG) {
+      const s = (window.__PERF_SEG.json = window.__PERF_SEG.json || { ms: 0, reqs: 0 });
+      s.ms += performance.now() - start;
+      s.reqs++;
+    }
+    return data;
+  } catch (e) {
+    if (e?.name === "SyntaxError") return null;
+    throw e;
+  }
 }
 
 export async function call(method, url, body, opts) {
@@ -324,37 +350,20 @@ function _attachConsumer(entry, o) {
 
 /** 共享通道的真正执行体：一次 fetch、一次解析、一次报错。 */
 async function _runSharedGet(entry, o) {
-  let resp;
+  let resp, data;
   try {
-    resp = await request("GET", entry.url, undefined, {
+    ({ resp, data } = await request("GET", entry.url, undefined, {
       signal: entry.ctrl.signal,
       timeoutMs: o.timeoutMs,
       retry: o.retry,
-      /* ★ holdSignal（返工 2b）：保留「外部取消 → 派生 signal」的连线直到
-         **正文读完**。否则头一到就解除连线 ⇒ 消费者这时退订，正文还在拉
-         （首屏那条时序 1.3MB ⇒ 白拉一整条）。 */
-      holdSignal: true,
-    });
+      consumeJSON: true,
+    }));
   } catch (e) {
     // 消费者全退订导致的 abort ⇒ 静默（不是「连不上」）。
     if (entry.ctrl.signal.aborted) throw e;
-    _noteUnreachable(e);
+    _verifyConnection(e);
     _reportClientError("call", entry.url, e);
     throw e;
-  }
-  let data = null;
-  try {
-    // 正文读取仍在 abort 连线之内 ⇒ 消费者此刻退订也能打断它。
-    const _tj = (typeof performance !== "undefined") ? performance.now() : 0;
-    data = await resp.json();
-    /* [任务二·分账] JSON 解码段：body 读取+解析。 */
-    if (typeof window !== "undefined" && window.__PERF_SEG) {
-      const s = (window.__PERF_SEG.json = window.__PERF_SEG.json || { ms: 0, reqs: 0 });
-      s.ms += performance.now() - _tj; s.reqs++;
-    }
-  } catch (e) {
-    if (entry.ctrl.signal.aborted) throw _abortError();
-    /* 非 JSON */
   }
   if (!resp.ok) {
     const msg = (data && data.error) ? data.error : ("HTTP " + resp.status);
@@ -403,7 +412,7 @@ async function _callDirect(method, url, body, opts) {
     // 现在：首次失败由 _noteUnreachable 弹一次「无法连接服务，正在重试…」，
     // 之后一律静默（照旧上报服务端日志）。**旧的那条「网络错误」提示撤掉**——
     // 它与闩的消息重复（会弹两次），且细节已在服务端日志里。
-    _noteUnreachable(e);
+    _verifyConnection(e);
     // [2026-10-25] 落盘留证：这类失败**没进到服务端** ⇒ 服务端日志看不见
     // ⇒ 排障只能靠猜。由客户端主动报上来（logs/client_errors.jsonl）。
     _reportClientError("call", url, e);
@@ -492,7 +501,8 @@ export const API = {
   markReachable,
   listWorks: () => call("GET", "/api/works"),
   createWork: (title) => call("POST", "/api/works", { title }),
-  getNav: () => call("GET", "/api/nav"),
+  getNav: (opts) => call("GET", opts?.bootstrap ? "/api/nav?view=bootstrap" : "/api/nav",
+    undefined, opts),
   // [S2/T5] 导航按需子卡与版本探测（S1 后端既有端点；数据形态 2026-10-11 18:44 三通道实测）
   getNavChildren: (wid, parent) => call("GET", `/api/nav/children?work_id=${wid}&parent=${parent}`),
   getNavVersion: () => call("GET", "/api/nav/version"),

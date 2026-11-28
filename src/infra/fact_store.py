@@ -321,7 +321,21 @@ class FactStore:
 
         if cond:
             sql.append("WHERE " + " AND ".join(cond))
-        sql.append("ORDER BY ts IS NULL, ts ASC, card, seq")
+        w = dict(where or {})
+        if from_ is not None:
+            w["from"] = from_
+        if to is not None:
+            w["to"] = to
+
+        # 无需再按零件筛选时，直接向数据库取末页，避免解码整张卡的事实。
+        sql_limited = limit > 0 and not w
+        if sql_limited:
+            # 旧顺序将无时间戳的行放最后，倒取末页时它们在前。
+            sql.append("ORDER BY ts DESC NULLS FIRST, card DESC, seq DESC")
+            sql.append("LIMIT ?")
+            args.append(int(limit))
+        else:
+            sql.append("ORDER BY ts IS NULL, ts ASC, card, seq")
 
         conn = self._conn(work_id)
         try:
@@ -332,12 +346,6 @@ class FactStore:
 
         from . import harness_cond
 
-        w = dict(where or {})
-        if from_ is not None:
-            w["from"] = from_
-        if to is not None:
-            w["to"] = to
-
         out: list[dict[str, Any]] = []
         for r in rows:
             fact = self._row_to_fact(work_id, r)
@@ -345,10 +353,10 @@ class FactStore:
                 continue
             out.append(fact)
 
-        if limit and len(out) > limit:
+        if not sql_limited and limit and len(out) > limit:
             out = out[-int(limit):]
-        if newest_first:
-            out = list(reversed(out))
+        if sql_limited != newest_first:
+            out.reverse()
         return out
 
     def card_facts_after(self, work_id: str, card: str, seq: int, *,

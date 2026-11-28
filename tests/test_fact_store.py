@@ -97,6 +97,26 @@ def test_undated_fact_stays_out_of_window(store):
     assert [f["seq"] for f in store.undated("w")] == [1]
 
 
+def test_limit_keeps_order_and_only_decodes_selected_facts(store, monkeypatch):
+    now = 1_700_000_000
+    for seq, stamp in enumerate([now, now + 1, now + 1, "", ""], 1):
+        store.ingest("w", _rec(seq, stamp, "done", {}))
+
+    decoded = []
+    read_fact = store._row_to_fact
+
+    def record_decode(work_id, row):
+        decoded.append(row[0])
+        return read_fact(work_id, row)
+
+    monkeypatch.setattr(store, "_row_to_fact", record_decode)
+    assert [f["seq"] for f in store.query("w", limit=3)] == [3, 4, 5]
+    assert decoded == [5, 4, 3]
+    assert [f["seq"] for f in store.query("w", since=now, limit=2,
+                                          newest_first=True)] == [3, 2]
+    assert [f["seq"] for f in store.query("w", limit=1, where={"seq": 1})] == [1]
+
+
 # ---------------------------------------------------------------- 跨卡
 def test_cross_card_query_finds_parent_to_child(store):
     """【父卡】对【子卡】做了什么——一次查询拿到，不用读多个文件。"""

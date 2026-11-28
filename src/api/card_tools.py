@@ -40,6 +40,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from dataclasses import dataclass
@@ -1925,10 +1926,10 @@ async def _h_report_done(work_id: str, current_id: str,
     # ③ 影子完工行（时间＋summary＋write_file 调用数；机械统计）
     try:
         from ..storage import event_log as _event_log
-        await _event_log.drain()
+        await _event_log.drain(work_id, current_id)
     except Exception:  # noqa: BLE001
         pass
-    n_write = _count_write_file_calls(work_id, current_id)
+    n_write = await asyncio.to_thread(_count_write_file_calls, work_id, current_id)
     now = datetime.now().isoformat(timespec="seconds")
     await shadow_store.append_to_section(
         work_id, current_id, "## 迭代历史",
@@ -2744,12 +2745,29 @@ async def _landed_payload(work_id: str, card_id: str,
     after = (await card_store.read_card(work_id, card_id)).get("body") or {}
     changed: dict[str, str] = {}
     chars: dict[str, int] = {}
+    capped: list[str] = []
+    # [2026-11-26 · 回执瘦身] 变化块封顶：块全文原样回推时，一块 18KB 的
+    # 现状每次编辑都整块进工具回执——马拉松回合几十跳 × 每跳整块 =
+    # 模型输入 token、内存 journal、SSE 扇出、磁盘四处同炸。
+    # 确认价值在「我改的那处成了什么样」，编辑点前后 context 足够判断；
+    # 全文核验随时可以 read_card 拿。封顶保留头尾＋真实总长（chars）。
+    _CAP = 3000
     for key, name in _BLOCK_NAMES:
         new = str(after.get(key) or "")
         chars[name] = len(new)
         if new != str(before.get(key) or ""):
-            changed[name] = new
-    return {"changed": list(changed), "blocks": changed, "chars": chars}
+            if len(new) > _CAP:
+                head = new[:2000]
+                tail = new[-800:]
+                changed[name] = (head + f"\n…[中段省略 {len(new) - 2800} 字，"
+                                 f"全文 {len(new)} 字可用 read_card 回读]…\n" + tail)
+                capped.append(name)
+            else:
+                changed[name] = new
+    out = {"changed": list(changed), "blocks": changed, "chars": chars}
+    if capped:
+        out["blocks_capped"] = capped
+    return out
 
 
 #: 块名 → 库列。块名用卡面上看得见的中文，不用 D1/D2 那套遗留编号。
@@ -4512,7 +4530,15 @@ async def _h_python(work_id: str, current_id: str,
                 logger.warning("python 临时文件清理失败 %s: %s", tmp_path, exc)
 
 
-def _glob_files_impl(pattern: str, path: str) -> dict[str, Any]:
+_GLOB_SCAN_TIMEOUT_SECONDS = 15.0
+
+
+def _glob_scan_timeout() -> dict[str, Any]:
+    return err("locked", f"glob_files 扫描超过 {_GLOB_SCAN_TIMEOUT_SECONDS:g} 秒，未完成。"
+               "请把 path 缩到具体证据或模块目录后再查。")
+
+
+def _glob_files_impl(pattern: str, path: str, *, deadline: float) -> dict[str, Any]:
     """glob 实现：只收文件，跳过剪枝目录与凭证文件，上限 200 条。
 
     起始目录：给了 ``path`` ⇒ 过 ``_resolve``（相对路径以 BASE_DIR 为基准；
@@ -4524,28 +4550,27 @@ def _glob_files_impl(pattern: str, path: str) -> dict[str, Any]:
             return err("validation", str(e.get("error", "")))
     else:
         start = Path(file_tools.BASE_DIR)
-    matches: list[str] = []
+    matches: dict[str, None] = {}
     truncated = False
     try:
-        walker = start.rglob(pattern) if "**" in pattern else start.glob(pattern)
+        walker = file_tools.glob_paths(start, pattern, deadline)
         for p in walker:
+            relative = file_tools._rel(p)
+            if relative in matches:
+                continue
             if len(matches) >= 200:
                 truncated = True
+                walker.close()
                 break
-            try:
-                if not p.is_file():
-                    continue
-                if file_tools._is_pruned(p) or file_tools._credential_excluded(p):
-                    continue
-            except OSError:
-                continue
-            matches.append(file_tools._rel(p))
+            matches[relative] = None
+    except TimeoutError:
+        return _glob_scan_timeout()
     except (OSError, ValueError) as exc:
         return err("validation", f"glob 模式无效: {exc}")
     return {
         "pattern": pattern,
         "scope": file_tools._rel(start),
-        "matches": matches,
+        "matches": list(matches),
         "truncated": truncated,
     }
 
@@ -4557,9 +4582,15 @@ async def _h_glob_files(work_id: str, current_id: str,
     pattern = str(arguments.get("pattern") or "")
     if not pattern.strip():
         return err("validation", "pattern 不能为空")
-    return await asyncio.to_thread(
-        _glob_files_impl, pattern.strip(), str(arguments.get("path") or "").strip(),
-    )
+    deadline = time.monotonic() + _GLOB_SCAN_TIMEOUT_SECONDS
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_glob_files_impl, pattern.strip(),
+                              str(arguments.get("path") or "").strip(), deadline=deadline),
+            timeout=_GLOB_SCAN_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        return _glob_scan_timeout()
 
 
 def _path_or_err(raw: Any, label: str = "path") -> tuple[Path | None, dict[str, Any] | None]:
@@ -7569,10 +7600,12 @@ async def _h_send_card_message(work_id: str, current_id: str,
         from . import message_runner as _mr
         # [2026-10-27 · 用户裁定「唤醒应该以用户消息去包装」] 消息已在会话块里，
         # 所以走 **text 模式**：只负责叫起一轮，正文由上下文历史承载。
+        preview = card_msg.project_completion_receipt(
+            content, msg_type=mt, msg_id=msg_id, from_card=current_id)
         await _mr.deliver_now(
             work_id, target_id,
             text=f"你收到一条来自 {current_id} 的消息，正文已在上文（卡间消息）。",
-            steer_text=f"卡 {current_id} 给你发来一条消息：\n{content}",
+            steer_text=f"卡 {current_id} 给你发来一条消息：\n{preview}",
             source_kind=("directive" if mt == "msg_directive" else "internal"),
             source={"kind": "card_msg", "from": current_id,
                     "dispatch_task_id": dispatch_task_id or reply_to},

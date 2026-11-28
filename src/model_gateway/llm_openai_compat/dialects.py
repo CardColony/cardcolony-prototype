@@ -241,6 +241,7 @@ DIALECTS: dict[str, Callable[[dict[str, Any], ThinkingSpec, Optional[str], Optio
     "volcengine-coding": _volcengine_fields,
     # Kimi Code 的思考档位用 reasoning_effort。
     "kimi": _kimi_fields,
+    "openai-official": _nous_fields,
 }
 
 

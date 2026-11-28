@@ -14,7 +14,7 @@
 """
 from __future__ import annotations
 
-from src.api import card_msg
+from src.api import card_msg, card_tools, context_regions, message_runner
 from src.storage import card_store, session_facade, work_store
 
 _RAW = ("[[card-msg id=card_001-abc12345 type=msg_ask from=card_001 reply_to=]]\n"
@@ -84,3 +84,35 @@ async def test_projection_does_not_touch_block(sandbox):
     after = await session_facade.read(wid, cid)
     cm2 = next(b for b in after if str(b.get("actor", "")).startswith("card:"))
     assert cm2["content"] == before
+
+
+async def test_long_completion_is_bounded_in_live_and_history_context(sandbox, monkeypatch):
+    wid, parent = await _make_work()
+    await card_store.create_card(wid, "执行卡", "测试", card_type="worker", parent=parent)
+    captured = {}
+
+    async def capture_delivery(*args, **kwargs):
+        captured.update(kwargs)
+        return True
+
+    monkeypatch.setattr(message_runner, "deliver_now", capture_delivery)
+    raw = "开头判定\n" + "中间执行转录" * 50000 + "\n末尾验收路径"
+    result = await card_tools.send_card_message(
+        wid, "card_002", target_id=parent, msg_type="worker_done", content=raw)
+    assert result.get("msg_id"), result
+    block = next(b for b in await session_facade.read(wid, parent)
+                 if (card_msg.parse_header(b.get("content") or "") or {}).get("type")
+                 == "worker_done")
+    stored = card_msg.strip_header(block["content"]).partition("\n")[2]
+    assert stored == raw
+
+    preview = card_msg.render_for_context(block["content"]).removeprefix("卡间消息：\n")
+    assert context_regions.project_history_messages([block]) == [
+        {"role": "system", "content": f"卡间消息：\n{preview}"}]
+    live_preview = captured["steer_text"].removeprefix("卡 card_002 给你发来一条消息：\n")
+    for rendered in (preview, live_preview):
+        assert len(rendered) <= 12000
+        assert "开头判定" in rendered and rendered.endswith("末尾验收路径")
+        assert result["msg_id"] in rendered
+    assert card_msg.project_completion_receipt(
+        raw, msg_type="msg_directive", msg_id="cmsg-test", from_card="card_002") == raw

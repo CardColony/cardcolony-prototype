@@ -174,6 +174,7 @@ async def call_main(
     hop_budget: Optional[Any] = None,
     gateway: Optional[Any] = None,
     ledger_task: Optional[dict] = None,
+    session_id: str = "",
 ) -> tuple[dict[str, Any], str]:
     """以指定模型名发起调用，返回 (gateway结果, 实际使用的模型名)。
 
@@ -289,6 +290,7 @@ async def call_main(
                 # [批五·同跳预算] 预算对象直通网关——本跳所有重试/
                 # 换座共用一次尝试额度（None ⇒ 旧路径逐字不变）。
                 hop_budget=hop_budget,
+                **({"session_id": session_id} if session_id else {}),
             ),
             _stop_ev, _stream_key)
     try:

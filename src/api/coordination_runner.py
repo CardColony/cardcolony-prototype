@@ -14,12 +14,13 @@ from datetime import datetime, timedelta, timezone
 from itertools import count
 from typing import Any, Optional
 
-from . import model_service
+from . import model_service, tool_fold
+from ..model_gateway.llm_siwc import RESPONSES_REPLAY_KEY
 from ..storage import card_db, card_store, coordination_board, coordination_store
 
 logger = logging.getLogger("api.coordination_runner")
 
-_PROJECT_TOOL_CONTEXT_BYTES = 48 * 1024
+_PROJECT_DIALOGUE_PAGE_BYTES = 16 * 1024
 _PROJECT_READ_CHARS = 3200
 
 # ---------------------------------------------------------------- 批次契约
@@ -448,39 +449,6 @@ def _accumulate_usage(acc: dict, new: dict) -> dict:
                      for key, value in new.items()}}
 
 
-def _project_model_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Append stable results until the budget is reached, then make space in one pass."""
-    messages = list(history)
-    seen = set()
-    retained = []
-    total = 0
-    for index, message in enumerate(messages):
-        if message.get("role") != "tool":
-            continue
-        content = message.get("content") or ""
-        prefix, newline, payload = content.partition("\n")
-        has_ref = bool(newline and prefix.startswith("查证结果 "))
-        material = payload if has_ref else content
-        length = len(content.encode("utf-8"))
-        ref = prefix + "\n" if has_ref else ""
-        if length > 512 and material in seen:
-            messages[index] = {**message, "content": ref + f"重复回执，原件已留档。tool_call_id={message['tool_call_id']}"}
-        else:
-            if length > 512:
-                seen.add(material)
-                retained.append((index, ref, length))
-            total += length
-    if total > _PROJECT_TOOL_CONTEXT_BYTES:
-        for index, ref, length in retained:
-            if total <= _PROJECT_TOOL_CONTEXT_BYTES // 2:
-                break
-            call_id = messages[index]["tool_call_id"]
-            content = ref + f"较早的回执已留档。用 coord_read_dialogue(card_id=coordination, tool_call_id={call_id}) 回查原件。"
-            messages[index] = {**messages[index], "content": content}
-            total -= length - len(content.encode("utf-8"))
-    return messages
-
-
 async def _record_run(work_id: str, run_id: str, kind: str, content: str, *,
                       cards: set[str], model: str = "",
                       tool_call: dict | None = None, tool_call_id: str = "",
@@ -526,6 +494,7 @@ async def _run_inspection(work_id: str, plan_card_id: str, route: str, run_id: s
     sources: set[str] = set()
     usage: dict = {}
     memory, history = await _project_chat_context(work_id)
+    slot = tool_fold.ToolTurnSlot(history)
     system = _with_project_memory(pack["system"], memory)
     tools = [*_INSPECTION_TOOLS, *_project_memory_tools()]
     current = pack["user"]
@@ -552,9 +521,8 @@ async def _run_inspection(work_id: str, plan_card_id: str, route: str, run_id: s
             plan_rev = latest["rev"]
             current_plan = f"当前计划 rev.{plan_rev}：\n" + json.dumps(
                 _project_plan_context(plan_for_model(latest, allowed)), ensure_ascii=False)
-        history = _project_model_history(history)
         result, model = await model_service.call_main(
-            system, current, prior_messages=history,
+            system, current, prior_messages=await slot.wire_messages(),
             model_name=route, tools=tools, before_send=guard,
             caller="coordination_weak", work_id=work_id, card_id=plan_card_id,
             turn_tail=[{"role": "user", "content": current_plan}] if current_plan else None)
@@ -565,26 +533,28 @@ async def _run_inspection(work_id: str, plan_card_id: str, route: str, run_id: s
             fields, _ = _parse_weak_output(content, host_evidence=True)
             if fields and fields["decision"] == "wake":
                 if current:
-                    history.append({"role": "user", "content": current})
-                history.append({"role": "assistant", "content": content})
+                    slot.append_plain({"role": "user", "content": current})
+                slot.append_plain({"role": "assistant", "content": content})
                 current = "正文没有发起接手请求。需要接手时调用 coord_wake_strong，也可以直接写结论。"
                 continue
             if count_seen is not None and not await coordination_watcher.seal_native_batch(
                     work_id, appt["assignment_id"], batch["batch_id"], count_seen):
                 if current:
-                    history.append({"role": "user", "content": current})
+                    slot.append_plain({"role": "user", "content": current})
                 if content.strip():
-                    history.append({"role": "assistant", "content": content})
+                    slot.append_plain({"role": "assistant", "content": content})
                 current = ""
                 continue
             return content, model, usage, sources, ""
 
         if current:
-            history.append({"role": "user", "content": current})
-        message = assistant_tool_message(content, calls, run_tag="inspect", round_no=step)
+            slot.append_plain({"role": "user", "content": current})
+        message = assistant_tool_message(
+            content, calls, run_tag="inspect", round_no=step,
+            responses_replay=result.get(RESPONSES_REPLAY_KEY))
         if result.get("reasoning_content"):
             message["reasoning_content"] = result["reasoning_content"]
-        history.append(message)
+        slot.begin_round(message)
         wake_calls = []
         for call, native in zip(calls, message["tool_calls"]):
             await guard()
@@ -600,7 +570,7 @@ async def _run_inspection(work_id: str, plan_card_id: str, route: str, run_id: s
                 result_text = await _project_memory_read(work_id, action, args)
                 await _record_run(work_id, run_id, "inspection_result", result_text,
                                   cards=set(), tool_call_id=native["id"], status="executed")
-                history.append({"role": "tool", "tool_call_id": native["id"], "content": result_text})
+                slot.append_tool_result({"role": "tool", "tool_call_id": native["id"], "content": result_text})
                 continue
             if action in ("coord_read_card", "coord_read_events", "coord_read_dialogue"):
                 result_text = await _exec_coord_read(work_id, action, args, allowed, project=True, run_id=run_id)
@@ -617,7 +587,7 @@ async def _run_inspection(work_id: str, plan_card_id: str, route: str, run_id: s
             await _record_run(work_id, run_id, "inspection_result", result_text,
                               cards=cards, tool_call_id=native["id"],
                               status="executed" if success else "failed")
-            history.append({"role": "tool", "tool_call_id": native["id"], "content": result_text})
+            slot.append_tool_result({"role": "tool", "tool_call_id": native["id"], "content": result_text})
         wake = None
         for args, call_id in wake_calls:
             candidate, error = _parse_weak_output(json.dumps({**args, "decision": "wake"}), host_evidence=True)
@@ -632,7 +602,7 @@ async def _run_inspection(work_id: str, plan_card_id: str, route: str, run_id: s
                 continue
             await _record_run(work_id, run_id, "inspection_result", response,
                               cards=set(), tool_call_id=call_id, status="failed" if not wake else "executed")
-            history.append({"role": "tool", "tool_call_id": call_id, "content": response})
+            slot.append_tool_result({"role": "tool", "tool_call_id": call_id, "content": response})
         if wake:
             return wake[0], model, usage, sources, wake[1]
         current = ""
@@ -2970,7 +2940,8 @@ async def read_coordination_run(work_id: str, run_id: str) -> list[dict]:
     return await session_facade.read(work_id, f"{coordination_store.PROJECT_AGENT_ID}@{run_id}")
 
 
-async def _inspection_history(work_id: str, run_id: str, allowed: set[str]) -> list[dict]:
+async def _restore_inspection_history(work_id: str, run_id: str, allowed: set[str],
+                                      slot: tool_fold.ToolTurnSlot) -> None:
     """接管从同一子会话取回工具对，在出站之前和强模型自己的查证统一投影。"""
     blocks = []
     for block in await read_coordination_run(work_id, run_id):
@@ -2980,19 +2951,18 @@ async def _inspection_history(work_id: str, run_id: str, allowed: set[str]) -> l
             blocks.append(block)
     replies = {block["tool_call_id"]: block["content"] for block in blocks
                if block.get("tool_call_id")}
-    history = []
     conclusions = []
     for block in blocks:
         calls = [call for call in block.get("tool_calls") or [] if call.get("id") in replies]
         if calls:
-            history.append({"role": "assistant", "content": "", "tool_calls": calls})
-            history.extend({"role": "tool", "tool_call_id": call["id"],
-                            "content": replies[call["id"]]} for call in calls)
+            slot.begin_round({"role": "assistant", "content": "", "tool_calls": calls})
+            for call in calls:
+                slot.append_tool_result({"role": "tool", "tool_call_id": call["id"],
+                                         "content": replies[call["id"]]})
         if (block.get("coordination_scope") or {}).get("kind") == "inspection_conclusion":
             conclusions.append(str(block.get("content") or ""))
     if conclusions:
-        history.append({"role": "assistant", "content": "巡检结论\n" + "\n".join(conclusions)})
-    return history
+        slot.append_plain({"role": "assistant", "content": "巡检结论\n" + "\n".join(conclusions)})
 
 
 async def _read_dialogue(work_id: str, args: dict[str, Any], allowed: set[str], *,
@@ -3067,7 +3037,7 @@ async def _read_dialogue(work_id: str, args: dict[str, Any], allowed: set[str], 
         start = len(page)
         for message in reversed(page):
             length = len(json.dumps(message, ensure_ascii=False).encode("utf-8"))
-            if size and size + length > _PROJECT_TOOL_CONTEXT_BYTES // 3:
+            if size and size + length > _PROJECT_DIALOGUE_PAGE_BYTES:
                 break
             size += length
             start -= 1
@@ -3160,6 +3130,7 @@ async def _project_chat_reply(work_id: str, appt: dict[str, Any], allowed: set[s
     rev = appt["rev"]
     sid = coordination_store.PROJECT_CHAT_SESSION
     memory, prior = await _project_chat_context(work_id, run_id)
+    slot = tool_fold.ToolTurnSlot(prior)
     system = _with_project_memory(_turn_system(work_id, appt, (
         "你正与用户在统筹官主对话中交流。用自然语言回复，主动查证，区分原件和待核信息。"
         "用户明确要求介入或交办时，调用 coord_submit_instruction 给责任卡发正式指令，"
@@ -3185,9 +3156,8 @@ async def _project_chat_reply(work_id: str, appt: dict[str, Any], allowed: set[s
         current_plan = _project_plan_context(plan_for_model(appt, allowed))
         event_stream.emit(work_id, sid, "round_start", {"round": round_no}, journal_only=True)
         try:
-            prior = _project_model_history(prior)
             result, model = await model_service.call_main(
-                system, user, prior_messages=prior or None, tools=tools,
+                system, user, prior_messages=(await slot.wire_messages()) or None, tools=tools,
                 model_name=appt["models"]["strong"], caller="coordination_chat",
                 work_id=work_id, card_id=plan_card_id, before_send=guard,
                 turn_tail=[{"role": "user", "content": "当前项目卡片清单\n"
@@ -3213,11 +3183,13 @@ async def _project_chat_reply(work_id: str, appt: dict[str, Any], allowed: set[s
             }, emit_event=False)
             _emit_project_chat_block(work_id, progress)
         if user:
-            prior.append({"role": "user", "content": user})
-        message = assistant_tool_message(answer, calls, run_tag=run_id[:12], round_no=step)
+            slot.append_plain({"role": "user", "content": user})
+        message = assistant_tool_message(
+            answer, calls, run_tag=run_id[:12], round_no=step,
+            responses_replay=result.get(RESPONSES_REPLAY_KEY))
         if result.get("reasoning_content"):
             message["reasoning_content"] = result["reasoning_content"]
-        prior.append(message)
+        slot.begin_round(message)
         user = ""
         for call, native in zip(calls, message["tool_calls"]):
             if control.pending_stop(work_id, sid):
@@ -3280,7 +3252,7 @@ async def _project_chat_reply(work_id: str, appt: dict[str, Any], allowed: set[s
                  "status": "executed" if ok else "failed"},
             ], emit_event=False)
             _emit_project_chat_block(work_id, tool_result)
-            prior.append({"role": "tool", "tool_call_id": native["id"], "content": response})
+            slot.append_tool_result({"role": "tool", "tool_call_id": native["id"], "content": response})
 
 
 def project_chat_record(block: dict[str, Any]) -> dict[str, Any]:
@@ -3691,9 +3663,6 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
     if run_id:
         memory, history = await _project_chat_context(work_id)
         pack["system"] = _with_project_memory(pack["system"], memory)
-        if trigger == "weak_wake" and (reason or {}).get("run_id") == run_id:
-            history.extend(await _inspection_history(work_id, run_id, allowed_now))
-            pack["user"] += "\n沿用同一子会话中已查到的工具结果与提请接管的待决问题。"
     else:
         await _ensure_session_registered(work_id, plan_card_id, sid,
                                          str(appt.get("function_id") or ""))
@@ -3702,6 +3671,10 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
             pack["user"] = (f"== 上一轮统筹会话记录（从专属会话读回）==\n"
                             f"{coord_history}\n\n" + pack["user"])
         history.append({"role": "user", "content": pack["user"]})
+    slot = tool_fold.ToolTurnSlot(history)
+    if run_id and trigger == "weak_wake" and (reason or {}).get("run_id") == run_id:
+        await _restore_inspection_history(work_id, run_id, allowed_now, slot)
+        pack["user"] += "\n沿用同一子会话中已查到的工具结果与提请接管的待决问题。"
 
     # [2026-11-23 · 计划板] 当轮板快照：每跳出站 turn_tail 带**一份**
     # （改板成功后按保存回执 rev 换新——见 coord_plan_board 分支）。
@@ -3909,11 +3882,10 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
                 await _record_run(work_id, run_id, "strong_update", update,
                                   cards={cid for change in changes for cid in change["source_cards"]})
         try:
-            if run_id:
-                history = _project_model_history(history)
             result, model_used = await model_service.call_main(
                 pack["system"], current_user,
-                prior_messages=(history or None) if run_id else (history[:-1] if hop > 0 else None),
+                prior_messages=((await slot.wire_messages()) or None) if run_id
+                else (history[:-1] if hop > 0 else None),
                 model_name=strong_route, tools=tools,
                 caller="coordination_strong", work_id=work_id,
                 card_id=plan_card_id,
@@ -3942,7 +3914,8 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
         calls = _norm_tool_calls(result.get("tool_calls")) if run_id else []
         if calls:
             tool_message = assistant_tool_message(
-                content, calls, run_tag="coord", round_no=hop)
+                content, calls, run_tag="coord", round_no=hop,
+                responses_replay=result.get(RESPONSES_REPLAY_KEY))
             if result.get("reasoning_content"):
                 tool_message["reasoning_content"] = result["reasoning_content"]
             replies = []
@@ -3973,8 +3946,10 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
                 if action != "coord_submit_instruction":
                     hops.append({"hop": hop, "action": action, "ok": ok})
             if current_user:
-                history.append({"role": "user", "content": current_user})
-            history.extend([tool_message, *replies])
+                slot.append_plain({"role": "user", "content": current_user})
+            slot.begin_round(tool_message)
+            for reply in replies:
+                slot.append_tool_result(reply)
             current_user = ""
             continue
         else:

@@ -1821,7 +1821,6 @@ const BOARD_CFG = Object.assign(
         st.firstSeq = saved.first_seq || 0;
         st.hasEarlier = !!saved.has_earlier;
         st.loadedItems = saved.items;
-        st.loadedOnce = true;
         st.asmEpoch = (st.asmEpoch || 0) + 1;
         renderSnapshot(st, st.asm.rebuild(saved.items));
         if (st.view && typeof st.view.markLoaded === "function") st.view.markLoaded();
@@ -1831,8 +1830,9 @@ const BOARD_CFG = Object.assign(
       const signal = opts && opts.signal;
       if (signal && signal.aborted) return;      // 切卡了 ⇒ 这一轮不必再跑
       const items = await fetchTimeline(st, wid, cid, undefined,
-        { tail: BOARD_CFG.initialEvents, signal: signal });
-      if (items === null) return;   // 拉不到（含被取消）：有快照留快照，没快照如实空屏
+        { tail: BOARD_CFG.initialEvents, signal, silent: true });
+      if (signal && signal.aborted) return;
+      if (items === null) return { ok: false, hasSnapshot: !!saved };
       st.loadedItems = items;
       /* [切卡零重建 2026-10-21 · 用户令「最近对话都在内存态」] 成功加载一次就打标记：
          切回这张卡时直接用内存里的画板（零网络、零装配），不再重拉 400 条事件。 */
@@ -1845,8 +1845,9 @@ const BOARD_CFG = Object.assign(
       }
       if (!saved || !sameView) { st.asmEpoch = (st.asmEpoch || 0) + 1; renderSnapshot(st, st.asm.rebuild(items)); }
       _snapSave(st, wid, cid, items);
+      return { ok: true };
     } finally {
-      if (st.view && typeof st.view.markLoaded === "function") st.view.markLoaded();
+      if (!opts?.signal?.aborted && typeof st.view?.markLoaded === "function") st.view.markLoaded();
     }
   }
 
@@ -1939,7 +1940,7 @@ const BOARD_CFG = Object.assign(
       const o = Object.assign({}, opts || {}, { session: cid, view: "brief" });
       delete o._epoch;
       const resp = await API.getTimeline(wid, real, from, o);
-      if (!Array.isArray(resp?.items)) return null;
+      if (o.signal?.aborted || !Array.isArray(resp?.items)) return null;
       const epochOk = epoch === undefined
         || (st && (st.asmEpoch || 0) === epoch);
       const items = resp.items;
@@ -2187,6 +2188,7 @@ const BOARD_CFG = Object.assign(
     st.liveRunId = "";        // 新一轮：轮锚随 run_start 帧到达后才落
     st.settled = false;       // 解冻：上一轮的收口状态不带到这一轮
     st.esDead = false;
+    st.fallbackUsed = false;
     /* [运行态＝后端事实 2026-10-22 · 用户令「这他妈的需要靠判断机制的吗？」]
        原来这里**无条件** setRunning(true)：只要 start() 被调用（刷新页面、切回
        这张卡、SSE 重连、接上一个早已结束的回合），就显示「回合中」；而收口只靠
@@ -2215,8 +2217,14 @@ const BOARD_CFG = Object.assign(
         + `&session=${encodeURIComponent(cid)}`
         + `${replayTokens ? "&replay=1" : ""}`);
       st.es = es;
-      es.onopen = () => { st.esDead = false; };
+      es.onopen = () => {
+        if (st.es !== es) return;
+        if (st.esDead) _syncRunningFromServer(st);
+        st.esDead = false;
+        st.fallbackUsed = false;
+      };
       es.onmessage = (m) => {
+        if (st.es !== es) return;
         try {
           const frame = JSON.parse(m.data);
           // 逐字帧：走逐字上屏（**不进**过程装配器的记录通道）
@@ -2235,6 +2243,7 @@ const BOARD_CFG = Object.assign(
         } catch (e) { /* 单帧坏不致命 */ }
       };
       es.onerror = () => {
+        if (st.es !== es) return;
         st.esDead = true;
         if (!st.fallbackUsed) {
           st.fallbackUsed = true;

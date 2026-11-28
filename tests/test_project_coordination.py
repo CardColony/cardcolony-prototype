@@ -166,7 +166,7 @@ async def test_project_chat_can_read_its_previous_tool_results(sandbox, monkeypa
     ]
 
 
-async def test_project_chat_paged_evidence_keeps_wire_prefix_until_compaction(sandbox, monkeypatch):
+async def test_project_chat_uses_card_tool_slot_for_a_large_batch(sandbox, monkeypatch):
     from outbound_probe import OutboundRecorder, frame_finish, frame_text, frame_tool, sse
     from src.model_gateway.gateway import build_gateway
 
@@ -184,30 +184,41 @@ async def test_project_chat_paged_evidence_keeps_wire_prefix_until_compaction(sa
     }}})
     monkeypatch.setenv("COORD_TEST_API_KEY", "fixture-key")
     monkeypatch.setattr(model_service, "_gateway", gateway)
-    calls = [{"card_id": domain}] + [{"card_id": domain, "block": "requirements",
-                                      "para_start": line, "para_end": line}
-                                     for line in (2, 2, 3, 4, 5, 6)]
+    calls = [{"card_id": domain, "block": "requirements", "para_start": line, "para_end": line}
+             for line in range(2, 8)]
 
     def provider(index, _):
-        if index < len(calls):
-            return sse(frame_tool(f"read-{index}", "coord_read_card", calls[index]), frame_finish())
+        if index == 0:
+            return sse(frame_tool("summary", "coord_read_card", {"card_id": domain}), frame_finish())
+        if index == 1:
+            frames = []
+            for i, args in enumerate(calls):
+                frame = frame_tool(f"page-{i}", "coord_read_card", args)
+                frame["choices"][0]["delta"]["tool_calls"][0]["index"] = i
+                frames.append(frame)
+            return sse(*frames, frame_finish())
+        if index == 2:
+            return sse(frame_tool("page-repeat", "coord_read_card", calls[0]), frame_finish())
         return sse(frame_text("已核对指定条款。"), frame_finish("stop"))
 
     wire = OutboundRecorder(provider).install(monkeypatch)
     await coordination_runner.run_user_chat(wid, AGENT, assignment_id=appt["assignment_id"],
                                             expected_rev=0, content="核对这些条款。")
-    assert len(wire.requests) == 8
-    assert max(request["bytes"] for request in wire.requests) < 64 * 1024
+    assert len(wire.requests) == 4
     assert "末尾标记" not in wire.joined(1) and "约束与验收" in wire.joined(1)
-    first_page = next(m for m in wire.requests[2]["body"]["messages"] if pages[0][:3200] in (m.get("content") or ""))
-    first_messages = wire.requests[2]["body"]["messages"]
-    prefix = first_messages[:first_messages.index(first_page) + 1]
-    assert wire.requests[3]["body"]["messages"][:len(prefix)] == prefix
-    assert wire.joined(3).count(pages[0][:3200]) == 1 and "重复回执" in wire.joined(3)
-    assert "较早的回执已留档" in wire.joined(7) and "戊" * 100 in wire.joined(7)
+    first_messages = wire.requests[1]["body"]["messages"]
+    prefix = first_messages[:next(i for i, m in enumerate(first_messages) if m["role"] == "tool") + 1]
+    assert wire.requests[2]["body"]["messages"][:len(prefix)] == prefix
+    batch_results = [m for m in wire.requests[2]["body"]["messages"] if m["role"] == "tool"][1:]
+    assert len(batch_results) == len(pages)
+    assert sum(len(m["content"].encode("utf-8")) for m in batch_results) > 48 * 1024
+    assert all(page[:3200] in result["content"] for page, result in zip(pages, batch_results))
+    repeat_results = [m for m in wire.requests[3]["body"]["messages"] if m["role"] == "tool"]
+    assert wire.joined(3).count(pages[0][:3200]) == 1
+    assert f"与下文 {repeat_results[-1]['tool_call_id']} 完全相同" in wire.joined(3)
     saved = await session_facade.read(wid, coordination_store.PROJECT_CHAT_SESSION)
     assert sum(pages[0][:3200] in block["content"] for block in saved if block["actor"] == "tool") == 2
-    next_page = json.loads(first_page["content"])["next"]
+    next_page = json.loads(batch_results[0]["content"])["next"]
     continuation = json.loads(await coordination_runner._exec_coord_read(
         wid, "coord_read_card", next_page, {domain}, project=True))
     assert continuation["content"] == "续页原文" and continuation["next"] is None
@@ -659,6 +670,7 @@ async def test_inspection_handoff_then_archive_and_sync_final_decision(sandbox, 
     await policy_runner.drain()
     batch_id = card_db.read_sync(wid, lambda conn: conn.execute(
         "SELECT batch_id FROM coordination_batches WHERE assignment_id=?", (aid,)).fetchone()[0], None)
+    existing_tasks = set(message_runner._TRIGGER_TASKS)
     inspect = asyncio.create_task(coordination_watcher.run_owned_batch(wid, AGENT, aid, batch_id))
     endpoint = f"/api/works/{wid}/coordination/agent"
     try:
@@ -681,7 +693,8 @@ async def test_inspection_handoff_then_archive_and_sync_final_decision(sandbox, 
         finish_read.set()
         finish_strong.set()
         await inspect
-        await asyncio.gather(*tuple(event_log._pending), return_exceptions=True)
+        await asyncio.gather(*(message_runner.await_spawned(task)
+                               for task in message_runner._TRIGGER_TASKS - existing_tasks))
 
     archive = (await client.get(f"{endpoint}/runs/{run_id}")).json()
     assert archive["phase"] == "archived"

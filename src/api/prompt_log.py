@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+from ..model_gateway.llm_siwc import RESPONSES_REPLAY_KEY
 from . import model_config
 
 logger = logging.getLogger("api.prompt_log")
@@ -122,7 +123,10 @@ def write_prompt_log(
                                     card_id=card_id or None)),
             "model_used": model_used,
             "system_prompt": system_prompt,
-            "prior_messages": prior_messages,
+            "prior_messages": [
+                {key: value for key, value in msg.items() if key != RESPONSES_REPLAY_KEY}
+                if RESPONSES_REPLAY_KEY in msg else msg for msg in prior_messages
+            ],
             "user_prompt": user_prompt,
             "response": response,
             "error": error,

@@ -307,6 +307,7 @@ REGION_KIND: dict[str, str] = {
     "card_list": "structure",
     "function_self": "card_face",
     "current_card": "card_face",
+    "current_card_facts": "card_face",
     "goal": "goal",
     "region_guide": "rule",
     "child_status": "structure",
@@ -415,7 +416,7 @@ CLAIMS: tuple[Claim, ...] = (
           "⑤ **目标**：自动模式的目标与轮次。\n"
           "这些是系统推给你的，不需要你去取；**卡面与对话是同一份事实的两种形态**，"
           "不用为了确认再读一遍。",
-          "`context_regions.REGION_TABLE` 全部 22 个区，按 REGION_KIND 归入五类",
+          "`context_regions.REGION_TABLE` 按 REGION_KIND 归类",
           _v_context_regions_present),
     Claim("round_ends_without_tools", "一轮怎么运作",
           "**一轮什么时候结束**：你不再调工具，这一轮就结束了。",

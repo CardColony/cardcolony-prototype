@@ -86,7 +86,7 @@ async def test_queued_send_guard_rejection_bypasses_retry_and_fallback(monkeypat
 # ---------------- 判据 1：单适配器 ----------------
 
 def test_only_one_concrete_adapter_class():
-    """具体适配器类＝ LlmAdapter(ABC) / MockAdapter / OpenAICompatAdapter / AnthropicMessagesAdapter。
+    """每种模型接口共用一个适配器，Responses 的 API key 和 SIWC 共用实现。
 
     [2026-10-22 mavis 接入] 原判据字面是「只有三个类」，其**目的**是消灭
     litellm 时代「同一协议多套实现」的乱象（deepseek 适配器＋litellm 壳＋
@@ -110,6 +110,7 @@ def test_only_one_concrete_adapter_class():
         "LlmAdapter",
         "MockAdapter",
         "OpenAICompatAdapter",
+        "ResponsesAdapter",
         "WbCliAdapter",
     ]
     # 目的口径的加强版：任何协议包内不得出现两个以上具体适配器（防换皮 duplication）

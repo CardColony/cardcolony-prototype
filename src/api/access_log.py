@@ -28,9 +28,7 @@
 """
 from __future__ import annotations
 
-import asyncio
 import json
-import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -39,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
+from starlette.datastructures import Headers
 
 #: 日志根目录＝**仓库根**的 logs/（本文件在 src/api/ ⇒ 往上两级）。
 #: （写成 parent.parent 会落到 src/logs —— 目录会被顺带创建出来，日志却不在该在的地方。）
@@ -59,6 +58,8 @@ _SSE_MARKERS = ("/stream", "/tokens", "/events")
 #: 一次客户端错误上报被拖到 **6333ms**（访问日志实测）。
 #: ⇒ 日志自己占一个线程：① 永远不等业务；② 单写者 ⇒ 天然不交错。
 _LOG_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="access-log")
+_LOG_SLOTS = threading.BoundedSemaphore(2048)
+_dropped_logs = 0
 
 #: 进程内写锁（跨线程 append 交错会写坏行——实测 596 行里坏过 1 行）。
 _WRITE_LOCK = threading.Lock()
@@ -100,12 +101,22 @@ def append_jsonl(name: str, rec: dict[str, Any]) -> None:
         pass
 
 
-async def write_log(name: str, rec: dict[str, Any]) -> None:
-    """把一条日志写出去（**走专用线程**，不排在业务的默认线程池后面）。"""
+def dropped_logs() -> int:
+    return _dropped_logs
+
+
+def enqueue_log(name: str, rec: dict[str, Any]) -> None:
+    """有界提交诊断日志，磁盘阻塞时不拖住业务响应。"""
+    global _dropped_logs
+    if not _LOG_SLOTS.acquire(blocking=False):
+        _dropped_logs += 1
+        return
     try:
-        await asyncio.wrap_future(_LOG_EXECUTOR.submit(append_jsonl, name, rec))
-    except Exception:  # noqa: BLE001 日志失败绝不影响主流程
-        pass
+        future = _LOG_EXECUTOR.submit(append_jsonl, name, rec)
+    except RuntimeError:
+        _LOG_SLOTS.release()
+        return
+    future.add_done_callback(lambda _: _LOG_SLOTS.release())
 
 
 def log_client_error(rec: dict[str, Any]) -> None:
@@ -124,47 +135,62 @@ def log_client_error(rec: dict[str, Any]) -> None:
 
 
 async def write_client_error(rec: dict[str, Any]) -> None:
-    """客户端错误落盘（**走专用线程**：不等业务线程池——实测被拖到 6333ms）。"""
+    """上报完成即释放浏览器连接，日志由专用线程写入。"""
     out = {"ts": _now_iso()}
     out.update(rec)
-    await write_log("client_errors.jsonl", out)
+    enqueue_log("client_errors.jsonl", out)
 
 
-def install_access_log(app: FastAPI) -> None:
-    """给 app 挂访问日志中间件（重复调用无害）。"""
+class AccessLogMiddleware:
+    def __init__(self, app):
+        self.app = app
 
-    @app.middleware("http")
-    async def _access_log(request, call_next):  # noqa: ANN001
-        path = request.url.path
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"]
         if path == "/api/live" or any(path.startswith(p) for p in _SKIP_PREFIX):
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
         t0 = time.perf_counter()
-        status = 0
-        err = ""
-        try:
-            resp = await call_next(request)
-            status = int(getattr(resp, "status_code", 0) or 0)
-            return resp
-        except Exception as exc:  # noqa: BLE001 记下来再抛（不吞异常）
-            err = f"{type(exc).__name__}: {exc}"
-            raise
-        finally:
+        started = False
+
+        def record(status: int, err: str = "") -> None:
             ms = int((time.perf_counter() - t0) * 1000)
-            sse = any(m in path for m in _SSE_MARKERS)
+            headers = Headers(scope=scope)
+            client = scope.get("client")
             rec = {
                 "ts": _now_iso(),
-                "m": request.method,
+                "m": scope["method"],
                 "p": path,
-                "q": str(request.url.query or ""),
+                "q": scope.get("query_string", b"").decode("latin-1"),
                 "st": status,
                 "ms": ms,
-                "sse": sse,
-                "ua": str(request.headers.get("user-agent") or ""),
-                "client": (request.client.host if request.client else ""),
-                "ref": str(request.headers.get("referer") or ""),
+                "sse": any(m in path for m in _SSE_MARKERS),
+                "ua": headers.get("user-agent", ""),
+                "client": client[0] if client else "",
+                "ref": headers.get("referer", ""),
             }
             if err:
                 rec["err"] = err
-            # 走**专用**写线程（不用默认池：默认池会被业务占满 ⇒ 日志排队 ⇒
-            # 实测一次客户端错误上报被拖到 6333ms）
-            await write_log("access_log.jsonl", rec)
+            enqueue_log("access_log.jsonl", rec)
+
+        async def log_response(message):
+            nonlocal started
+            if message["type"] == "http.response.start" and not started:
+                started = True
+                record(message["status"])
+            await send(message)
+
+        try:
+            await self.app(scope, receive, log_response)
+        except Exception as exc:
+            if not started:
+                record(0, f"{type(exc).__name__}: {exc}")
+            raise
+
+
+def install_access_log(app: FastAPI) -> None:
+    """为 HTTP 响应挂访问记录。"""
+    app.add_middleware(AccessLogMiddleware)

@@ -986,8 +986,9 @@ export function createNavRenderer(deps) {
 
   function applyDefaultFold() {
     const cid = getCardId();
-    if (!cid || appliedFor === cid || !store.snapshot.get().projects.length) return;
-    const wid = workId;
+    const wid = store.select.get()?.wid || workId;
+    const selection = `${wid}:${cid}`;
+    if (!cid || appliedFor === selection || !store.snapshot.get().projects.length) return;
     if (!store.prefs.getProjectOpen(wid)) store.prefs.setProjectOpen(wid, true);
     snapshotRootsWithOrphans(wid);
     const path = currentCardPath(wid, cid);
@@ -1009,7 +1010,7 @@ export function createNavRenderer(deps) {
         enforceBudget(p.work_id, p.work_id === wid ? new Set(path.map(a => a.card_id)) : new Set());
       }
     }
-    appliedFor = cid;
+    appliedFor = selection;
   }
 
   // 系统展开分支 > 100：自动收起最早的非路径 system 分支并提示，不打断用户
@@ -1045,11 +1046,20 @@ export function createNavRenderer(deps) {
     try { v = await api.getNavVersion(); } catch (e) { return; }   // 探测失败静默跳过（不 toast）
     const old = store.snapshot.get();
     if (old.version && old.version === v.version) return;          // 未变：零开销，连 diff 都不跑
+    const revision = navRevision;
     let data;
-    try { data = await api.getNav(); } catch (e) { return; }
+    try { data = await api.getNav({ bootstrap: true, silent: true }); } catch (e) { return; }
+    if (revision !== navRevision) return;
+    if (!data || data.nav_pending) {
+      if (data?.nav_pending) schedulePendingNav();
+      return;
+    }
     const changed = old.version ? diffWorks(old.by_work, v.by_work) : null;
     store.snapshot.set(data);
+    navRevision++;
+    refreshPreviewSegments(data);
     store.snapshot.setVersion(v.version, v.by_work);
+    writeNavCache(data, v);
     if (changed) {
       // 只重灌变化 work 的已展开段（未变 work 的 DOM 不动）；数据源＝新快照，零网络
       for (const wid of changed) {
@@ -1150,6 +1160,35 @@ export function createNavRenderer(deps) {
   }
 
   let cacheApplied = false;
+  const navRetry = { times: 0, timer: 0, pendingDelay: 8000 };
+  let navRevision = 0;
+  let usingPreview = false;
+
+  function refreshPreviewSegments(data) {
+    if (!usingPreview || data.nav_pending) return;
+    usingPreview = false;
+    appliedFor = "";
+    for (const p of data.projects) {
+      const wid = p.work_id;
+      if (!store.prefs.getProjectOpen(wid)) continue;
+      snapshotRootsWithOrphans(wid);
+      for (const e of store.prefs.listExpanded(wid)) ensureSegmentFromSnapshot(wid, e.cid);
+    }
+  }
+
+  function scheduleNavRefresh(delay) {
+    if (navRetry.timer) return;
+    navRetry.timer = setTimeout(() => {
+      navRetry.timer = 0;
+      refresh().catch(() => {});
+    }, delay);
+  }
+
+  function schedulePendingNav() {
+    if (navRetry.timer) return;
+    scheduleNavRefresh(navRetry.pendingDelay);
+    navRetry.pendingDelay = Math.min(navRetry.pendingDelay * 2, 30000);
+  }
 
   /* [切卡不再重拉导航 2026-10-21]
      病根：open() 每次都调 renderNav() ⇒ refresh() 无条件 `Promise.all([/api/nav,
@@ -1184,20 +1223,35 @@ export function createNavRenderer(deps) {
     // ② 正常拉取（权威数据，覆盖缓存）
     let data = null;
     try {
-      const [d, v] = await Promise.all([
-        api.getNav(),
-        api.getNavVersion().catch(() => null),
-      ]);
-      data = d;
-      if (data) {
-        store.snapshot.set(data);
-        if (v) store.snapshot.setVersion(v.version, v.by_work);
-        writeNavCache(data, v);
-      }
+      data = await api.getNav({ bootstrap: true, silent: true });
     } catch (e) {
+      // [2026-11-26 · 导航自愈] 失败不再一退了之——服务忙/启动拥塞窗口里
+      // 首拉失败会让左栏空到用户手动刷新。快照在手（缓存或已拉过）无所谓；
+      // 快照为空时退避重试（3s/8s/20s 三档，之后交给 10s 周期的版本比对回路）。
+      if (!hasSnap()) {
+        navRetry.times = (navRetry.times || 0) + 1;
+        if (navRetry.times <= 3) {
+          const wait = [3000, 8000, 20000][navRetry.times - 1];
+          scheduleNavRefresh(wait);
+        }
+      }
       return;   // toast 已由 api.js 处理；导航失败不影响画布与对话
     }
     if (!data) return;
+    if (data.nav_pending) {
+      schedulePendingNav();
+      // 仍有完整快照的页面继续用它，轻量数据只填首次空白。
+      if (hasSnap()) return;
+      usingPreview = true;
+    } else {
+      navRetry.times = 0;
+      navRetry.pendingDelay = 8000;
+      clearTimeout(navRetry.timer);
+      navRetry.timer = 0;
+    }
+    store.snapshot.set(data);
+    refreshPreviewSegments(data);
+    const revision = ++navRevision;
     const first = appliedFor === "" ;
     applyDefaultFold();
     if (first) {   // 首帧：快照灌当前项目根层（零网络，V-V5）
@@ -1206,6 +1260,15 @@ export function createNavRenderer(deps) {
       for (const a of path) ensureSegmentFromSnapshot(workId, a.card_id);
     }
     render();
+    if (!data.nav_pending) {
+      writeNavCache(data, null);
+      // 先绘制导航，独立校准版本。迟到的版本只绑定到发起该校准的快照。
+      api.getNavVersion().then(v => {
+        if (!v || revision !== navRevision) return;
+        store.snapshot.setVersion(v.version, v.by_work);
+        writeNavCache(data, v);
+      }).catch(() => {});
+    }
   }
 
   /* ---------- 交互动作（事件委托层调用） ---------- */
