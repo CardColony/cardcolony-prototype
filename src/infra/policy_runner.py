@@ -29,6 +29,7 @@ import logging
 from typing import Any, Optional
 
 logger = logging.getLogger("infra.policy_runner")
+SHADOW_NOTE_POLICY = "shadow_note_oversize_reminder"
 
 #: 后台投递任务的强引用（防 GC 中途回收）
 _PENDING: set[Any] = set()
@@ -132,7 +133,8 @@ def feed(work_id: str, rec: dict[str, Any]) -> list[dict[str, Any]]:
                            work_id, exc)
             _record_error(work_id, stage="record", exc=exc,
                           card_id=str(fact.get("card") or ""))
-        _spawn(work_id, fired)
+        _spawn(work_id, [f for f in fired
+                         if (f.get("then") or {}).get("mode") != "turn_inject"])
 
     # [干预台账] 已开事项按新事实复核解除（内部按 check_on 门类过滤，开销小）。
     try:
@@ -143,6 +145,48 @@ def feed(work_id: str, rec: dict[str, Any]) -> list[dict[str, Any]]:
         _record_error(work_id, stage="check", exc=exc,
                       card_id=str(fact.get("card") or ""))
     return fired
+
+
+def shadow_note_needs_cleanup(work_id: str, length: int) -> bool:
+    """保存、收口和自然回合共用策略表里的字数判据。"""
+    if _off():
+        return False
+    from . import harness_cond, policy_set
+
+    policy = policy_set.dispatcher().policy(SHADOW_NOTE_POLICY)
+    return bool(policy and policy.active and policy.work in ("", work_id)
+                and harness_cond.eval_cond(
+        policy.when, {"trigger_data": {"new_len": length}}))
+
+
+def take_shadow_note_hint(work_id: str, card_id: str, length: int,
+                          pair_id: str) -> str:
+    """在自然回合领取整理提醒。存量笔记用装配时的长度走同一条规则。"""
+    try:
+        if not shadow_note_needs_cleanup(work_id, length):
+            return ""
+        from . import harness, intervention_runner, intervention_store, policy_set
+
+        fact = {"type": "shadow_note_length", "card": card_id,
+                "new_len": length, "ts": pair_id}
+        fired = policy_set.dispatcher().dispatch(work_id, fact,
+                                                 policy_id=SHADOW_NOTE_POLICY)
+        intervention_runner.record_fired(work_id, fired)
+        for match in fired:
+            aid = (match.get("_actions") or {}).get(card_id)
+            if not aid or intervention_runner.action_skip(work_id, aid):
+                continue
+            text = harness.render_message(match["then"], match["ctx"])
+            claim = intervention_runner.claim_for_delivery(work_id, aid)
+            if claim and intervention_store.store().mark_action(
+                    work_id, aid, "delivered", claim_token=claim,
+                    receipt={"kind": "attached_to_turn", "pair_id": pair_id,
+                             "new_len": length}):
+                return text
+    except Exception as exc:  # noqa: BLE001 提醒失败不阻断本来就在跑的回合
+        _record_error(work_id, stage="turn_inject", exc=exc,
+                      policy_id=SHADOW_NOTE_POLICY, card_id=card_id)
+    return ""
 
 
 def _spawn(work_id: str, fired: list[dict[str, Any]]) -> None:
@@ -156,6 +200,8 @@ def _spawn(work_id: str, fired: list[dict[str, Any]]) -> None:
     ``get_running_loop().create_task`` 会把 ``deliver_fired``（→
     ``deliver_now``/``_run_message`` 整条跑卡链）生到 B 上：11-04 实测
     B 被跑卡域任务污染、快照把 B 冻死。⇒ 投递任务固定生到主循环 A。"""
+    if not fired:
+        return
     try:
         running = asyncio.get_running_loop()
     except RuntimeError:
@@ -192,6 +238,8 @@ async def deliver_fired(work_id: str, fired: list[dict[str, Any]]) -> int:
         then = f.get("then") or {}
         ctx = dict(f.get("ctx") or {})
         pid = str(f.get("policy") or "")
+        if then.get("mode") == "turn_inject":
+            continue
         if f.get("_matter_reused"):
             # [动作身份去重 2026-11-20 · 任务书批次A] 命中的是已开事项：
             # 动作沿用原 action_id（_actions 里已映射），本单不再投递——

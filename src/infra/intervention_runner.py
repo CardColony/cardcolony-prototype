@@ -139,9 +139,28 @@ def _check_status_oversize(work_id: str, matter: dict[str, Any]) -> tuple[str, d
                         "recovered_below": _OVERSIZE_LIMIT}
 
 
+def _check_shadow_note_oversize(work_id: str, matter: dict[str, Any]) -> tuple[str, dict]:
+    from ..storage import card_db
+    from . import policy_runner
+
+    card = _oversize_card(matter)
+
+    def read_length(conn: Any) -> Optional[int]:
+        row = conn.execute("SELECT note FROM shadows WHERE owner_card_id=?",
+                           (card,)).fetchone()
+        return len(row["note"] or "") if row is not None else None
+
+    length = card_db.read_sync(work_id, read_length, None)
+    if length is None:
+        return "open", {"card": card, "reason": "笔记读不到"}
+    state = "open" if policy_runner.shadow_note_needs_cleanup(work_id, length) else "resolved"
+    return state, {"card": card, "current_len": length}
+
+
 _CHECKERS = {
     "review_promote": _check_review_promote,
     "status_oversize": _check_status_oversize,
+    "shadow_note_oversize": _check_shadow_note_oversize,
 }
 
 
@@ -377,6 +396,12 @@ def record_fired(work_id: str, fired: list[dict[str, Any]]) -> None:
                 # 不是投递落点——review_all_passed 的 target 是正卡）。
                 "deliver_targets": [str(t) for t in targets],
             }
+            if mspec["kind"] == "shadow_note_oversize":
+                state, evidence = _check_shadow_note_oversize(work_id, {"objects": objects})
+                if state != "open" or evidence.get("current_len") is None:
+                    f["_matter_reused"] = True
+                    f["_actions"] = {}
+                    continue
             matter_id, _new = st.open_matter(
                 work_id, policy_id=pid, scope_key=scope_key,
                 kind=str(mspec["kind"]), matter_key=mkey,
@@ -414,6 +439,9 @@ def record_fired(work_id: str, fired: list[dict[str, Any]]) -> None:
         wake = bool(then.get("wake", True))
         # 文案渲染在投递侧（render_text 要 ctx）——台账先存模板，便于排障。
         msg_tmpl = str(then.get("message") or "")
+        # 注入恢复直接读台账，没有实时 ctx，提前留实际文案。
+        recorded_message = harness.render_message({"message": msg_tmpl}, ctx) \
+            if mode == "inject" else msg_tmpl
         actions: dict[str, str] = {}
         if dep is not None:
             # [deploy 2026-11-01] 第四手段：派差事。职能/场型/退出规格全落
@@ -477,7 +505,7 @@ def record_fired(work_id: str, fired: list[dict[str, Any]]) -> None:
                     aid, _created = st.record_action(
                         work_id, policy_id=pid, scope_key=scope_key,
                         fire_key=fire_key,
-                        target=t, mode=mode, wake=wake, message=msg_tmpl,
+                        target=t, mode=mode, wake=wake, message=recorded_message,
                         matter_id=matter_id, biz_key=biz_key, step=step_map,
                     # [批五·最新材料] 超限提醒把模板随动作落账——resume
                     # 领取时按当前卡面字数重渲染，不投陈旧读数。
@@ -505,6 +533,9 @@ def on_fact(work_id: str, fact: dict[str, Any]) -> None:
     for m in st.open_matters(work_id):
         watch = m.get("check_on") or []
         if watch and ev_type not in watch:
+            continue
+        if (m.get("kind") == "shadow_note_oversize"
+                and _oversize_card(m) != str(fact.get("card") or "")):
             continue
         verdict, evidence = _check(work_id, m)
         if verdict != "open":
@@ -794,6 +825,8 @@ async def deliver_registered_action(work_id: str,
         return "missing"
     if a.get("state") in ("delivered", "stale"):
         return str(a.get("state"))
+    if a.get("mode") == "turn_inject":
+        return "skipped"
     try:
         if action_skip(work_id, action_id):
             return "skipped"
@@ -1045,6 +1078,9 @@ async def resume(work_id: str) -> dict[str, int]:
         aid = str(a.get("action_id") or "")
         if str(a.get("mode") or "") == "remediation":
             _reconcile_remediation(work_id, a)
+            stats["skipped"] += 1
+            continue
+        if a.get("mode") == "turn_inject":
             stats["skipped"] += 1
             continue
         if already_delivered(work_id, aid):

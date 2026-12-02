@@ -500,6 +500,27 @@ def test_quota_merge_keeps_uncovered_marks(monkeypatch):
     assert "wb-cc:stealth/glyph-cluster:free" in merged
 
 
+def test_manual_exhausted_mark_survives_probe_coverage(monkeypatch):
+    """人工让路标记（manual=True）即便本轮探到了也必须保留。
+
+    现场 2026-12-01：intl 促销到期、配置缓存陈旧，人工压让路防误扣费，
+    但巡检整表重写把它冲掉（因为该模型在促销清单=covered 内）⇒ 风险档放行。
+    """
+    from src.api.wb_exec import quota_state as qs
+    monkeypatch.setattr(qs, "exhausted_map", lambda: {
+        "wb-intl:hy4flash-free": {
+            "reason": "促销到期配置陈旧，人工让路防误扣费",
+            "kind": "free_tier_limit", "manual": True},
+        "wb-oc:big-pickle": {
+            "reason": "本轮自动标记", "kind": "free_tier_limit"},
+    })
+    covered = {"wb-intl:hy4flash-free", "wb-oc:big-pickle"}
+    merged = qs.merge_uncovered({}, covered)
+    assert "wb-intl:hy4flash-free" in merged  # 人工标记：保留
+    assert merged["wb-intl:hy4flash-free"].get("manual") is True
+    assert "wb-oc:big-pickle" not in merged   # 自动标记：本轮裁决冲掉
+
+
 def test_repo_config_shape_is_valid(monkeypatch):
     """仓库里的真实配置必须能解析（改了配比就跑这条）。
 

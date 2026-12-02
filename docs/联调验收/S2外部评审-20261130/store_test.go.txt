@@ -1,0 +1,59 @@
+package main
+
+import (
+	"testing"
+
+	"cardcolony/components/composition/orchestration"
+	"cardcolony/components/core/executionbase"
+)
+
+// Exercise the production S9 S2 factory over one real temporary S1 store.
+// Append is the S2 inbox entry, not the Web/Harness delivery API. It isolates
+// which owner the factory supplies to S1, independently of a gate decision.
+func TestExternalReviewS2InboxOwnership(t *testing.T) {
+	const work = "review-s2-inbox"
+	const agentB = "review-agent-b"
+	kernel, boxA, releaseKernel, releaseA := rundriveSpawn(t, t.TempDir(), work)
+	defer releaseKernel()
+	defer releaseA()
+	// Control: construct a second empty inbox, using the same production
+	// factory, before either session is created (same order as for A).
+	slot := newS1KernelSlot()
+	slot.fill(kernel)
+	factoryB := s2ExecutionFactory(slot, work, agentB)
+	obj, releaseB, err := factoryB(orchestration.RoleSpec{
+		RoleID: "role_execution", ModuleID: "s2_execution", Kind: "execution",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseB()
+	plantOwnershipAnchor(t, kernel, work, boxA.Agent(), "review-session-a")
+	plantOwnershipAnchor(t, kernel, work, agentB, "review-session-b")
+
+	type outcome struct {
+		status executionbase.Status
+		failed bool
+	}
+	appendTo := func(label string, inbox *executionbase.Inbox, session string) outcome {
+		t.Helper()
+		receipt, err := inbox.Append(executionbase.EntryInput{
+			EntryID: label, Session: session, Payload: []byte("review payload"),
+		})
+		t.Logf("%s inbox_owner=%s target_session=%s status=%s code=%s err=%v",
+			label, inbox.Agent(), session, receipt.Status, receipt.Code, err)
+		return outcome{receipt.Status, err != nil}
+	}
+	if got := appendTo("same owner", boxA, "review-session-a"); got.failed || got.status != executionbase.StatusAccepted {
+		t.Fatal("could not write to A using A's inbox")
+	}
+	if got := appendTo("different owner", boxA, "review-session-b"); !got.failed && got.status == executionbase.StatusAccepted {
+		t.Fatal("A's inbox must not write B's session as A")
+	}
+
+	// Control: S2 supports another inbox on the same real kernel if its
+	// assembler explicitly creates and selects a second instance for B.
+	if got := appendTo("owner-selected", obj.(*executionbase.Inbox), "review-session-b"); got.failed || got.status != executionbase.StatusAccepted {
+		t.Fatal("could not write to B using B's own inbox")
+	}
+}

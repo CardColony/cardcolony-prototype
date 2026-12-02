@@ -1,15 +1,8 @@
 # -*- coding: utf-8 -*-
-"""[停止不看模式 2026-10-29] 用户令「停止为什么要分自动还是手动？」
-
-改前 ``control.stop_auto`` 循环第一行是 ``if not auto_mode: continue`` ——
-**手动卡按下停止时，它的目标根本不会被暂停**。实测 work_027/card_061
-（auto_mode=0）连按三次停止，goal 域零 pause 事件，``goal_state`` 仍是 active，
-界面一直显示「推进中」，用户感受就是「不论如何也停不下来」。
-
-``auto_mode`` 只该决定「要不要自动续轮」，**不该决定「能不能被停」**。
-本文件钉住：手动卡的目标同样必须被暂停。
-"""
+"""停止通过执行开关生效，保留目标记录。"""
 from __future__ import annotations
+
+import asyncio
 
 from src.api import control
 from src.goal import service as goal_service
@@ -24,8 +17,8 @@ async def _mk(wid: str, title: str, parent: str) -> str:
     return r["meta"]["card_id"]
 
 
-async def test_stop_pauses_goal_of_manual_card(work):
-    """手动卡（auto_mode=0）有 active 目标 ⇒ 停止必须把它暂停。"""
+async def test_stop_preserves_goal_of_manual_card(work):
+    """手动卡停止后保留目标。"""
     wid, root = work["work_id"], work["work_card_id"]
     cid = await _mk(wid, "手动卡", root)
 
@@ -41,16 +34,12 @@ async def test_stop_pauses_goal_of_manual_card(work):
 
     res = await control.stop_auto(wid, cid)
 
-    assert cid in res["paused"], f"手动卡的目标没被暂停：{res}"
-    g2 = await gs.get(wid, cid)
-    assert g2 is not None and g2.phase == "paused", \
-        f"goal 域权威仍是 {getattr(g2, 'phase', None)}（停止没写事件）"
-    assert card_store._meta_of(wid, cid)["goal_state"] == "paused", \
-        "投影列没跟着变成 paused"
+    assert res["paused"] == []
+    assert await gs.get(wid, cid) == g
 
 
-async def test_stop_pauses_goal_of_auto_card(work):
-    """自动卡的老行为不许退化：仍然要暂停。"""
+async def test_stop_disables_auto_without_replaying_goal(work, monkeypatch):
+    """停止关闭自动模式，整个请求不读取目标事件。"""
     wid, root = work["work_id"], work["work_card_id"]
     cid = await _mk(wid, "自动卡", root)
 
@@ -58,10 +47,32 @@ async def test_stop_pauses_goal_of_auto_card(work):
     await gs.create(wid, cid, CreateGoalRequest(objective="自动卡目标"))
     await card_store.update_card(wid, cid, {"auto_mode": 1}, "开自动")
 
-    res = await control.stop_auto(wid, cid)
+    from src.api.routes import post_work_stop
+    from src.goal import driver
+    from src.storage import event_log
+
+    before = await gs.get(wid, cid)
+    state = driver.state_of(wid, cid)
+    state.attempt = driver.RoundAttempt(
+        goal_id=before.id, revision=before.revision, round=1, content="", phase="admitted"
+    )
+    tasks_before = asyncio.all_tasks()
+
+    def unexpected_replay(*args, **kwargs):
+        raise AssertionError("手动停止读了历史")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(event_log, "read", unexpected_replay)
+        patch.setattr(control, "_rebuild_halted", unexpected_replay)
+        res = await post_work_stop(wid, cid)
+        driver.notify_idle(wid, cid, "aborted")
+        await driver.drive(wid, cid)
+        assert state.attempt is None
+        assert not any(task.get_coro().__name__ in ("_pause_cancelled", "disarm")
+                       for task in asyncio.all_tasks() - tasks_before)
     assert cid in res["paused"]
-    g = await gs.get(wid, cid)
-    assert g is not None and g.phase == "paused"
+    assert card_store._meta_of(wid, cid)["auto_mode"] == 0
+    assert await gs.get(wid, cid) == before
 
 
 async def test_stop_without_goal_is_noop(work):

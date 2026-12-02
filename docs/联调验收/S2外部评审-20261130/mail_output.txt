@@ -1,0 +1,16 @@
+=== RUN   TestAuditAcceptedIsNotTaken
+    external_mail_test.go:35: idle=rejected/inject_no_next_turn active_receipt=delivered before_take accepted=1 delivered=0 bound=1
+    external_mail_test.go:39: ended_without_take: outward_receipt=delivered underlying_delivered=0 undelivered=1 sink=1
+--- PASS: TestAuditAcceptedIsNotTaken (0.00s)
+=== RUN   TestAuditContinuePersistsPayload
+    external_mail_test.go:62: continue_result=delivered inbox_entries=0 durable_fact_kinds=[run_started]
+--- PASS: TestAuditContinuePersistsPayload (0.00s)
+PASS
+ok  	cardcolony/components/s2port	0.954s
+=== RUN   TestAuditMessageCanEnterRunPath
+    external_mail_test.go:10: PROBE_STORE=C:\Users\user-machine\AppData\Local\Packages\openai.codex_2p2nqsd0c76g0\AC\#!sandbox.{efeee319-22e7-4ade-acfa-bd060c9086f2}\Temp\s2mail-sy9vb9ce\scratch\acc1_20420_1796048364397169000
+    external_mail_test.go:30: method=message result=delivered run_event_before=2 after=4 readout=[{Step:triple_check Agent:card_rundrive_probe Session:s-card_rundrive_probe-1 Line: RunID: Result:refused Code:toolset_match_refused Diag: Grounds:[toolset_triple_mismatch no_line_bound]} {Step:run_drive Agent:card_rundrive_probe Session:s-card_rundrive_probe-1 Line: RunID:2 Result:ok Code: Diag:three-face tool-set check diverged — run fails before any model call Grounds:[]}]
+    external_mail_test.go:31: message dialogue(C/message) before=0 after=0
+--- PASS: TestAuditMessageCanEnterRunPath (0.77s)
+PASS
+ok  	cardcolony/cmd/cardcolony	1.148s

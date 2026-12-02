@@ -1,0 +1,8 @@
+=== RUN   TestExternalS2ExplicitSession
+    external_s2_review_session_test.go:67: sessions=[conversation-a] requested=conversation-a S1=accepted@conversation-a delivery=delivered reason=
+    external_s2_review_session_test.go:67: sessions=[conversation-a conversation-b] requested=conversation-a S1=accepted@conversation-a delivery=rejected reason=session_unresolved
+    external_s2_review_session_test.go:69: adding another conversation must preserve delivery to the explicit session
+--- FAIL: TestExternalS2ExplicitSession (1.79s)
+FAIL
+FAIL	cardcolony/cmd/cardcolony	2.135s
+FAIL

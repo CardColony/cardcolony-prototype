@@ -1,0 +1,13 @@
+=== RUN   TestExternalReviewPolicyOwnsRepeat
+=== RUN   TestExternalReviewPolicyOwnsRepeat/threshold_1
+    external_review_closure_test.go:32: threshold=1 inputs=[signal-1 signal-2] delivered=2 causes=[signal-1 signal-2]
+=== RUN   TestExternalReviewPolicyOwnsRepeat/threshold_2
+    external_review_closure_test.go:32: threshold=2 inputs=[signal-1 signal-2] delivered=1 causes=[signal-2]
+=== RUN   TestExternalReviewPolicyOwnsRepeat/threshold_3
+    external_review_closure_test.go:32: threshold=3 inputs=[signal-1 signal-2] delivered=0 causes=[]
+--- PASS: TestExternalReviewPolicyOwnsRepeat (0.00s)
+    --- PASS: TestExternalReviewPolicyOwnsRepeat/threshold_1 (0.00s)
+    --- PASS: TestExternalReviewPolicyOwnsRepeat/threshold_2 (0.00s)
+    --- PASS: TestExternalReviewPolicyOwnsRepeat/threshold_3 (0.00s)
+PASS
+ok  	cardcolony/components/harness	1.376s

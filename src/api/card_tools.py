@@ -630,7 +630,7 @@ def _card_activity(work_id: str, card_id: str, meta: dict[str, Any]) -> str:
     # ② 最后一条信息的状态：尾部窗口找最近的回合边界事件
     try:
         from ..storage import event_log
-        tail = event_log.timeline(work_id, card_id, tail=40)
+        tail = event_log.activity_tail(work_id, card_id)
         last_run_start = None
         boundary = None
         for rec in tail:
@@ -1037,9 +1037,13 @@ async def _h_read_card(work_id: str, current_id: str,
             text = str(result["meta"].get("requirements_draft") or "")
         else:
             text = str(body.get(field) or "")
-        return _ranged_block_reply(
+        reply = _ranged_block_reply(
             target_id, str(result["meta"].get("title", "")),
             _BLOCK_READ_LABELS[field], text, arguments)
+        if field == "status_block" and "card_id" in reply:
+            from ..infra import execution_activity
+            reply["执行活性"] = await execution_activity.read(work_id, target_id)
+        return reply
     # 第三块在库内恒为 requirements 一列，**模型侧统一叫「需求文档」**。
     # [需求文档正名 2026-10-28] 改前按 project_class 分叉（rd_project→requirements／
     # 其他树→rulings），而 workspace.js 早在 2026-10-22 就统一成「需求文档、不分树」
@@ -1064,13 +1068,19 @@ async def _h_read_card(work_id: str, current_id: str,
         }
     _status_capped = _cap_block_text(body.get("status_block", ""),
                                      "现状", target_id)
+    from ..infra import execution_activity
+    activity, execution = await asyncio.gather(
+        asyncio.to_thread(_card_activity, work_id, target_id, result["meta"]),
+        execution_activity.read(work_id, target_id),
+    )
     return {
         "card_id": target_id,
         "title": result["meta"].get("title", ""),
         "parent": result["meta"].get("parent", ""),
         # [上级可见性 2026-10-19] 一行活性：运行态 · 最近活动（多久前）· 已跑轮次。
         # 上级读子卡时自然看到，不必额外查；读自己时也成立（显示"空闲"）。
-        "活性": _card_activity(work_id, target_id, result["meta"]),
+        "活性": activity,
+        "执行活性": execution,
         # [依赖关联线 2026-10-16] 两线并列返回：
         #   links     ＝通信线（原 relations 改名，read_linked 沿它寻址）
         #   relations ＝依赖关联线（新线，不参与通信）
@@ -1503,11 +1513,17 @@ async def _h_create_card(work_id: str, current_id: str,
     # [头尾介入 2026-10-25 · 用户令「职能只在阶段任务头尾介入」] 建卡本身
     # 不再发事件(过程零唤醒);头事件在总裁首次策展该卡需求时发(stage_head)。
     # 回执给模型：卡号真身在此——模型据此确证建成、不必再猜（建卡工具化的核心收益）
+    wait_binding = {}
+    if target_parent == current_id and arguments.get("goal"):
+        from ..goal.wait_store import goal_dispatch_receipt
+
+        wait_binding = await goal_dispatch_receipt(work_id, current_id, result["meta"]["card_id"])
     return {
         "ok": True,
         "card_id": result["meta"]["card_id"],
         "title": result["meta"]["title"],
         "parent": result["meta"]["parent"],
+        **wait_binding,
         "shadow": "已派生影子卡（过程记录，你不用管）",
     }
 
@@ -2519,7 +2535,6 @@ async def deploy_unreported_fallback(work_id: str, card_id: str,
                          "spec": spec})
     logger.info("[deploy] 收口兜底回执 card=%s 差事 #%s → %s",
                 card_id, dep.get("id"), delegator)
-    await _fs.sweep_deployments(work_id)
     await card_store.update_card(
         work_id, card_id, {"state": "completed"}, "差事卡完工（收口兜底回执）")
 
@@ -4187,7 +4202,8 @@ async def _h_search_files(work_id: str, current_id: str,
         arguments.get("path", ""), cards.get(current_id),
     ):
         return err("denied", f"越权：无权访问 {arguments.get('path', '')}")
-    return await asyncio.to_thread(
+    from . import turn_io
+    return await turn_io.search(
         file_tools.search_files,
         kw,
         arguments.get("path", ""),
@@ -4692,6 +4708,8 @@ TOOL_REGISTRY: dict[str, ToolDef] = {
                 "读取指定卡（标题、父卡、连线、三个内容块）。返回三个块：使命／现状／第三块"
                 "（第三块在本树的名字与用途见上下文「卡片区域说明」）。"
                 "只能读取你有权访问的卡。"
+                "全卡或现状会附执行活性（最近确认工具、最近确认文件变更，含回合与来源）。"
+                "字段为空表示没有可核实的回执。"
                 "大块默认只回前段（截到行边界并给出共多少行）；要看其中一块的指定行段："
                 "带 block=块名＋para_start/para_end（1 起、闭区间），不必整块回读。"
             ),
@@ -6039,8 +6057,15 @@ async def _h_edit_status(work_id: str, current_id: str,
     args = dict(arguments)
     args["card_id"] = str(arguments.get("card_id") or current_id).strip() or current_id
     args["block"] = "现状"
-    return await _h_edit_card(work_id, current_id, args, cards,
-                              forced_block="现状")
+    out = await _h_edit_card(work_id, current_id, args, cards, forced_block="现状")
+    if out.get("ok"):
+        out.get("blocks", {}).pop("现状", None)
+        if "blocks_capped" in out:
+            out["blocks_capped"] = [b for b in out["blocks_capped"] if b != "现状"]
+            if not out["blocks_capped"]:
+                del out["blocks_capped"]
+        out["snapshot_hint"] = "现状已保存。本轮开头的快照保留原版本，改动以此回执的行号和 before/after 为准。"
+    return out
 
 
 async def _h_edit_requirements(work_id: str, current_id: str,
@@ -6452,9 +6477,17 @@ async def _h_edit_note(work_id: str, current_id: str,
         return err(exc.code, exc.message)
     if new_text == str(cur or ""):
         return err("validation", "替换后内容没有变化（old 与 new 相同？）")
-    await shadow_store.write_note(work_id, target_id, new_text)
-    return {"card_id": target_id, "ok": True, "at_line": at_line,
-            "matched": matched, "note": new_text}
+    if not await shadow_store.write_note(work_id, target_id, new_text):
+        return err("not_found", "影子卡不存在，笔记未写入")
+    before = old
+    if matched == "normalized":
+        start = _norm_for_match(cur).index(_norm_for_match(old))
+        before = cur[start:start + len(old)]
+    return {"card_id": target_id, "ok": True, "block": "私有影子笔记",
+            "at_line": at_line, "matched": matched,
+            "before": before[:400], "before_truncated": len(before) > 400,
+            "after": str(new), "new_len": len(new_text),
+            "snapshot_hint": "私有笔记已保存。本轮开头的快照保留原版本，改动以此回执为准。"}
 
 
 async def _h_promote_draft(work_id: str, current_id: str,
@@ -6782,11 +6815,14 @@ async def _h_decide(work_id: str, current_id: str,
                    "review_card_id 必填，action 只允许 pass/close")
     if action == "pass":
         members = await _rv.members_of(work_id, rid)
+        batch = ""
         for m in members:
-            await _rv.approve(work_id, rid, m)
+            vote = await _rv.approve(work_id, rid, m)
+            if vote.get("ok"):
+                batch = str(vote.get("batch") or "")
         await _render_review_status(work_id, rid)
         return ok_({"review_card_id": rid, "action": "pass",
-                    "members": members, "all_passed": True})
+                    "members": members, "all_passed": True, "batch": batch})
     # close：批次作废，不留正稿
     st = await _rv.state_of(work_id, rid)
 
@@ -7860,6 +7896,19 @@ async def _h_report_up(work_id: str, current_id: str,
     """
     content = str(arguments.get("content") or "").strip()
     task_id = str(arguments.get("task") or "").strip()
+    task_outcome = str(arguments.get("task_outcome") or "")
+    if task_outcome:
+        from ..goal import wait_store
+        from ..goal.authority import current_turn_source
+
+        if not wait_store.enabled(work_id) or task_outcome not in wait_store.REPORT_OUTCOMES:
+            return err("validation", "task_outcome 只用于试点派工的 completed、blocked 或 failed 汇报")
+        if not task_id:
+            source = current_turn_source() or {}
+            if source.get("dispatch_wait_task") or source.get("kind") == "worker_dispatch":
+                task_id = str(source.get("dispatch_task_id") or source.get("task_id") or "")
+        if not task_id:
+            return err("validation", "请带上原派工消息编号 task")
     if not content:
         return err("validation", "content 不能为空")
     # [2026-11-16 · 用户令] report_up 直落 append_card_message 不经 _h_send_card_message，
@@ -7890,7 +7939,8 @@ async def _h_report_up(work_id: str, current_id: str,
                 work_id, parent, from_card=current_id, text=text,
                 msg_type="msg_report",
                 # [回执对账 2026-11-20] 带原派工 ID——declare_wait 核对认它。
-                reply_to=task_id)
+                reply_to=task_id,
+                **({"extra": {"task_outcome": task_outcome}} if task_outcome else {}))
             _mid = str((_rec or {}).get("msg_id") or "")
             # [返工①] 会话块已落盘即绑定（投递失败也不撤销收件事实）
             _coord_mid = str(arguments.get("_coordination_msg_id") or "")
@@ -7914,7 +7964,8 @@ async def _h_report_up(work_id: str, current_id: str,
                 work_id, parent,
                 text=f"你收到一条来自 {current_id} 的汇报，正文已在上文。",
                 steer_text=text,
-                source={"kind": "card_msg", "from": current_id, "dispatch_task_id": task_id},
+                source={"kind": "card_msg", "from": current_id, "dispatch_task_id": task_id,
+                        **({"task_outcome": task_outcome} if task_outcome else {})},
                 msg_type="msg_report")
         except Exception as exc:  # noqa: BLE001 投递失败要如实回给模型
             logger.warning("[report_up] 投递失败 to=%s: %s", parent, exc)
@@ -8257,12 +8308,17 @@ async def wake_directive(work_id: str, current_id: str, target: str, body: str, 
     from . import message_runner
 
     options = {"admission": admission, "action_key": action_key} if admission else {}
+    receipt_hint = ""
+    if source.get("dispatch_wait_task"):
+        receipt_hint = (f" 原派工编号 {source['dispatch_task_id']}。向上汇报本任务时带 task；"
+                        "完工、阻塞或失败时同时填 task_outcome。")
     return await message_runner.deliver_now(
         work_id, target,
         text=(f"你收到一条来自 {current_id} 的指令，正文已在上文（卡间指令）。"
               + ("请按本轮任务依据执行并提交核证。" if source.get("basis_task")
-                 else "请按其执行，完成后用 report_up 汇报。")),
-        steer_text=f"卡 {current_id} 给你发来一条指令：\n{body}\n请按其执行，完成后用 report_up 汇报。",
+                  else "请按其执行，完成后用 report_up 汇报。") + receipt_hint),
+        steer_text=(f"卡 {current_id} 给你发来一条指令：\n{body}\n"
+                    f"请按其执行，完成后用 report_up 汇报。{receipt_hint}"),
         source_kind="directive", source=source, **options)
 
 
@@ -8318,6 +8374,10 @@ async def _h_scene_direct(work_id: str, current_id: str,
     except Exception as exc:  # noqa: BLE001
         return err("internal", f"指令落信失败:{exc}")
     source = {"kind": "card_msg", "from": current_id, "require_report": True}
+    from ..goal import wait_store
+
+    if wait_store.enabled(work_id) and msg_id.startswith("cmsg-"):
+        source.update(dispatch_wait_task=True, dispatch_task_id=msg_id)
     if task_spec is not None:
         try:
             if not msg_id.startswith("cmsg-"):
@@ -9343,25 +9403,23 @@ TOOL_REGISTRY["edit_note"] = ToolDef(
         {'name': 'edit_note',
          'description': '**精准编辑你自己（当前卡）的笔记**——影子第五区，只有你看得到，别的卡读不到。它记**判断、备忘、待验证的猜想**——写给自己的，常驻你的上下文，下一轮还读得到。给出 old_string（要替换的原文）与 '
                         'new_string（换成什么），**只动这一处**，其余字节原样保留。\n'
-                        '· 找不到 ⇒ 拒，笔记零改动；出现多次 ⇒ 拒（带上更多上下文让它唯一，或 replace_all=true）。\n'
+                        '· 找不到 ⇒ 拒，笔记零改动；出现多次 ⇒ 拒（带上更多上下文让它唯一）。\n'
                         '· 要删掉这一处就给 new_string=""。\n'
                         '· **笔记还空着时 old_string 给空串＝首次写入**。\n'
                         '· 笔记常驻你的上下文（【笔记】节），写之前不必 read_shadow。\n'
-                        '· 回执带改了第几行、改前改后片段、以及改完的笔记全文。',
+                        '· 回执带行号、改前片段、改后内容和保存后的总字数。本回合开头的笔记是快照，本轮改动以回执为准。',
          'parameters': {'type': 'object',
                         'properties': {'old_string': {'type': 'string',
                                                       'description': '要替换的原文（必须在笔记里出现）。笔记还空着时给空串＝首次写入'},
                                        'new_string': {'type': 'string',
-                                                      'description': '换成什么；删掉这一处就给空串'},
-                                       'replace_all': {'type': 'boolean',
-                                                       'description': 'true＝笔记里所有出现处都换掉（缺省只换一处）'}},
+                                                      'description': '换成什么；删掉这一处就给空串'}},
                         'required': ['old_string', 'new_string']}},
     handler=_h_edit_note,
     readonly=False,
     doc=ToolDoc(
         group='写卡面',
         scene='有只给自己看的判断、线索、待验证的猜想——写进卡面会把别人的视野搅乱时。笔记是**本卡私有**：别的卡读不到，连 read_linked 也读不到。',
-        usage='按 old_string 定位改一处，只动那一处。笔记常驻你自己的上下文，写之前不用 read_shadow。别当草稿纸堆流水——它是给之后的自己留的线索。',
+        usage='按 old_string 定位改一处。回合开头的私有笔记是快照，本轮改动以回执中的行号和改前改后片段为准。笔记留判断、待办和线索。',
         effect=ToolEffect(
             sink='shadow', wake=False, wire=False,
             targets='', delegate='',
@@ -10335,6 +10393,8 @@ _WAIT_MAX_SECONDS = 600.0
 async def _h_wait(work_id: str, current_id: str,
                   arguments: dict[str, Any],
                   cards: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    if "child_card" in arguments or "task" in arguments or "timeout_seconds" in arguments:
+        return await _wait_for_dispatch(work_id, current_id, arguments)
     try:
         req = float(arguments.get("seconds"))
     except (TypeError, ValueError):
@@ -10366,6 +10426,55 @@ async def _h_wait(work_id: str, current_id: str,
         "early_reason": early,          # ""=睡满；"steered"=有插话；"stopped"=人工停止
         "reason": reason,
     }
+
+
+async def _wait_for_dispatch(work_id: str, current_id: str,
+                             arguments: dict[str, Any]) -> dict[str, Any]:
+    import math
+    import time
+    from ..goal import wait_store
+    from ..goal.service import get_service
+
+    if not wait_store.enabled(work_id) or not (
+            card_store._meta_of(work_id, current_id) or {}).get("auto_mode"):
+        return err("denied", "当前卡未启用自动派工等待")
+    if "seconds" in arguments:
+        return err("validation", "seconds 是短时等待，派工等待请用 timeout_seconds")
+    child = str(arguments.get("child_card") or "").strip()
+    task = str(arguments.get("task") or "").strip()
+    if not child or child == current_id or (
+            card_store._meta_of(work_id, child) or {}).get("parent") != current_id:
+        return err("validation", "child_card 必须是本卡的直接子卡")
+    deadline = None
+    if "timeout_seconds" in arguments:
+        try:
+            seconds = float(arguments["timeout_seconds"])
+            if not math.isfinite(seconds) or seconds <= 0:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            return err("validation", "timeout_seconds 须为有限正数")
+        deadline = time.time() + seconds
+        try:
+            datetime.fromtimestamp(deadline)
+        except (OSError, OverflowError, ValueError):
+            return err("validation", "timeout_seconds 超出可记录的日期范围")
+    goal = await get_service().get(work_id, current_id)
+    if goal is None or goal.phase != "active" or goal.activation != "armed":
+        return err("validation", "本卡没有可自动续跑的目标")
+    dispatches = wait_store.resolve_dispatch(
+        work_id, current_id, child, task=task, goal_id=goal.id, revision=goal.revision)
+    if len(dispatches) != 1:
+        return err("validation", "当前目标版本下无法唯一核实原派工；请填写正确的派工消息编号")
+    dispatch = dispatches[0]
+    rec = wait_store.declare(
+        work_id, current_id, goal_id=goal.id, revision=goal.revision,
+        task_id=wait_store._field(dispatch, "msg_id"), from_card=child,
+        note=str(arguments.get("reason") or ""), dispatch=dispatch, deadline_at=deadline)
+    if (rec.get("satisfied") or {}).get("resumed"):
+        return err("validation", "这笔派工的等待已恢复过，请先处理相应回执")
+    return ok_({"mode": "dispatch", "wait_id": rec["wait_id"], "child_card": child,
+                "task": rec["task_id"], "deadline_at": rec.get("deadline_at"),
+                "reason": rec["note"]})
 
 
 TOOL_REGISTRY["wait"] = ToolDef(
@@ -10856,6 +10965,12 @@ _AUTO_LADDER_DROP: frozenset[str] = frozenset({"edit_card"})
 #: ③需求修订期（in_review）恰好是最需要指挥在跑子树的时机。
 _REQUIREMENTS_GATED_TOOLS: frozenset[str] = frozenset(
     {"create_card", "create_worker_card"})
+_REQUIREMENTS_GATED_CARD_TYPES = frozenset({"sub_project", "topic"})
+
+
+def _requirements_gate_closed(meta: dict[str, Any]) -> bool:
+    return (meta.get("card_type") in _REQUIREMENTS_GATED_CARD_TYPES
+            and meta.get("requirements_state") != "approved")
 
 
 def _apply_requirements_gate(tools: list[dict[str, Any]], card_id: str,
@@ -10873,10 +10988,7 @@ def _apply_requirements_gate(tools: list[dict[str, Any]], card_id: str,
     """
     if not card_id or cards is None:
         return tools
-    meta = cards.get(card_id) or {}
-    if str(meta.get("card_type") or "") not in ("sub_project", "topic"):
-        return tools
-    if str(meta.get("requirements_state") or "") == "approved":
+    if not _requirements_gate_closed(cards.get(card_id) or {}):
         return tools
     return [t for t in tools
             if str(t.get("name", "")) not in _REQUIREMENTS_GATED_TOOLS]
@@ -11136,6 +11248,20 @@ def build_tool_schemas(
                      if str(t.get("name", "")) not in
                      ("edit_requirements", "append_requirement")]
 
+    from ..goal import wait_store
+
+    if wait_store.enabled(work_id):
+        tools = [
+            {**t, "parameters": {
+                **t["parameters"],
+                "properties": {**t["parameters"]["properties"], "task_outcome": {
+                    "type": "string", "enum": list(wait_store.REPORT_OUTCOMES),
+                    "description": "派工完工、阻塞或失败时填（同时带原派工编号 task）。"
+                                   "过程汇报留空，等待中的正卡继续等待。",
+                }},
+            }} if t.get("name") == "report_up" else t
+            for t in tools
+        ]
     return tools
 
 
@@ -11232,6 +11358,25 @@ def _apply_auto_toolface(tools: list[dict[str, Any]], *,
         # 现状/需求文档的日常更新都走精准编辑；整块替换的 update_status 已退役。
         if name == "create_card":
             out.append(_create_card_schema_with_goal(t))
+        elif name == "wait" and waits_enabled:
+            out.append({
+                **t,
+                "description": (
+                    "等子卡派工结果且本卡无独立待办时，在本批最后调用 wait(child_card, task, "
+                    "timeout_seconds?, reason?)。task 用派工回执的消息编号。同一目标版本只有一笔"
+                    "派工时可省 task。登记后收口，收到完工、停滞或到期事实时自动续跑。"
+                    "wait(seconds, reason?) 保留原地短等，用于服务启动与退避。"),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        **t["parameters"]["properties"],
+                        "child_card": {"type": "string", "description": "直接子卡"},
+                        "task": {"type": "string", "description": "原派工消息编号"},
+                        "timeout_seconds": {"type": "number", "description": "可选，到期只通知一次"},
+                    },
+                    "anyOf": [{"required": ["seconds"]}, {"required": ["child_card"]}],
+                },
+            })
         else:
             out.append(t)
     # 追加序固定（块0.4 起 update_goal 首位；G2 起两件通信随后）——集合成员
@@ -11580,6 +11725,7 @@ async def execute_tool(
     *,
     perm_gate: bool = False,
     task_contract: dict[str, Any] | None = None,
+    allow_dispatch_wait: bool = False,
 ) -> dict[str, Any]:
     """执行单个工具调用，返回**信封**（成功 {"ok":True,...,"data":{...}}，失败
     {"ok":False,...,"error":{"code","message"}}）。
@@ -11603,6 +11749,9 @@ async def execute_tool(
         def_ = TOOL_REGISTRY.get(tool_name)
         if def_ is None:
             return err("not_found", f"未知工具: {tool_name}")
+        if (tool_name == "wait" and not allow_dispatch_wait
+                and any(key in arguments for key in ("child_card", "task", "timeout_seconds"))):
+            return err("denied", "派工等待须在有授权的自动主回合中作为本批最后一个真实调用")
         # [执行层权限闸 2026-10-25] 与工具面同一判据：卡上没有该工具的开关 ⇒ 拒。
         # 位置＝注册表命中之后、handler 之前：未知工具仍走 not_found（文案不变），
         # 已知但无权限的工具在此被拦，**不再有第二条路能把它送到 handler**。
@@ -11645,14 +11794,15 @@ async def execute_tool(
         # 可查（差事交活判据、观测面都靠它）。
         with card_store.actor_ctx(current_id):
             result = await def_.handler(work_id, current_id, arguments, cards)
-        # [差事 2026-11-01] 工具落完顺手扫场：deliverable 差事的交活事实
-        # （场卡上的写件/回执）可能就此翻完——持久关账+发关账事件。
-        # 单点覆盖所有产出通道，不往每个写路径里散钩子。扫不动不拦。
-        try:
-            from ..storage import function_store as _fs
-            await _fs.sweep_deployments(work_id)
-        except Exception:  # noqa: BLE001
-            pass
+        # 交付由事件写入触发。评审票在独立的票表，正式投票后按席位关账。
+        if tool_name in ("approve", "reject", "decide") and _is_envelope(result) and result["ok"]:
+            data = result.get("data") or {}
+            roles = data.get("members", []) if tool_name == "decide" else [current_id]
+            try:
+                from ..storage import function_store
+                await function_store.finish_deployment_verdicts(work_id, str(data.get("batch") or ""), roles)
+            except Exception:
+                logger.exception("[review] 核对席位差事失败 work=%s batch=%s", work_id, data.get("batch"))
         if _is_envelope(result):
             return result
         if isinstance(result, dict) and "error" in result:

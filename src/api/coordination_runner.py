@@ -92,6 +92,8 @@ def _filter_batch(work_id: str, batch: dict[str, Any],
        坐标与事实对不上，整条丢弃——用户实测两个卡号不一致时曾被保留）。
     范围外变化不进材料、不进引用集合、不进待办。
     返回 (过滤后批次, 被丢弃 coord 列表)。"""
+    from ..infra import coordination_policy
+
     allowed = _allowed_card_ids(work_id, observe_scope)
     work_prefix = f"event:{work_id}:"
     kept: list[dict[str, Any]] = []
@@ -101,7 +103,8 @@ def _filter_batch(work_id: str, batch: dict[str, Any],
         cid = str(ch.get("card_id") or "")
         coord_card = coord.split(":")[2] if coord.count(":") >= 3 else ""
         sources = ch.get("source_cards", [cid])
-        if (coord.startswith(work_prefix) and cid and cid in allowed
+        clock = ch.get("kind") == coordination_policy.CLOCK_EVENT and cid == coordination_policy.CLOCK_STREAM
+        if (coord.startswith(work_prefix) and (cid in allowed or clock and sources)
                 and coord_card == cid and isinstance(sources, list)
                 and all(isinstance(source, str) and source in allowed for source in sources)):
             kept.append(ch)
@@ -196,10 +199,16 @@ def _board_tail(appt: dict[str, Any], allowed: set[str]) -> list[dict[str, str]]
 
 def _changes_text(batch: dict[str, Any]) -> tuple[str, set[str]]:
     """变化批次 → 文本＋全部合法证据坐标集合（**只算过滤后批次**）。"""
+    from ..infra.coordination_policy import CLOCK_EVENT
+
     coords: set[str] = set()
     lines: list[str] = []
     for ch in (batch or {}).get("changes") or []:
         coord = str(ch.get("coord") or "")
+        if ch.get("kind") == CLOCK_EVENT:
+            scheduled_at = (ch.get("fact") or {}).get("scheduled_at", "")
+            lines.append(f"- 定时巡检到点 {scheduled_at}。请逐卡查实际记录，再判断是否需要统筹接手。")
+            continue
         if coord in coords:
             continue
         coords.add(coord)
@@ -285,7 +294,8 @@ def weak_input_pack(work_id: str, plan_card_id: str, batch: dict[str, Any],
     if project_agent:
         if involved_checks:
             user += "\n\n本批命中的巡检项：" + "、".join(involved_checks)
-        related = {change.get("card_id") for change in batch.get("changes", [])}
+        related = {cid for change in batch.get("changes", [])
+                   for cid in change.get("source_cards", [change.get("card_id")])}
         for rule in rules:
             if isinstance(rule, dict):
                 related.update(rule.get("card_ids") or [])
@@ -513,7 +523,7 @@ async def _run_inspection(work_id: str, plan_card_id: str, route: str, run_id: s
                 batch["changes"].extend(changes)
                 for pid, binding in bindings.items():
                     batch["policy_bindings"].setdefault(pid, binding)
-                pack["coords"].update(change["coord"] for change in changes)
+                pack["coords"].update(_changes_text({"changes": changes})[1])
                 current = "\n\n".join(filter(None, [current, update]))
                 await _record_run(work_id, run_id, "inspection_update", update,
                                   cards={cid for change in changes for cid in change["source_cards"]})

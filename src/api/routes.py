@@ -317,7 +317,9 @@ async def observe_calls():
     「是不是停了，看状态就知道」——状态在这里。台账不做任何裁决。
     """
     from ..infra import observe as _obs
-    return {"inflight": _obs.inflight(), "pid": os.getpid()}
+    calls = _obs.inflight()
+    return {"inflight": calls, "endpoint_groups": _obs.group_inflight(calls),
+            "pid": os.getpid()}
 
 
 @router.get("/works")
@@ -883,6 +885,7 @@ async def get_health(request: Request):
     另外顺带报三样运维要的数：keep-alive 超时、日志目录、当前访问日志行数。
     """
     from . import access_log
+    from ..infra import server_log
 
     stamp = {}
     try:
@@ -914,6 +917,7 @@ async def get_health(request: Request):
         "logs_dir": str(logs),
         "access_log_lines": n_access,
         "access_log_dropped": access_log.dropped_logs(),
+        "server_log_dropped": server_log.dropped_logs(),
         "loop_lag_ms": lag,
         "serving_loop_lag_ms": lag_serving,
         "now": time.time(),
@@ -3294,7 +3298,17 @@ async def get_work_progress(work_id: str, card_id: str, session: str = Query("")
     if await asyncio.to_thread(work_store.read_work_header, work_id) is None:
         return _err(404, f"剧本不存在: {work_id}")
     # [席位会话] 进度按会话键记——问 seat（card@N）只报它自己的回合。
-    st = progress.get_stage(work_id, str(session or "") or card_id)
+    sid = str(session or "") or card_id
+    st = progress.get_stage(work_id, sid)
+    if sid == card_id and (st is None or st.get("stage") in ("done", "idle", "error")):
+        from ..goal import wait_store
+
+        if wait_store.enabled(work_id):
+            waits = await asyncio.to_thread(wait_store.dispatch_wait_view, work_id, card_id)
+            if waits:
+                labels = "、".join(f"{w['child_card']}（{w['task']}）" for w in waits)
+                return {**(st or {}), "stage": "waiting", "detail": f"等待 {labels}",
+                        "active": False, "waits": waits}
     return st if st is not None else {"stage": "idle", "detail": "", "ts": 0.0}
 
 
@@ -4302,6 +4316,7 @@ async def _run_message(work_id: str, card_id: str, content: str,
         # 人插话 ⇒ 自动轮让位（原版 agent/inbox/inserted 的 competingQueued）
         goal_driver.notify_human_input(work_id, card_id)
     outcome = "ok"
+    waiting = False
     # [harness 第 1 步 2026-10-28] 出参槽：让 finally 里的 turn_end 也能拿到
     # 本轮的轮次数（异常/取消路径没有返回值，但 turn_end 三条路径都要发）。
     _stats: dict[str, Any] = {}
@@ -4331,6 +4346,7 @@ async def _run_message(work_id: str, card_id: str, content: str,
         failed = True
         raise
     else:
+        waiting = isinstance(result, dict) and result.get("end_reason") == "waiting_dispatch"
         # [turn_end 事实修正 2026-11-02] 模型失败被 `handle_error` 吞进
         # `state.error`、以 ``_err(5xx)`` **正常返回**——不抛异常 ⇒ 上面的
         # except 永远抓不到它。返回体的 status_code 才是结局：5xx ⇒ error
@@ -4390,7 +4406,7 @@ async def _run_message(work_id: str, card_id: str, content: str,
         # [立刻停止 2026-10-21] 解登记本轮协程（传 task 只解自己，防误删后续回合）
         control.unbind_turn_task(work_id, sid, _turn_task)
         event_stream.reset_stream_context(_stream_ctx_token)
-        if failed:
+        if failed or waiting:
             serial_gate.release(work_id, sid)
         # [goal 域 2026-10-20 · 照抄 dsh] **idle 事件**：成功/异常/取消三条路径
         # 都报一次。这就是「自动模式会不断唤醒」的落点——不再依赖回合尾部的
@@ -4398,6 +4414,20 @@ async def _run_message(work_id: str, card_id: str, content: str,
         try:
             goal_driver.notify_idle(work_id, card_id, outcome, source=turn_source)
             goal_driver.notify_parent_idle(work_id, card_id)
+            reason = {"error": "派工执行回合失败", "aborted": "派工执行回合已停止"}.get(outcome)
+            if not failed and isinstance(result, dict):
+                reason = {
+                    "human_stop": "派工执行回合已停止",
+                    "policy_stop": "派工执行回合已暂停，待人处理",
+                }.get(result.get("end_reason"), reason)
+            if reason and sid == card_id:
+                from ..goal import wait_store
+
+                parent = await wait_store.record_child_stall(
+                    work_id, card_id, turn_source, reason,
+                    outcome="failed" if outcome == "error" else "stalled")
+                if parent:
+                    goal_driver.request_drive(work_id, parent)
         except Exception as exc:  # noqa: BLE001 驱动异常不影响回合返回
             logger.warning("[goal] idle 通知失败 card=%s: %s", card_id, exc)
         goal_authority.reset_turn_source(source_token)
@@ -4474,12 +4504,12 @@ async def _run_message(work_id: str, card_id: str, content: str,
     # 执行锁：本卡还要继续跑目标 ⇒ **保留**（「一张卡的整个目标生命周期」持有，
     # 满足 U6/U8「一张子卡跑完再下一张」）；否则释放，让排队者前进。
     try:
-        keep = auto_driver.will_continue(work_id, card_id)
+        keep = not waiting and auto_driver.will_continue(work_id, card_id)
     except Exception as exc:  # noqa: BLE001 判据异常不得吃掉回合结果
         logger.warning("[auto] 回合末执行锁判定异常 work=%s card=%s: %s",
                        work_id, card_id, exc)
         keep = False
-    if not keep:
+    if not keep and not waiting:
         serial_gate.release(work_id, sid)
     # [worker 完工未报兜底 2026-11-10 · 用户令「执行卡做完不汇报太严重」]
     # 闸「这卡真安静下来了」才补：will_continue 判否（不续跑）＋本轮没起
@@ -4722,7 +4752,9 @@ async def _run_message_inner(work_id: str, card_id: str, content: str,
     # 实测 memory_load 9.8s + build_ctx_render 8.2s（observe 打点），期间整个
     # runner 进程对所有请求失声 ⇒ web 扇入 30s 超时 ⇒ 页面断联。
     # 移入线程：context_assembler 零 asyncio；emit 已用 call_soon_threadsafe 跨 loop。
-    await asyncio.to_thread(message_runner.build_context, state)
+    from . import turn_io
+    progress.set_stage(work_id, sid, "assembling", "等待并装配上下文")
+    await turn_io.context(state, "context_io:first", message_runner.build_context, state)
 
     # [思维链真实落地 2026-10-11] 判断归模型（C1）：判断协议随 BASE_PROMPT
     # 进 system 区（prompts.py），模型首轮带全量工具自主判断——直答（空手
@@ -4763,6 +4795,7 @@ async def _run_message_inner(work_id: str, card_id: str, content: str,
                                         if e.get("ok") is True)
                 _acc["executed_tools"] = [str(e.get("tool") or "")
                                           for e in _evs]
+                _acc["status_reads"] = [e["status_read"] for e in _evs if e.get("status_read")]
                 event_stream.emit(work_id, sid, "hop_accounting", _acc)
                 tool_receipt.ledger({"kind": "request_accounting",
                                      "work_id": work_id, "card_id": card_id,

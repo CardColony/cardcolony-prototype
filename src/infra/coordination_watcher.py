@@ -362,6 +362,10 @@ def _inspection_item(work_id: str, appt: dict, allowed: set[str], fact: dict) ->
 
 
 def _inspection_group(change: dict) -> str:
+    from .coordination_policy import CLOCK_EVENT
+
+    if change.get("kind") == CLOCK_EVENT:
+        return change["coord"]
     if change.get("item_id"):
         return f"item:{change['item_id']}"
     return "policy:" + ":".join(change.get("inspection_ids") or []) + ":" + str(change.get("policy_signature") or "")
@@ -407,18 +411,28 @@ async def enqueue_harness_inspection(work_id: str, target: str, policy_id: str, 
         return "inspect:stale"
     card, seq = basis.get("card"), basis.get("seq")
     allowed = coordination_runner._allowed_card_ids(work_id, appt.get("observe_scope") or {})
-    if card not in allowed or type(seq) is not int or basis.get("type") != then.get("trigger"):
+    scheduled = then.get("trigger") == coordination_policy.CLOCK_EVENT
+    expected_cards = {coordination_policy.CLOCK_STREAM} if scheduled else allowed
+    if card not in expected_cards or type(seq) is not int or basis.get("type") != then.get("trigger"):
         return "inspect:stale"
     facts = fact_store.store().card_facts_after(work_id, card, seq - 1, types=[basis["type"]], limit=1)
     fact = next((row for row in facts if row.get("seq") == seq and row.get("ts") == basis.get("ts")), None)
-    if (not fact or int((fact.get("_t") or 0) * 1000) < int(then.get("saved_at", 0) * 1000)
-            or fact.get(then.get("subject", "card")) not in allowed):
+    if not fact or int((fact.get("_t") or 0) * 1000) < int(then.get("saved_at", 0) * 1000):
         return "inspect:stale"
-    subject = fact.get(then.get("subject", "card"))
+    if scheduled:
+        sources = set(then["card_ids"]) or allowed
+        if (not sources or not sources <= allowed or fact.get("policy_id") != policy_id
+                or fact.get("assignment_id") != aid or fact.get("saved_at") != then.get("saved_at")):
+            return "inspect:stale"
+    else:
+        subject = fact.get(then.get("subject", "card"))
+        if subject not in allowed:
+            return "inspect:stale"
+        sources = {card, subject}
     coord = f"event:{work_id}:{card}:{seq}"
     summary = coordination_store._dumps(fact)[:500]
     item_id = _inspection_item(work_id, appt, allowed, fact)
-    change = {"coord": coord, "card_id": card, "source_cards": sorted({card, subject}),
+    change = {"coord": coord, "card_id": card, "source_cards": sorted(sources),
               "kind": basis["type"], "seq": seq, "summary": summary, "evidence": summary,
               "item_id": item_id, "control_seq": appt["control_seq"],
               "inspection_ids": [policy_id], "policy_signature": then["signature"], "fact": fact}
@@ -879,6 +893,42 @@ def _spawn_strong_turn(work_id: str, plan_card_id: str, assignment_id: str,
 #: 只影响认领的先后，不损语义（60s 与 idle_sweeper 家族同量级偏小——统筹
 #: 判断要赶在事件后第一时间，不是小时级归档）。
 _TICK_SEC = 60.0
+_last_clock_slot: dict[tuple[str, str], str] = {}
+
+
+def _emit_inspection_clock(work_id: str, stamp: float) -> None:
+    from ..api import coordination_runner
+    from ..storage import event_log
+    from . import coordination_policy, policy_runner
+
+    if policy_runner._off():
+        return
+
+    appt = _current_appt(work_id, coordination_store.PROJECT_AGENT_ID)
+    for rule in coordination_runner.project_inspection_rules(work_id, appt):
+        then = rule["then"]
+        if then.get("trigger") != coordination_policy.CLOCK_EVENT or not then.get("saved_at"):
+            continue
+        try:
+            interval = coordination_policy.interval_seconds(then.get("every"))
+        except ValueError as exc:
+            logger.warning("[coordination] 定时巡检规则 %s 无效: %s", rule["id"], exc)
+            continue
+        # Fixed wall-clock slots. After downtime only the latest slot is due.
+        due = (int(stamp) // interval) * interval
+        if due <= then["saved_at"]:
+            continue
+        key = (work_id, rule["id"])
+        msg_id = f"inspection-clock/{rule['id']}/{appt['assignment_id']}/{then['saved_at']}/{due}"
+        if _last_clock_slot.get(key) == msg_id:
+            continue
+        record = event_log.append_sync(work_id, coordination_policy.CLOCK_STREAM, {
+            "type": coordination_policy.CLOCK_EVENT, "ts": due,
+            "data": {"msg_id": msg_id, "policy_id": rule["id"], "assignment_id": appt["assignment_id"],
+                     "saved_at": then["saved_at"], "scheduled_at": _iso(due)},
+        }, once_per_message=True)
+        if record:
+            _last_clock_slot[key] = msg_id
 
 _TASK: "asyncio.Task | None" = None
 _delivery_recovery: set[str] = set()
@@ -949,6 +999,8 @@ def tick(work_id: str, *, project_only: bool = False) -> dict[str, Any]:
               if p["state"] == "active"]
     if not active:
         return out
+    if any(p["plan_card_id"] == coordination_store.PROJECT_AGENT_ID for p in active):
+        _emit_inspection_clock(work_id, now())
     try:
         _replay_committed(work_id, active, project_only=project_only)
     except Exception as exc:

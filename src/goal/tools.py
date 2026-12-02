@@ -206,7 +206,10 @@ async def h_create_goal(work_id: str, current_id: str,
         return _err("denied", str(exc))
     except Exception as exc:  # noqa: BLE001 写卡失败如实回给模型
         return _err("internal", f"设定目标失败: {exc}")
-    return _ok(_goal_value(view))
+    from .wait_store import goal_dispatch_receipt
+
+    return _ok({**_goal_value(view),
+                **await goal_dispatch_receipt(work_id, current_id, target, view)})
 
 
 async def h_update_goal(work_id: str, current_id: str,
@@ -246,7 +249,10 @@ async def h_update_goal(work_id: str, current_id: str,
             return _err("denied", str(exc))
         except Exception as exc:  # noqa: BLE001
             return _err("internal", f"更新目标失败: {exc}")
-        return _ok(_goal_value(view))
+        from .wait_store import goal_dispatch_receipt
+
+        return _ok({**_goal_value(view),
+                    **await goal_dispatch_receipt(work_id, current_id, target, view)})
     # [角色机制 5710] 指令闸：目标卡还有未验收的角色指令时不许 complete。
     # 放在 authority 之前：即使调用方不在开放回合，也先如实告诉它“先完成指令”。
     if action == "complete":

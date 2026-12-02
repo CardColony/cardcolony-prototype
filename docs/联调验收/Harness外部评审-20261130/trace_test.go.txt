@@ -1,0 +1,177 @@
+package harness_test
+
+import (
+	"fmt"
+	"testing"
+
+	"cardcolony/components/harness"
+)
+
+// card_2465 object-level trace (R08/R22). All events enter through the
+// formal intake hop Module.ProcessEvent -> FlowPipe.IngestExternal, which
+// appends to the S1 journal first, then derives, then evaluates policies.
+// No test-internal direct call into the derived evaluator is used to drive
+// state; evaluator readouts are inspection only.
+func TestR08R22ObjectTrace(t *testing.T) {
+	m := externalReviewEngine(t)
+	x := externalReviewDefinition("x", harness.ConditionNode{After: &harness.AfterSpec{
+		Anchor: harness.EventSpec{Type: "xa"}, Expect: harness.EventSpec{Type: "xb"}}})
+	z := externalReviewDefinition("z", harness.ConditionNode{All: []harness.ConditionNode{
+		{Event: &harness.EventSpec{Type: "ze"}}, {Field: "derived.x", Cmp: "eq", Value: "c1"}}})
+	q := externalReviewDefinition("q", harness.ConditionNode{Event: &harness.EventSpec{Type: "qq"}})
+	gx := harness.DerivationDefinition{
+		DefinitionID: "review.gx", Name: "gx", Scope: harness.ScopeWork, Subject: "work.self",
+		When: &harness.ConditionNode{After: &harness.AfterSpec{
+			Anchor: harness.EventSpec{Type: "ga"}, Expect: harness.EventSpec{Type: "gb"}}},
+		SourceRefs: []harness.SourceRefSelector{{Kind: harness.SourceRefGlobal, Method: harness.SelWhenFirstHitGlobal}},
+		ContractVersion: harness.ModuleContractVersion,
+	}
+	externalReviewLoad(t, m, x, z, q, gx)
+	d := m.Pipe().Derived
+
+	// --- formal intake path: 4 setup events across two work instances ---
+	for _, w := range []string{"w1", "w2"} {
+		m.ProcessEvent(externalReviewEvent(w, "xa", 1))
+		m.ProcessEvent(externalReviewEvent(w, "ze", 2))
+	}
+	// global-coordinate definition on work w1
+	g1, g2 := uint64(10), uint64(11)
+	ge1 := harness.EventEnvelope{EventID: "w1/ga/g10", Type: "ga", Work: "w1", Stream: "main",
+		GlobalSeq: &g1, Data: map[string]any{"stage": "ready"}, ContractVersion: harness.ModuleContractVersion}
+	ge2 := harness.EventEnvelope{EventID: "w1/gb/g11", Type: "gb", Work: "w1", Stream: "main",
+		GlobalSeq: &g2, Data: map[string]any{"stage": "ready"}, ContractVersion: harness.ModuleContractVersion}
+	m.ProcessEvent(ge1) // anchor only -> gx valid; gb is injected later as the global-origin invalidation
+	if f := d.FactOf("gx", harness.ScopeWork, "w1", "w1"); f == nil || !f.Valid {
+		t.Fatalf("setup: global-derived fact %+v", f)
+	}
+
+	before := map[string]uint64{}
+	for _, n := range []string{"x", "z", "q", "gx"} {
+		before[n] = d.EvalCount(n)
+	}
+	t.Logf("TRACE before recompute counts: x=%d z=%d q=%d gx=%d",
+		before["x"], before["z"], before["q"], before["gx"])
+
+	// --- the single changing event: w1 xb (local seq 3) ---
+	m.ProcessEvent(externalReviewEvent("w1", "xb", 3))
+
+	evals := map[string]uint64{}
+	for _, n := range []string{"x", "z", "q", "gx"} {
+		evals[n] = d.EvalCount(n) - before[n]
+	}
+	t.Logf("TRACE recompute counts after one w1/xb event: x=%d z=%d q=%d gx=%d (want 1,1,0,0)",
+		evals["x"], evals["z"], evals["q"], evals["gx"])
+	if evals["x"] != 1 || evals["z"] != 1 || evals["q"] != 0 || evals["gx"] != 0 {
+		t.Errorf("R08 dependency-hit set mismatch: %+v", evals)
+	}
+
+	f1 := d.FactOf("z", harness.ScopeCard, "w1", "c1")
+	f2 := d.FactOf("z", harness.ScopeCard, "w2", "c1")
+	t.Logf("TRACE facts: w1.valid=%v w2.valid=%v (want false,true)", f1.Valid, f2.Valid)
+	if f1.Valid || !f2.Valid {
+		t.Errorf("R22 work-instance isolation failed: w1=%v w2=%v", f1.Valid, f2.Valid)
+	}
+
+	// --- invalidated source coordinates + query-back to the original event ---
+	// global-origin invalidation: a second, separate event (gb) flips gx.
+	gxE := d.EvalCount("gx")
+	m.ProcessEvent(ge2)
+	t.Logf("TRACE global-origin recompute gx=%d (want 1)", d.EvalCount("gx")-gxE)
+	if d.EvalCount("gx")-gxE != 1 {
+		t.Errorf("R08 global-origin event must recompute only gx")
+	}
+
+	invs := map[string]*harness.Coordinate{
+		"x/w1/c1":  d.InvalidatedBy("x", "w1", "c1"),
+		"z/w1/c1":  d.InvalidatedBy("z", "w1", "c1"),
+		"gx/w1/w1": d.InvalidatedBy("gx", "w1", "w1"),
+	}
+	for key, inv := range invs {
+		if inv == nil {
+			t.Errorf("R22 %s invalidation lost its source coordinate", key)
+			continue
+		}
+		seq := uint64(0)
+		if inv.LocalSeq != nil {
+			seq = *inv.LocalSeq
+		} else if inv.GlobalSeq != nil {
+			seq = *inv.GlobalSeq
+		}
+		// query back: find the journal event carrying this exact coordinate
+		found := ""
+		for _, e := range m.Pipe().Journal.Entries() {
+			if e.Env == nil {
+				continue
+			}
+			if inv.Kind == harness.CoordLocal && e.Env.LocalSeq != nil &&
+				*e.Env.LocalSeq == seq && e.Env.Stream == inv.Stream && e.Env.Session == inv.Session {
+				found = e.Env.EventID
+				break
+			}
+			if inv.Kind == harness.CoordGlobal && e.Env.GlobalSeq != nil && *e.Env.GlobalSeq == seq {
+				found = e.Env.EventID
+				break
+			}
+		}
+		t.Logf("TRACE invalidation %s: kind=%s stream=%q session=%q seq=%d query_back_event=%q",
+			key, inv.Kind, inv.Stream, inv.Session, seq, found)
+		if found == "" {
+			t.Errorf("R22 %s coordinate cannot query back the original event", key)
+		}
+	}
+
+	// --- independent full evaluator (recomputed from the whole journal) ---
+	// This is a separate, deliberately simple evaluator over the same two
+	// derivation shapes — it scans every retained event, never uses the
+	// incremental evaluator's indexes or instance state.
+	type fullState struct {
+		xa, xb, ze, qq, ga, gb bool
+	}
+	st := map[string]*fullState{}
+	get := func(w string) *fullState {
+		if st[w] == nil {
+			st[w] = &fullState{}
+		}
+		return st[w]
+	}
+	for _, e := range m.Pipe().Journal.Entries() {
+		if e.Env == nil {
+			continue
+		}
+		s := get(e.Env.Work)
+		switch e.Env.Type {
+		case "xa":
+			s.xa = true
+		case "xb":
+			s.xb = true
+		case "ze":
+			s.ze = true
+		case "qq":
+			s.qq = true
+		case "ga":
+			s.ga = true
+		case "gb":
+			s.gb = true
+		}
+	}
+	for _, w := range []string{"w1", "w2"} {
+		s := get(w)
+		wantX := s.xa && !s.xb // after: anchor seen, expect absent
+		wantZ := s.ze && wantX
+		gotX, gotZ := d.FactOf("x", harness.ScopeCard, w, "c1"), d.FactOf("z", harness.ScopeCard, w, "c1")
+		if (gotX == nil || gotX.Valid != wantX) || (gotZ == nil || gotZ.Valid != wantZ) {
+			t.Errorf("R08 full-evaluator mismatch on %s: want x=%v z=%v, got x=%+v z=%+v",
+				w, wantX, wantZ, gotX, gotZ)
+		} else {
+			t.Logf("TRACE full-evaluator match %s: x=%v z=%v", w, wantX, wantZ)
+		}
+	}
+	if s := get("w1"); s.ga && s.gb {
+		if f := d.FactOf("gx", harness.ScopeWork, "w1", "w1"); f == nil || f.Valid {
+			t.Errorf("R08 full-evaluator mismatch gx: want invalid, got %+v", f)
+		} else {
+			t.Log("TRACE full-evaluator match gx: invalid after global expect")
+		}
+	}
+	fmt.Println("TRACE END")
+}

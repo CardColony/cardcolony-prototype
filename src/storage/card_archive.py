@@ -135,6 +135,34 @@ def list_records(work_id: str, parent: str = "") -> list[dict[str, Any]]:
     return card_db.read_sync(work_id, _fn, []) or []
 
 
+def list_worker_child_ids(work_id: str, parent: str) -> list[str]:
+    """只读直接归档派工卡的卡号，兼容旧档案，活卡优先。"""
+    if not parent:
+        return []
+
+    def _fn(conn: sqlite3.Connection) -> list[str]:
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+            " AND name IN ('card_archive', 'coder_archive')")}
+        ids: set[str] = set()
+        for table, worker_filter in (
+            ("card_archive", " AND a.card_type IN ('worker', 'coder')"),
+            ("coder_archive", ""),
+        ):
+            if table not in tables:
+                continue
+            live_filter = (
+                " AND NOT EXISTS (SELECT 1 FROM cards c"
+                " WHERE c.work_id=a.work_id AND c.card_id=a.card_id)")
+            rows = conn.execute(
+                f"SELECT a.card_id FROM {table} a WHERE a.work_id=? AND a.parent=?"
+                + worker_filter + live_filter, (work_id, parent))
+            ids.update(row[0] for row in rows)
+        return sorted(ids)
+
+    return card_db.read_sync(work_id, _fn, []) or []
+
+
 async def archive(work_id: str, card_id: str, rec: dict[str, Any]) -> bool:
     """写归档记录（幂等：同卡号重归档以最新为准）。"""
     def _fn(conn: sqlite3.Connection) -> None:

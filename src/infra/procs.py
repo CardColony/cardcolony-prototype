@@ -37,9 +37,11 @@ import time
 import weakref
 from typing import Any
 
+import anyio
 import httpx
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
+from starlette.types import Send
 
 logger = logging.getLogger("infra.procs")
 
@@ -566,6 +568,9 @@ async def _fanin_get_merge(path: str, query: str) -> Response:
         merged = {**merged, "coverage": {"ok": len(payloads),
                                          "total": _RUNNER_COUNT,
                                          "missing": missing_idx}}
+        if path == "/api/observe/calls":
+            from . import observe
+            merged["endpoint_groups"] = observe.group_inflight(merged["inflight"])
     return Response(json.dumps(merged, ensure_ascii=False),
                     media_type="application/json",
                     headers={"X-Fanin-Missing": ",".join(map(str, missing_idx))})
@@ -615,12 +620,23 @@ def _merge_payloads(tagged: list) -> Any:
     return tagged[0][1]
 
 
+class _FanInResponse(StreamingResponse):
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            # 下游在发送一帧时断开，生成器可能还停在 yield。由响应主动关闭它，
+            # 让上游流在本次请求所属的循环内退出。
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
 async def _fanin_sse_stream(work_id: str, query: str) -> StreamingResponse:
     """工作级 SSE 扇入：向全部 runner 各开一条 /events 流，行级合并转发。
 
     [2026-11-19 性能批次一/返工] 泵复用循环名下 **sse 池**客户端（常驻
     连接与普通转发 relay 池隔离——订阅者占满 sse 池不影响 relay/short）；
-    退出时只 cancel 泵任务（async with 退出即归还连接），客户端随循环存续。
+    退出时取消并等待本次订阅的泵任务收尾，客户端继续随循环存续。
     """
     url = lambda i: (runner_url(i)
                      + f"/api/works/{work_id}/events"
@@ -686,8 +702,12 @@ async def _fanin_sse_stream(work_id: str, query: str) -> StreamingResponse:
         finally:
             for t in tasks:
                 t.cancel()
+            # ASGI 断开会取消响应任务。仍需等各泵退出 stream 上下文并释放连接，
+            # 才能让本次订阅结束。
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
 
-    return StreamingResponse(
+    return _FanInResponse(
         _merged(), media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

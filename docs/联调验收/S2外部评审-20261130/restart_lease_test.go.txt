@@ -1,0 +1,42 @@
+package executionbase_test
+
+import (
+	"testing"
+	"time"
+
+	eb "cardcolony/components/core/executionbase"
+)
+
+// Keep the same ownership authorities and committed journal on both sides
+// of the boundary. No new default or timeout is required from the product.
+func TestExternalS2UnknownOldHolderBlocksNewLease(t *testing.T) {
+	rig := crashedLeaseRig(t, t.TempDir(), "rt-old")
+	defer rig.b.Close()
+	rig.probe.SetAnswer(eb.LivenessUnknown)
+	result, err := rig.r.Reap(reapInput("judge-old"))
+	if err != nil || result.Code != eb.CodeReapHolderUnknown {
+		t.Fatalf("control: expected an explicit refusal to release the old holder, got %+v, %v", result, err)
+	}
+	lease, err := rig.b.NewLeaser(eb.LeaseConfig{
+		TTL: time.Minute, Identity: rig.ids, Probe: rig.probe, Clock: rig.clock,
+	})
+	if err != nil { t.Fatal(err) }
+	before, err := rig.r.Abandoned()
+	if err != nil || before == nil || before.Runtime.RuntimeID != "rt-old" {
+		t.Fatalf("control: expected rt-old to still be holding the resource, got %+v, %v", before, err)
+	}
+	hold, v, err := lease.Acquire(eb.LeaseInput{RequestID:"new-lease",Runtime:fxNewRuntime()})
+	if err != nil {
+		t.Logf("recipient explicitly refused claimant, err=%v",err)
+		return
+	}
+	t.Logf("old_holder=%s cleanup_refusal=%s fresh_lease=%s returned_hold=%t",before.Runtime.RuntimeID,result.Code,v.Outcome,hold!=nil)
+	facts, err := rig.j.Replay("a1")
+	if err != nil { t.Fatal(err) }
+	for _, fact := range facts {
+		t.Logf("committed=%s",fact.Kind)
+	}
+	if hold != nil || v.Outcome == eb.OutcomeLeaseAcquired {
+		t.Fatal("fresh instance received a new lease while the earlier owner had no terminal fact")
+	}
+}

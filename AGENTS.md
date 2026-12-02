@@ -258,14 +258,19 @@
 
 用户说 **"commit"＝同步到 GitHub**，不是只本地落账。完整动作链：
 
-1. 本地 `git add -A && git commit`（排除 `D?Temp*`、`_devin_install.ps1` 等杂物）
+**完整流程见 `docs/github-sync-handoff.md`**（两条流水线、排除清单、地雷清单、
+验证清单——GitHub 同步以该文档为准）。要点：
+
+1. 本地 `git add -A && git commit`（排除 `trading-workspace`/`_cvbase`/robocopy 日志等杂物）
 2. 克隆到 `D:\Temp\prototype-pushN` → `git-filter-repo` 按既定规则清洗
    （剥 `config/wb_exec*.json`、`docs/workbuddy*`、`docs/opencode*`、
    `docs/*wb_exec*`——wb_exec 交接/路由内部文档不进开源仓、
    `docs/release-prep/宣发主导方案-v1.md`；`--replace-text` 抹机器指纹，
-   规则存 `D:\Temp\prototype-push-replacements.txt`）
+   规则存 `D:\Temp\prototype-push-replacements.txt`——**该文件永不入仓**）
    ★ 规则一动，全部历史指纹即变 ⇒ 与远端分叉只能强推。规则要稳定。
-3. 复核零残留后推 `CardColony/cardcolony-prototype`（dev→master）
-4. Cardlo 仓同理：剥 `spike/*/data/`、`spike/*/calib/`，强推 `cardcolony-base`
+3. 复核零残留后推 `CardColony/cardcolony-prototype`（dev→master，强推）
+4. 重构版（`D:\CardColony` → `cardcolony-base`）：经工作副本 `D:\Temp\base-replace`
+   清空重灌（tar+排除清单）→ 删 `nul`、改名 `aux.txt` → 暂存核垃圾 → **普通推送**，
+   详见交接文档第三节及地雷清单（symlink 递归/保留名/测试落盘都实际炸过）
 
 界面类改动例外：**先本地给用户确认，再同步**（用户明确要求过）。

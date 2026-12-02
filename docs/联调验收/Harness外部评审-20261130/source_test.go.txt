@@ -1,0 +1,76 @@
+package harness_test
+
+import (
+	"fmt"
+	"testing"
+
+	"cardcolony/components/core/recordkernel"
+	"cardcolony/components/harness"
+	"cardcolony/components/harness/s1port"
+)
+
+type countingLinkStore struct {
+	recordkernel.RegistryStore
+	queries int
+}
+
+func (s *countingLinkStore) Query(q recordkernel.QueryRequest) (*recordkernel.QueryResult, error) {
+	s.queries++
+	return s.RegistryStore.Query(q)
+}
+
+func TestExternalReviewLinkIndex(t *testing.T) {
+	store := acc1Store(t)
+	counter := &countingLinkStore{RegistryStore: store}
+	source := &s1port.LinkSource{Store: counter, WorkID: "review-work"}
+	if err := source.Probe(); err != nil {
+		t.Fatal(err)
+	}
+	mod := acc1Module(t, nil, nil)
+	mod.SetLinkSource(source)
+	counter.queries = 0
+	for i := 1; i <= 10; i++ {
+		seq := uint64(i)
+		mod.ProcessEvent(harness.EventEnvelope{
+			EventID: fmt.Sprintf("review-%d", i), Type: "review.event", Work: "review-work",
+			Card: "unchanged-card", Stream: "global", GlobalSeq: &seq,
+		})
+	}
+	t.Logf("events=10 relation_changes=0 post_setup_S1_queries=%d source_failures=%d", counter.queries, source.Failures())
+	if source.Failures() != 0 || counter.queries != 0 {
+		t.Errorf("R07 expects routing to read the work-local index after setup")
+	}
+}
+
+func TestExternalReviewRetention(t *testing.T) {
+	store := acc1Store(t)
+	const work = "review-work"
+	for i := 1; i <= 12; i++ {
+		key := fmt.Sprintf("source-%d", i)
+		acc1WriteGFact(t, store, work, key, "audit-"+key)
+	}
+	cfg, err := harness.SelfcheckConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.IndexEntryBound = 3
+	cfg.IndexLongestWindow = 1
+	role := harness.RoleSpec{ModuleID: "external-review", Kind: harness.HarnessKind}
+	obj, release, err := harness.NewModuleWithPorts(role, nil, nil,
+		harness.WithModuleConfig(cfg), harness.WithEventSource(&s1port.Source{Store: store}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	m := obj.(*harness.Module)
+	n, err := m.DrainSource(harness.SourceReadRequest{Work: work, Face: "G", Limit: 20})
+	if err != nil || n != 12 {
+		t.Fatalf("read committed S1 events: got %d, error %v", n, err)
+	}
+	p := m.Pipe()
+	retained := p.IndexLen("work:"+work, "work_state")
+	t.Logf("S1_events=%d active_policies=0 index_bound=%d window=%d retained=%d offered=%d", n, cfg.IndexEntryBound, cfg.IndexLongestWindow, retained, p.Stats.OfferedEvents)
+	if retained > cfg.IndexEntryBound {
+		t.Errorf("R16 expects the unreferenced bucket to observe the configured bound")
+	}
+}

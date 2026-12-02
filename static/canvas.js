@@ -6980,7 +6980,8 @@ const WORK_ID = window.__WORK_ID__;
   }
 
   // 初始加载
-  reloadCanvas();
+  let canvasStatusStarted = false;
+  const initialCanvas = reloadCanvas();
 
   // [迭代四 F2③] 模块导出（原 window.SetViewRoot/ReloadCanvas/GetCanvasState 语义）
   export { setViewRoot, reloadCanvas };
@@ -7006,6 +7007,10 @@ const WORK_ID = window.__WORK_ID__;
   const PULSE_MS = 3000;
   const _STAGE_CN = {
     started: "已提交", streaming: "生成中", tools: "调用工具",
+    assembling: "装配上下文", model_queued: "等待模型席位",
+    model_sending: "连接并发送模型请求", model_wait: "已发送，等待模型首帧",
+    model_streaming: "正在接收模型输出", tool_running: "执行工具",
+    external_queued: "等待外部执行体", external_running: "外部执行体在途",
     viewpoints: "三席分析", synthesize: "统合中", cards: "建卡",
     done: "完成", error: "出错",
   };
@@ -7112,6 +7117,7 @@ const WORK_ID = window.__WORK_ID__;
   let pulseApplied = 0;
 
   async function pollPulse() {
+    if (!canvasStatusStarted) return;
     try {
       window.__cvPulseN = (window.__cvPulseN || 0) + 1;
       window.__cvHidden = document.hidden;
@@ -7306,8 +7312,7 @@ const WORK_ID = window.__WORK_ID__;
   const actClose = document.getElementById("activityClose");
   if (actClose) actClose.addEventListener("click", () => setActivityOpen(false));
 
-  // 初始 + 轮询（页面隐藏时不跑）
-  pollPulse();
+  // 轮询（页面隐藏时不跑）
   setInterval(pollPulse, PULSE_MS);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) pollPulse(); });
 
@@ -7316,20 +7321,27 @@ const WORK_ID = window.__WORK_ID__;
   // [画布 5711 · P0 修] 增量帧改由**工作级**流带过来（见下面 subscribeWorkEvents）：
   // 原来那条独立 SSE 监听了**错的键**（card_id 位置传的是 work_id）⇒ 从来没触发过。
   let _unreadTimer = 0;
+  let unreadInFlight = false;
+  let unreadRefreshPending = false;
   function scheduleUnreadRefresh() {
     if (_unreadTimer) clearTimeout(_unreadTimer);
     _unreadTimer = setTimeout(() => { _unreadTimer = 0; refreshUnread(); }, 300);
   }
   async function refreshUnread() {
+    if (!canvasStatusStarted || document.hidden) return;
+    if (unreadInFlight) {
+      unreadRefreshPending = true;
+      return;
+    }
+    unreadInFlight = true;
     try {
       // 〔P25 · 2026-10-26 · 「页面的内容存进内存态」〕**scope=recent**：
       // 不扫旧档案（每张卡的整份会话文件）⇒ 首屏从实测 **4417ms** 降到毫秒级。
       // 为什么可以不要旧档案：通信线**只画 30 分钟内的信**（见 renderEdges），
       // 旧档案是历史遗留的消息机制（本就不在 30 分钟窗口内）；
       // 未读角标本来就只看 inbox（端点口径不变）⇒ 画面零变化。
-      const r = await fetch(`/api/works/${WORK_ID}/card-messages?limit=200&scope=recent`);
-      if (!r.ok) return;
-      const d = await r.json();
+      const d = await apiCall("GET", `/api/works/${WORK_ID}/card-messages?limit=200&scope=recent`,
+        undefined, { silent: true });
       // [画布 2026-10-19] 同一份响应顺手喂给第二层「通信线」——不再单独请求。
       // 通信线只画 30 分钟内的信（见 renderEdges），所以这里存全量、由渲染侧筛。
       state.data.cardMsgs = d.items || [];
@@ -7356,6 +7368,13 @@ const WORK_ID = window.__WORK_ID__;
       // 有新的卡间信 ⇒ 通信线要跟着出现/刷新（数据变了，几何也要重画）
       if (lastProjection) renderEdges(lastProjection, collectViewModel());
     } catch (e) { /* 展示层零阻断 */ }
+    finally {
+      unreadInFlight = false;
+      if (unreadRefreshPending) {
+        unreadRefreshPending = false;
+        scheduleUnreadRefresh();
+      }
+    }
   }
   // [画布 5711 · P0 修] **不再单独开一条"单卡 stream"**。
   //
@@ -7367,7 +7386,15 @@ const WORK_ID = window.__WORK_ID__;
   // ⇒ 现在：未读增量由**工作级**流（/events）带过来——后端落卡间信时额外广播
   //   一帧 card_message（card_tools.py），画布一条连接收全。
   setInterval(refreshUnread, 60000);
-  refreshUnread();
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshUnread(); });
+  initialCanvas.then(() => {
+    // 等首次画板提交后再开始后台读，失败的画板也保留运行状态和重试能力。
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      canvasStatusStarted = true;
+      pollPulse();
+      refreshUnread();
+    }));
+  });
 
   // ══════════════════════════════════════════════════════════════════════
   // [画布 5711] 工作级实时更新 —— "不用刷新才更新"

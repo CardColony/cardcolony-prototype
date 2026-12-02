@@ -379,6 +379,12 @@ _ANOMALY_LINE_END = r"(?=[ \t]*\r?$)"
 _ANOMALY_SUFFIX = re.compile(
     rf"[ \t]*{_CDATAEND}{_ANOMALY_LINE_END}", re.IGNORECASE | re.MULTILINE)
 _BOS_TOKEN = r"<[｜|]\s*begin[▁_\s]*of[▁_\s]*sentence\s*[｜|]>"
+_OC_RESULT = r"^[ \t]*\[\[TOOL_RESULT\]\][ \t]*(?=\{)"
+_OC_META = r'^[ \t]*@@META@@[ \t]*\{[ \t]*"tool"[ \t]*:[^\r\n]*'
+_OC_RESULT_DECODER = json.JSONDecoder(strict=False)
+_OC_RESULT_TAIL = re.compile(
+    rf"(?:[ \t]*(?:\r?\n)[ \t]*</{_DSML}\s*(?:parameter|invoke|calls)\s*>"
+    r"[ \t]*(?=\r?(?:\n|\Z)))+", re.IGNORECASE)
 _CONTEXT_REGION = re.compile(
     rf"(?P<reference>{_REFERENCE})"
     rf"|(?P<inline>{_INLINE_REFERENCE})"
@@ -392,7 +398,9 @@ _CONTEXT_REGION = re.compile(
     rf"|(?P<quoted_tool_tag>{_QUOTED_TOOL_OPEN})"
     rf"|(?P<anomaly_open>^[ \t]*(?P<anomaly_start>(?:{_CDATAEND}[ \t]*)?{_ANOMALY_OPEN}))"
     rf"|(?P<anomaly_cdata>^[ \t]*(?P<cdata_start>{_CDATAEND}){_ANOMALY_LINE_END})"
-    rf"|(?P<anomaly_bos>{_BOS_TOKEN})",
+    rf"|(?P<anomaly_bos>{_BOS_TOKEN})"
+    rf"|(?P<oc_result>{_OC_RESULT})"
+    rf"|(?P<oc_meta>{_OC_META})",
     re.IGNORECASE | re.DOTALL | re.MULTILINE)
 _XML_EDGES = {
     tag: re.compile(
@@ -494,6 +502,17 @@ def _context_regions(content: str, *, scan_anomalies: bool = True):
                     break
             else:
                 end = len(content)
+        elif kind == "oc_result":
+            # 049 的结果串在 JSON 字符串里混入了物理换行；按闭合的整个对象
+            # 定界。残缺对象只遮蔽起始行，后续普通说明仍可留在视图里。
+            try:
+                _, end = _OC_RESULT_DECODER.raw_decode(content, end)
+            except (ValueError, RecursionError):
+                line_end = content.find("\n", end)
+                end = len(content) if line_end < 0 else line_end
+            else:
+                if tail := _OC_RESULT_TAIL.match(content, end):
+                    end = tail.end()
         elif kind == "reportshell":
             # <function_calls> 非 JSON 内容：报告文字或结果字段的混合壳——
             # 方案判据「只有报告内容或结果字段时按结果壳处理」。壳内文字作
@@ -579,7 +598,7 @@ def detect_pseudo_receipt(content: str, *, include_sys_lines: bool = True) -> in
     for start, end, kind, _ in _context_regions(content):
         if include_sys_lines:
             n += len(_Q_SYS_LINE.findall(content, cursor, start))
-        n += kind in {"result", "report", "reportshell"}
+        n += kind in {"result", "report", "reportshell", "oc_result"}
         cursor = end
     if include_sys_lines:
         n += len(_Q_SYS_LINE.findall(content, cursor))
@@ -623,7 +642,7 @@ def _scan_call_text(content: str) -> tuple[
         pieces.extend((content[cursor:start], mask * (end - start)))
         if kind in _COMPAT_ORIGINS:
             xml_calls.append((start, end, kind, payload))
-        elif kind == "anomaly":
+        elif kind in ("anomaly", "oc_meta"):
             anomaly_spans.append((start, end))
         cursor = end
     pieces.append(content[cursor:])
@@ -838,6 +857,23 @@ def quarantine_view(content: str, *, has_dispatch: bool = False,
     else:
         note = _MIXED_ANOMALY_NOTE if has_dispatch else ANOMALY_NOTE
     return f"{residue}\n\n{note}" if residue else note
+
+
+def strip_open_code_artifacts(content: str) -> str:
+    """补净化旧的助手投影，引用区域和未命中的正文原样返回。"""
+    if "@@META@@" not in content and "[[TOOL_RESULT]]" not in content.upper():
+        return content
+    parts = []
+    cursor = 0
+    for start, end, kind, _ in _context_regions(content):
+        if kind in ("oc_result", "oc_meta"):
+            parts.append(content[cursor:start])
+            cursor = end
+    if not parts:
+        return content
+    parts.append(content[cursor:])
+    residue = "".join(parts).strip()
+    return residue or ANOMALY_NOTE
 
 
 def extract_text_tool_calls(

@@ -37,6 +37,7 @@ from ..llm.transport import send_stream
 from ..hop_budget import HopBudgetExhausted, HopBudgetUnverified
 from ..llm.types import SerializeTimingChunk
 from ..llm.types import GenerateOptions, StreamChunk
+from .dialects import OPENCODE_VENDORS
 from .serialize import RequestDefaults, serialize_request
 from .sse import parse_sse
 from .translate import translate
@@ -243,14 +244,26 @@ class OpenAICompatAdapter(LlmAdapter):
         status = response.status_code
         message = f"API error (HTTP {status})"
         provider_error: Optional[dict[str, Any]] = None
+        raw = ""
         try:
             await response.aread()
-            parsed = json.loads(response.content.decode("utf-8", "replace"))
-            provider_error = parsed.get("error")
-            if isinstance(provider_error, dict) and provider_error.get("message"):
-                message = provider_error["message"]
+            raw = response.content.decode("utf-8", "replace")
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                detail = parsed.get("error", parsed)
+                if isinstance(detail, str):
+                    detail = {"message": detail}
+                if isinstance(detail, dict):
+                    provider_error = detail
+                    if detail.get("message"):
+                        message = str(detail["message"])
         except Exception:  # noqa: BLE001 只吞错误体解析：状态码仍能识别失败
             pass
+        if (status == 429 and connection.vendor in OPENCODE_VENDORS
+                and is_quota_exceeded_error(raw)):
+            # 部分套餐拒绝把用量限制写在标准 error.message 之外。
+            provider_error = {"message": "OpenCode usage limit reached"}
+            message = "OpenCode 账号用量已达上限"
         delay = provider_retry_after_ms(response.headers.get("retry-after"))
         request_id = response.headers.get("x-request-id") or response.headers.get("x-deepseek-request-id")
         return LlmError(

@@ -13,6 +13,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from src.api import card_tools, context_regions
 from src.storage import card_store, shadow_store, work_store
 
@@ -57,7 +60,71 @@ async def test_edit_note_replaces_one_spot(sandbox):
         wid, bid, {"old_string": "第二行", "new_string": "第二行（改）"}, cards)
     assert out.get("ok"), out
     assert out["at_line"] == 2
+    assert out["block"] == "私有影子笔记"
+    assert (out["before"], out["after"]) == ("第二行", "第二行（改）")
+    assert "第一行" not in str(out)
     assert await shadow_store.read_note(wid, bid) == "第一行\n第二行（改）\n第三行"
+
+
+async def test_harness_note_reminder_waits_for_natural_turn(sandbox, monkeypatch):
+    """真实写入触发与存量首轮栓在同一事项，清理后可以重新触发。"""
+    from src.api import model_service, routes
+    from src.infra import intervention_runner, intervention_store, policy_runner, policy_set
+    from src.storage import card_db, event_log
+
+    wid, aid, bid = await _pair()
+    requests = []
+
+    async def model(**kwargs):
+        requests.append(kwargs)
+        return {"content": "收到。", "tool_calls": []}, "stub"
+
+    monkeypatch.setattr(model_service, "call_main", model)
+    config = Path(__file__).resolve().parents[1] / "config" / "harness_policies.json"
+    rule = next(r for r in json.loads(config.read_text(encoding="utf-8"))["policies"]
+                if r["id"] == policy_runner.SHADOW_NOTE_POLICY)
+    policies = policy_set.PolicySet(parent_provider=lambda *_: "")
+    assert policies.load([rule]) == []
+    monkeypatch.setattr(policy_set, "dispatcher", lambda: policies)
+    monkeypatch.delenv("ECO_POLICY_OFF", raising=False)
+    monkeypatch.setenv("CONTEXT_STABLE_CARD_PREFIX", "1")
+    store = intervention_store.store()
+    mark = "〔Harness 提醒｜本卡私有影子笔记待整理〕"
+
+    await shadow_store.write_note(wid, bid, "字" * 19999)
+    assert store.open_matters(wid) == []
+    await shadow_store.write_note(wid, bid, "字" * 20000)
+    old = store.open_matters(wid)[0]["matter_id"]
+    await shadow_store.write_note(wid, bid, "字" * 20001)
+    assert len(store.open_matters(wid)) == len(store.matter_actions(wid, old)) == 1
+    await intervention_runner.resume(wid)
+    assert requests == []
+    assert [r["data"] for r in event_log.timeline(wid, bid)
+            if r["type"] == "shadow_note_length"] == [
+                {"new_len": 19999}, {"new_len": 20000}, {"new_len": 20001}]
+
+    async def chat(card, expected):
+        before = len(requests)
+        await routes._run_message(wid, card, "继续当前任务", source_kind="human")
+        assert len(requests) == before + 1
+        content = "\n".join(m["content"] for m in requests[-1]["turn_tail"])
+        assert content.count(mark) == bool(expected)
+        if expected:
+            assert f"{expected} 字符" in content
+
+    await chat(bid, 20001)
+    await chat(bid, 0)
+    await shadow_store.write_note(wid, bid, "已整理")
+    assert store.get_matter(wid, old)["state"] == "resolved"
+    await shadow_store.write_note(wid, bid, "新" * 20000)
+    await shadow_store.write_note(wid, bid, "提醒领取前已整理")
+    await chat(bid, 0)
+
+    # 模拟上线前就已存在的笔记，没有写入事件。
+    card_db.write_sync(wid, lambda conn: conn.execute(
+        "UPDATE shadows SET note=? WHERE owner_card_id=?", ("存量" * 11000, aid)))
+    await chat(aid, 22000)
+    await chat(aid, 0)
 
 
 async def test_edit_note_not_found_refuses(sandbox):

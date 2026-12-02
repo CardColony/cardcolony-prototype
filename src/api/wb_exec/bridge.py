@@ -33,9 +33,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
+from uuid import uuid4
 
 from . import acp_client, picker as picker_mod
-from . import switch
+from . import activity, switch
 from .acp_client import (AcpClient, AcpNotification, CATEGORY_QUOTA,
                          WbAcpError, WbExecutorUnavailable, WbModelUnavailable)
 from .config import Candidate, WbExecConfig, load as load_config
@@ -80,6 +81,7 @@ class _Exec:
     _tool_seen: dict[str, str] = field(default_factory=dict)
     #: 每个工具调用**自己的**步号（一条工具会连发多条 update ⇒ 不能用当前步）。
     _tool_step: dict[str, int] = field(default_factory=dict)
+    activity: activity.ToolActivity = field(default_factory=activity.ToolActivity)
 
 
 # ===================================================================== 判定
@@ -1135,22 +1137,42 @@ async def _run_cc(state: Any, cfg: WbExecConfig, ex: "_Exec",
     sem = registry.cc_sem(current.executor)
     task_text = await _build_task_text(state, cfg, ex, cwd)
     ex.executor_id, ex.model = current.executor, current.model
+    invocation = f"cli:{uuid4().hex}"
 
     def _on_event(kind: str, payload: dict) -> None:
         """**边跑边映射**成我们已有的事件（前端零改动）。"""
+        source = current.executor
+        sid = payload.get("session_id") or invocation
+        call_id = payload.get("id") or ""
+        name = str(payload.get("name") or "")
+        ts = payload.get("timestamp")
+        if kind in ("tool_call", "tool_running", "tool_result"):
+            ex.activity.call(source, sid, call_id, name)
+        if kind == "tool_running":
+            ex.activity.record(state, source, sid, call_id, "last_tool", ts,
+                               evidence="tool_running")
         if kind == "tool_call":
             ex.tool_calls += 1
             _emit(state, "tool_call", {
-                "tool": str(payload.get("name") or ""), "target": "",
+                "tool": name, "target": "", "tool_call_id": call_id,
                 "arguments": payload.get("input") or {}, "round": state.rounds,
             })
         elif kind == "tool_result":
-            ex.tool_ok += 1
+            ok = payload.get("status") == "completed" and not payload.get("is_error")
+            edit = None
+            if ok:
+                ex.tool_ok += 1
+                ex.activity.record(state, source, sid, call_id, "last_tool", ts,
+                                   evidence="tool_completed")
+                edit = ex.activity.record(state, source, sid, call_id, "last_file_edit", ts,
+                                          paths=activity.cc_paths(name, payload),
+                                          evidence="tool_change_receipt")
             _emit(state, "tool_result", {
-                "tool": str(payload.get("name") or ""), "ok": True,
+                "tool": name, "ok": ok, "tool_call_id": call_id,
                 "status": str(payload.get("status") or "completed"),
                 "summary": str(payload.get("output") or ""),
                 "round": state.rounds,
+                **({"file_change": edit} if edit else {}),
             })
         elif kind == "thinking":
             _emit(state, "reasoning_chunk", {
@@ -1248,23 +1270,46 @@ async def _run_devin(state: Any, cfg: WbExecConfig, ex: "_Exec",
     live: dict = {"tools": 0, "text": "", "texts": []}
 
     def _on_event(kind: str, payload: dict) -> None:
+        source = current.executor
+        sid = payload.get("session_id") or ""
+        call_id = payload.get("id") or payload.get("trace_id") or ""
         if kind == "tool_call":
             live["tools"] += 1
             ex.tool_calls += 1
+            ex.activity.call(source, sid, call_id, payload.get("name") or "",
+                             payload.get("input"), payload.get("timestamp"))
+            if payload.get("trace_id"):
+                ex.activity.record(state, source, sid, call_id, "last_tool",
+                                   payload.get("timestamp"), evidence="process_tool_trace")
             _emit(state, "tool_call", {
                 "tool": str(payload.get("name") or ""), "target": "",
                 "arguments": payload.get("input") or {}, "round": state.rounds,
+                "tool_call_id": str(payload.get("id") or ""),
                 # ★ `live="log"` ⇒ 这条是**日志尾随**来的（只有工具名，
                 #   参数/结果等收工的 ATIF）⇒ 卡面上标出来，不假装有明细。
                 "live": str(payload.get("live") or ""),
             })
         elif kind == "tool_result":
-            ex.tool_ok += 1
+            ok = payload.get("ok") is not False
+            if ok:
+                ex.tool_ok += 1
+            known = ex.activity.call(source, sid, call_id)
+            edit = None
+            if known:
+                ex.activity.record(state, source, sid, call_id, "last_tool", known["time"],
+                                   observed_at=known["received_at"], evidence="paired_tool_result")
+                if ok:
+                    edit = ex.activity.record(
+                        state, source, sid, call_id, "last_file_edit", payload.get("timestamp"),
+                        paths=activity.devin_paths(known["tool"], known["input"],
+                                                   str(payload.get("summary") or "")),
+                        evidence="devin_file_result")
             _emit(state, "tool_result", {
-                "tool": str(payload.get("name") or ""), "ok": True,
-                "status": "completed",
+                "tool": known["tool"] if known else str(payload.get("name") or ""),
+                "tool_call_id": call_id, "ok": ok, "status": "completed" if ok else "error",
                 "summary": str(payload.get("summary") or ""),
                 "round": state.rounds,
+                **({"file_change": edit} if edit else {}),
             })
         elif kind == "thinking":
             _emit(state, "reasoning_chunk", {
@@ -1288,8 +1333,22 @@ async def _run_devin(state: Any, cfg: WbExecConfig, ex: "_Exec",
                                on_event=_on_event)
     # ★ **ATIF 兜底**：只有实时流没出事件时（老路径/没落库）才用它补
     #   ⇒ **不重复**发同一批工具调用。
+    atif = res.get("atif") or {}
+    archive_sid = str(res.get("session_id") or atif.get("session_id") or "")
+    for record in atif.get("tools") or []:
+        call_id = record.get("id") or ""
+        tool = record.get("name") or ""
+        if record.get("status") == "completed":
+            ex.activity.call(current.executor, archive_sid, call_id, tool)
+            ex.activity.record(state, current.executor, archive_sid, call_id, "last_tool",
+                               record.get("timestamp"), historical=True, evidence="atif_tool_result")
+            ex.activity.record(state, current.executor, archive_sid, call_id, "last_file_edit",
+                               record.get("result_timestamp"), historical=True,
+                               paths=activity.devin_paths(tool, record.get("input"),
+                                                          str(record.get("output") or "")),
+                               evidence="atif_file_result")
     if not live["tools"]:
-        _tools = (res.get("atif") or {}).get("tools") or []
+        _tools = atif.get("tools") or []
         for t in _tools:
             st = str(t.get("status") or "").lower()
             ok = st in ("completed", "success", "ok", "done", "")
@@ -1398,24 +1457,43 @@ def _emit_oc_part(state: Any, ex: "_Exec", pt: dict) -> None:
               {"content": str(pt.get("text") or ""), "round": state.rounds})
     elif t == "tool":
         stt = pt.get("state") or {}
+        if not isinstance(stt, dict):
+            return
         status = str(stt.get("status") or "")
+        tool = str(pt.get("tool") or "")
+        call_id = str(pt.get("callID") or pt.get("id") or "")
+        clocks = stt["time"] if isinstance(stt.get("time"), dict) else {}
+        sid = ex.session_id
+        source = ex.executor_id
+        ex.activity.call(source, sid, call_id, tool)
         if status == "running":
             ex.tool_calls += 1
+            ex.activity.record(state, source, sid, call_id, "last_tool", clocks.get("start"),
+                               evidence="tool_running")
             _emit(state, "tool_call", {
-                "tool": str(pt.get("tool") or ""),
+                "tool": tool, "tool_call_id": call_id,
                 "arguments": stt.get("input") or {},
                 "round": state.rounds,
             })
         elif status in ("completed", "error"):
+            edit = None
+            if status == "completed" or clocks.get("start"):
+                ex.activity.record(state, source, sid, call_id, "last_tool", clocks.get("start"),
+                                   evidence="tool_terminal")
+            if status == "completed":
+                edit = ex.activity.record(state, source, sid, call_id, "last_file_edit", clocks.get("end"),
+                                          paths=activity.opencode_paths(tool, stt),
+                                          evidence="tool_change_receipt")
             out = stt.get("output")
             if out is None:
                 out = stt.get("error")
             _emit(state, "tool_result", {
-                "tool": str(pt.get("tool") or ""),
+                "tool": tool, "tool_call_id": call_id,
                 "ok": status == "completed",
                 "status": status,
                 "summary": str(out or ""),
                 "round": state.rounds,
+                **({"file_change": edit} if edit else {}),
             })
 
 
@@ -1485,6 +1563,10 @@ async def _run_opencode(state: Any, cfg: WbExecConfig, ex: "_Exec",
                     if etype == "message.part.updated":
                         pt = props.get("part") or {}
                         if isinstance(pt, dict):
+                            # /event 是全局流，part 的会话 ID 可能只在内层。
+                            part_sid = str(pt.get("sessionID") or esid)
+                            if part_sid != sid:
+                                continue
                             _emit_oc_part(state, ex, pt)
                     elif etype == "message.part.delta":
                         if str(props.get("field") or "") == "text":
@@ -1764,6 +1846,10 @@ def _emit(state: Any, ev_type: str, data: dict[str, Any]) -> None:
                                     text, extra or None)
             return
         event_stream.emit(state.work_id, state.card_id, ev_type, data)
+        if ev_type in ("wb_exec_start", "wb_exec_model", "tool_call"):
+            from .. import progress
+            phase = "external_queued" if ev_type == "wb_exec_start" else "external_running"
+            progress.update_phase(state.work_id, state.card_id, phase)
     except Exception as exc:  # noqa: BLE001 展示层零阻断
         logger.warning("[wb_exec] 事件 %s 落盘失败（不阻断）: %s", ev_type, exc)
 
@@ -1819,6 +1905,12 @@ def _on_notification(ex: _Exec, note: AcpNotification) -> None:
         title = str(upd.get("title") or upd.get("kind") or "tool")
         raw = upd.get("rawInput")
         args = raw if isinstance(raw, dict) else {}
+        if sess and sess == ex.session_id:
+            ex.activity.call(ex.executor_id, sess, call_id, title,
+                             at=upd.get("timestamp"))
+            if upd.get("status") == "in_progress":
+                ex.activity.record(state, ex.executor_id, sess, call_id, "last_tool",
+                                   upd.get("timestamp"), evidence="tool_in_progress")
         ex.tool_calls += 1
         # [step] = **第几个工具调用**（WorkBuddy 的内部步）。
         #   实测：一次工具调用会连发**多条** ``tool_call_update``（流式输出），
@@ -1838,6 +1930,16 @@ def _on_notification(ex: _Exec, note: AcpNotification) -> None:
         upd = note.params.get("update") or {}
         call_id = str(upd.get("toolCallId") or "")
         status = str(upd.get("status") or "")
+        edit = None
+        known = ex.activity.call(ex.executor_id, sess, call_id) if sess == ex.session_id else None
+        if known:
+            if status in ("in_progress", "completed"):
+                ex.activity.record(state, ex.executor_id, sess, call_id, "last_tool",
+                                   upd.get("timestamp"), evidence=f"tool_{status}")
+            if status == "completed":
+                edit = ex.activity.record(state, ex.executor_id, sess, call_id, "last_file_edit",
+                                          upd.get("timestamp"), paths=activity.acp_paths(upd),
+                                          evidence="acp_change_receipt")
         ok = status not in ("failed", "error")
         if ok:
             ex.tool_ok += 1
@@ -1848,6 +1950,7 @@ def _on_notification(ex: _Exec, note: AcpNotification) -> None:
             "tool_call_id": call_id, "round": state.rounds,
             "step": ex._tool_step.get(call_id, ex.step),
             "summary": text,
+            **({"file_change": edit} if edit else {}),
         })
         ex.watchdog.note_tool_finished(call_id)
         return
@@ -2124,7 +2227,7 @@ async def _finish_deploy_card(state: Any, ex: _Exec, final_text: str,
       · ``cardwrite:<块>`` 判据（PM）：正文作草稿写到对象卡的草稿列
         （走现成的 ``_h_edit_requirements``，差事作用域放行对象卡）。
 
-    之后 ``sweep_deployments`` 惰性判完持久关账，差事卡置
+    交付事件按对应差事持久关账，差事卡置
     ``state=completed``——差事卡是一次性场，办完即完工。
     """
     from .. import card_tools
@@ -2191,7 +2294,6 @@ async def _finish_deploy_card(state: Any, ex: _Exec, final_text: str,
         # 交付物（机械闸审计 2026-11-06，与 card_tools 兜底同口径）。
         await _receipt(final_text)
         logger.info("[wb_exec] QA 结论已回派遣方 %s card=%s", delegator, cid)
-    await _fs.sweep_deployments(wid)
     await card_store.update_card(wid, cid, {"state": "completed"},
                                  "差事卡完工（执行体交付）")
 

@@ -328,6 +328,8 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
   }
 
   let currentCard = null;     // 完整 card 数据 {meta, body}
+  const recentCardMeta = new Map();
+  const MAX_RECENT_CARD_META = 24;
   /* [版本兼容 2026-11-20 返工] 卡面 body 的**键集**（与后端 card_store.CARD_BODY_KEYS
      同值）。窄投影读口在**老后端**上没有 body_keys 字段 ⇒ 用这份兜底，
      保证「第三块在不在」的判据不受后端版本影响（起草按钮文案不错）。 */
@@ -533,24 +535,44 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
     const cached = (() => {
       try { return EventFlow.isLoaded(WORK_ID, sKey); } catch (e) { return false; }
     })();
+    const metaKey = JSON.stringify([WORK_ID, cardId]);
+    const remembered = cached ? recentCardMeta.get(metaKey) : null;
+    const warmCard = remembered
+      ? { meta: { ...remembered.meta }, body: null, bodyKeys: remembered.bodyKeys }
+      : null;
+    if (warmCard) {
+      currentCard = warmCard;
+      inputBar?.refresh();
+      try { renderAutoToggle(); } catch (e) { /* 零阻断 */ }
+      renderChatCrumb(cardId);
+    }
     // 两条并行开跑（后面统一按 stale() 收敛）。
     const metaP = API.getCardMeta(WORK_ID, cardId, { signal: ctrl.signal, silent: true });
     const tlP = cached
       ? Promise.resolve(null)                      // 热切回：零网络、零装配
       : EventFlow.replayTrace(WORK_ID, sKey, { signal: ctrl.signal })
           .catch(() => ({ ok: false, hasSnapshot: false }));
+    let metaConfirmed = false;
     try {
       const card = await metaP;
       if (stale()) return;
       if (!card?.meta || card.meta.card_id !== cardId) throw new Error("卡片资料缺失");
+      metaConfirmed = true;
       /* [窄投影 2026-11-20] 首屏只拿 meta。正文（body）**不在**这里读——
          右栏展开时才补（ensureCardFull）。body_keys 给出「第三块在不在」
          的判据 ⇒ 起草按钮的文案语义与改前逐字一致。 */
-      currentCard = {
-        meta: (card && card.meta) || {},
+      const nextCard = {
+        meta: card.meta,
         body: null,
-        bodyKeys: (card && card.body_keys) || [],
+        bodyKeys: card.body_keys || [],
       };
+      // 输入已经开放时，用户操作或右栏回取可能先到。保留已经接管当前卡的响应。
+      if (!warmCard || currentCard === warmCard) currentCard = nextCard;
+      recentCardMeta.delete(metaKey);
+      recentCardMeta.set(metaKey, { meta: { ...currentCard.meta }, bodyKeys: currentCard.bodyKeys || [] });
+      if (recentCardMeta.size > MAX_RECENT_CARD_META) {
+        recentCardMeta.delete(recentCardMeta.keys().next().value);
+      }
       /* [切卡跟手 2026-10-21] 模型徽标（顶栏那颗）原来绑的是**页面加载时**的卡号
          （window.__CARD_ID__），切卡不刷新 ⇒ 在卡 A 切了 k3，切到卡 B 还显示 k3，
          而且在卡 B 上再切会写进卡 A。这里把「当前卡变了」广播出去，徽标换行重读。 */
@@ -635,6 +657,8 @@ let _draftBoardSeq = 0;      // 新卡画板键序号（连开两张不复用画
     } catch (e) {
       if (!stale()) {
         ctrl.abort();
+        recentCardMeta.delete(metaKey);
+        if (!metaConfirmed) currentCard = null;
         showOpenError("卡片资料暂未取到。", () => open(cardId, switchWid), cached);
         subscribeWorkEvents();
         if (inputBar) inputBar.refresh();

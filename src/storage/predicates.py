@@ -147,6 +147,10 @@ def context_content(block: dict[str, Any]) -> str:
     历史投影、缓存板物化、凝练送检**共用同一口径**——隔离块原文只在
     会话/事件/界面档案面可查（quarantine 标记者 raw 不投影）。
     """
-    if block.get("quarantine"):
-        return str(block.get("ctx_content") or "")
-    return str(block.get("content") or "")
+    content = str(block.get("ctx_content" if block.get("quarantine") else "content") or "")
+    if (block.get("actor") == "assistant" or block.get("role") == "assistant") and (
+            "@@META@@" in content or "[[" in content):
+        from ..api.text_tool_rescue import strip_open_code_artifacts
+
+        return strip_open_code_artifacts(content)
+    return content

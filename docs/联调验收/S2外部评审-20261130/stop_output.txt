@@ -1,0 +1,7 @@
+=== RUN   TestExternalS2StopSignalReachesRunDriver
+    external_review_s2_stop_test.go:40: stop=stop_applied S2_token_closed=true run_driver_nil=true scope=s
+    external_review_s2_stop_test.go:41: same running session never received the S2 stop on its production driver permit
+--- FAIL: TestExternalS2StopSignalReachesRunDriver (0.09s)
+FAIL
+FAIL	cardcolony/cmd/cardcolony	0.444s
+FAIL

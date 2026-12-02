@@ -1,0 +1,7 @@
+=== RUN   TestExternalReviewS2InboxOwnership
+    z_s2_external_store_test.go:47: same owner inbox_owner=card_rundrive_probe target_session=review-session-a status=accepted code= err=<nil>
+    z_s2_external_store_test.go:50: different owner inbox_owner=card_rundrive_probe target_session=review-session-b status= code= err=executionbase: inbox.append: journal_rejected map[s1_code:session_agent_mismatch s1_detail:session_agent_mismatch: write.validate: agent_id card_rundrive_probe contradicts the session anchor's owner review-agent-b sink_code:session_agent_mismatch]
+    z_s2_external_store_test.go:56: owner-selected inbox_owner=review-agent-b target_session=review-session-b status=accepted code= err=<nil>
+--- PASS: TestExternalReviewS2InboxOwnership (0.92s)
+PASS
+ok  	cardcolony/cmd/cardcolony	1.277s

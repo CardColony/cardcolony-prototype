@@ -396,6 +396,12 @@ const BOARD_CFG = Object.assign(
           (d.items && d.items.length) ? JSON.stringify(d.items, null, 1) : null,
           srCls);
       }
+      case "goal_wait_dispatch":
+        return null; // 目标派工由宿主记录，用于按版本核对等待。
+      case "goal_wait_child_stalled":
+        return makeRow(t, (d.task_outcome === "failed" ? "派工失败" : "派工停滞")
+          + fld("子卡", d.from) + fld("派工", d.dispatch_task_id),
+          null, d.reason ? esc(d.reason) : null, "warn");
       // [按回执交付] 绑定动作回合收口核对未满足——「没有执行却显示完成」
       // 的系统对账行。
       case "action_not_executed":

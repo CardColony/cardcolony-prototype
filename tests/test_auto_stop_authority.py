@@ -114,8 +114,8 @@ async def test_drive_runs_when_auto_mode_on(work, spawned):
 
 
 @pytest.mark.asyncio
-async def test_stop_auto_pauses_goal_authoritatively(work, spawned):
-    """S3：`stop_auto` 之后**权威 fold** 里 phase 必须是 paused。"""
+async def test_stop_auto_disables_followups_with_active_goal(work, spawned):
+    """S3：模式开关关闭后，即使目标还在进行也不会续轮。"""
     from src.api import control
     from src.goal.service import get_service
 
@@ -123,9 +123,8 @@ async def test_stop_auto_pauses_goal_authoritatively(work, spawned):
     await control.stop_auto(wid, cid)
 
     view = await get_service().get(wid, cid)
-    assert view is not None
-    assert view.phase == "paused", f"权威状态仍是 {view.phase!r}——停止没落到事件日志"
-    assert view.activation == "disarmed", f"activation 仍是 {view.activation!r}"
+    assert view == goal
+    assert card_store._meta_of(wid, cid)["auto_mode"] == 0
 
     # 停住之后再 drive 也不该续轮
     await driver_drive(wid, cid)

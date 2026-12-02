@@ -1,0 +1,9 @@
+=== RUN   TestExternalS2UnknownOldHolderBlocksNewLease
+    external_review_s2_restart_lease_test.go:33: old_holder=rt-old cleanup_refusal=reap_holder_unknown fresh_lease=lease_acquired returned_hold=true
+    external_review_s2_restart_lease_test.go:37: committed=lease_acquired
+    external_review_s2_restart_lease_test.go:37: committed=lease_acquired
+    external_review_s2_restart_lease_test.go:40: fresh instance received a new lease while the earlier owner had no terminal fact
+--- FAIL: TestExternalS2UnknownOldHolderBlocksNewLease (0.12s)
+FAIL
+FAIL	cardcolony/test/executionbase	1.566s
+FAIL

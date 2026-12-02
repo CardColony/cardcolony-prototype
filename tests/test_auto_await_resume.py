@@ -299,15 +299,16 @@ async def test_d2_user_stop_prevents_revive(typed_registry, work, no_kick):
 
 
 async def test_d3_user_stop_clears_flag_on_active_card_too(typed_registry, work, no_kick):
-    """判据 d 第三半：**active** 卡按停时，既置 paused 也清位（常规路径同样到位）。"""
+    """判据 d 第三半：**active** 卡按停时，关自动执行并清位（常规路径同样到位）。"""
     wid, p = await _mk_auto(work, goal="父目标")      # active、有未终止子卡
     c = await _mk(wid, "子卡", p, goal="子目标")
     r = await control.stop_auto(wid, p)
-    # ③ 级联是**既有**语义（子树内 active 的 auto 子卡一并 paused），非本任务新增
+    # ③ 级联是**既有**语义（子树内自动卡一并关闭自动模式），非本任务新增
     assert set(r["paused"]) == {p, c}
     assert set(r) == {"paused", "lock_released"}      # 返回键逐字不变
     assert _await_flag(wid, p) == 0
-    assert card_store._meta_of(wid, p)["goal_state"] == "paused"
+    assert card_store._meta_of(wid, p)["auto_mode"] == 0
+    assert card_store._meta_of(wid, p)["goal_state"] == "active"
 
 
 async def test_d4_user_stop_cascades_to_child(typed_registry, work, no_kick):
@@ -318,7 +319,8 @@ async def test_d4_user_stop_cascades_to_child(typed_registry, work, no_kick):
     assert _await_flag(wid, c) == 1
 
     await control.stop_auto(wid, p)
-    assert card_store._meta_of(wid, c)["goal_state"] == "paused"
+    assert card_store._meta_of(wid, c)["auto_mode"] == 0
+    assert card_store._meta_of(wid, c)["goal_state"] == "active"
     assert _await_flag(wid, c) == 0, "级联的子卡也要清等待意图（按停递归权威）"
 
 

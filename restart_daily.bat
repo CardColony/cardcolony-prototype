@@ -1,7 +1,7 @@
 @echo off
 rem [scheduled task 2026-11-04] "CardColony daily restart 5700" runs at 07:00.
 rem [multi-process topology 2026-11-07] restarts the whole cluster:
-rem   kill watchdog -> .manual_stop -> kill group -> launch services independently -> watchdog.
+rem   kill watchdog -> .manual_stop -> kill group -> launch services independently.
 rem No pause, all minimized, output -> logs\service_restart.log.
 rem NOTE: keep this file pure ASCII - chcp races make non-ASCII lines flaky.
 cd /d "%~dp0"
@@ -94,8 +94,7 @@ if %OK%==1 (
     echo [%date% %time%] restart FAILED: no .server.pid or 5700 not listening >> %LOG%
 )
 
-rem ---- 4) watchdog back up + clear flag ----
-start "CardColony-watchdog" /min cmd /c "set ECO_STDOUT_LOG=logs\watchdog_stdout.log&& python watchdog.py >> logs\watchdog_boot.log 2>&1"
+rem ---- 4) clear manual-stop flag ----
 del logs\.manual_stop >nul 2>&1
-echo [%date% %time%] watchdog restarted, flag cleared >> %LOG%
+echo [%date% %time%] manual-stop flag cleared >> %LOG%
 endlocal

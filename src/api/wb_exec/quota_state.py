@@ -169,13 +169,17 @@ def merge_uncovered(exhausted: dict[str, Any],
     out: dict[str, Any] = dict(exhausted or {})
     keys = {str(k) for k in (covered or set())}
     for k, v in exhausted_map().items():
-        if k not in keys:
+        # ★ 人工让路标记（manual=True）**永远保留**，哪怕本轮探到了这个模型。
+        #   本轮探测结果裁决的是"额度类"自动标记；人工基于配置陈旧/促销到期
+        #   压的让路不代表额度状态，巡检无权替它做"已恢复"的结论。
+        if k not in keys or (isinstance(v, dict) and v.get("manual")):
             out.setdefault(k, v)
     return out
 
 
 def mark_exhausted(executor_id: str, model: str, reason: str,
-                   expires_at: str | None = None) -> str:
+                   expires_at: str | None = None,
+                   manual: bool = False) -> str:
     """**登记一条"额度耗尽"并落盘**（2026-11-04 加）。
 
     ★ **为什么要落盘**：``registry.mark_exhausted`` 原来只记**进程内存**
@@ -196,6 +200,11 @@ def mark_exhausted(executor_id: str, model: str, reason: str,
                              "kind": "free_tier_limit"}
     if expires_at:
         entry["expires_at"] = str(expires_at)
+    # ★ manual=True ⇒ 人工让路标记：巡检整表重写时**必须保留**，
+    #   即便本轮真调探到了这个模型（例：促销到期但配置缓存陈旧，
+    #   自动按旧配置当免费会误扣费 ⇒ 人工压一条让路，不能被巡检冲掉）。
+    if manual:
+        entry["manual"] = True
     current[key] = entry
     path = Path(STATE_PATH)
     extra: dict[str, Any] = {}

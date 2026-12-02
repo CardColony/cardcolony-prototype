@@ -1762,6 +1762,7 @@ async def update_card(
     # 单块超过 2000 字截断——事件是观测面，全文在 card_revisions 里。
     try:
         from ..infra import event_hub
+        edited = False
         for _b, _old_val in _old_body.items():
             _new_val = _new_body.get(_b, "")
             if _old_val == _new_val:
@@ -1777,6 +1778,7 @@ async def update_card(
                 extra={"old_len": len(_old_val),
                        "new_len": len(_new_val)},
             )
+            edited = True
         # [2026-10-26 · 记录补全] **meta 字段变更也要记**。改前只记正文三块，
         # 改名（title）/改父（parent）/改状态（state/goal_state）/改连线
         # （link_cards、unlink 都是 update_card(links/relations)）/开关（auto_mode）
@@ -1803,6 +1805,7 @@ async def update_card(
                 extra={"old_len": len(str(_old_m or "")),
                        "new_len": len(str(_new_m or ""))},
             )
+            edited = True
             # [差事底座 2026-11-01] goal_state→complete 是「子卡完工」的卡面
             # 事实，发专用事件 card_goal_completed——msg_report 无 kind（汇报
             # 无种类），card_block_edited 的 new 在 payload 不进条件面。
@@ -1814,6 +1817,11 @@ async def update_card(
                     extra={"goal": str(
                         updates.get("goal") or cur_meta.get("goal") or ""
                     )})
+        if edited and _ev_by.startswith("fn_"):
+            # 职能写件可能结清当前授面，下一动作必须读到关账后的差事状态。
+            from ..infra import loops
+            from . import event_log
+            await loops.on_main(event_log.drain)(work_id, card_id)
     except Exception as exc:  # noqa: BLE001 事件失败不影响写卡
         logger.warning("[card_store] 状态变更事件失败（不阻断）card=%s: %s",
                        card_id, exc)
@@ -2421,15 +2429,17 @@ async def take_pending_inject(work_id: str, card_id: str) -> list[str]:
 
 
 def take_pending_inject_sync(work_id: str, card_id: str) -> list[str]:
-    """同步版：取出并清空待注入队列（上下文装配链是同步签名，用它）。"""
+    """空队列只读返回，有条目时在写事务内重读并取走。"""
     from . import card_db
 
+    def _read(conn: Any) -> str:
+        row = conn.execute("SELECT pending_inject FROM cards WHERE card_id = ?",
+                           (card_id,)).fetchone()
+        return str(row[0] or "") if row is not None else ""
+
     def _fn(conn: Any) -> list[str]:
-        row = card_db.get_card_row(conn, card_id)
-        if row is None:
-            return []
         try:
-            arr = json.loads(row["pending_inject"] or "[]")
+            arr = json.loads(_read(conn) or "[]")
         except (ValueError, TypeError):
             arr = []
         if not isinstance(arr, list) or not arr:
@@ -2437,4 +2447,6 @@ def take_pending_inject_sync(work_id: str, card_id: str) -> list[str]:
         conn.execute("UPDATE cards SET pending_inject = '' WHERE card_id = ?", (card_id,))
         return [str(x) for x in arr if str(x).strip()]
 
+    if card_db.read_sync(work_id, _read) in ("", "[]"):
+        return []
     return card_db.write_sync(work_id, _fn) or []

@@ -362,7 +362,8 @@ class FactStore:
     def card_facts_after(self, work_id: str, card: str, seq: int, *,
                          types: Iterable[str], limit: int,
                          since: Optional[float] = None, task_id: str = "",
-                         msg_id: str = "", sender: str = "") -> list[dict[str, Any]]:
+                         msg_id: str = "", sender: str = "",
+                         dispatch_goal: tuple[str, int] | None = None) -> list[dict[str, Any]]:
         """按卡的序号取事实页，限制应用在 SQL 的游标上。"""
         kinds = tuple(types)
         filters = ["card=?", "seq>?", "type IN (%s)" % ",".join("?" for _ in kinds)]
@@ -380,6 +381,11 @@ class FactStore:
         if sender:
             filters.append("json_extract(parts,'$.from')=?")
             args.append(sender)
+        if dispatch_goal is not None:
+            goal_id, revision = dispatch_goal
+            filters.extend(("json_extract(parts,'$.dispatch_goal_id')=?",
+                            "CAST(json_extract(parts,'$.target_rev') AS TEXT)=?"))
+            args.extend((goal_id, str(revision)))
         rows = self._conn(work_id).execute(
             "SELECT seq, card, ts, ts_iso, type, run_id, round, parts FROM facts WHERE "
             + " AND ".join(filters) + " ORDER BY seq LIMIT ?", [*args, limit])

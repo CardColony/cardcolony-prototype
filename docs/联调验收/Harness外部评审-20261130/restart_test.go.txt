@@ -1,0 +1,80 @@
+package harness_test
+
+import (
+	"testing"
+	"time"
+
+	"cardcolony/components/core/recordkernel"
+	"cardcolony/components/harness"
+	"cardcolony/components/harness/s1port"
+)
+
+// Recreate only S5. The first instance has finished the source event and
+// persisted its delivery receipt to the real, retained S1 before it exits.
+func TestExternalReviewRestartReissuesCompletedMessage(t *testing.T) {
+	const work = "w-review-s5-restart"
+	k := consumeKernel(t, 64)
+	optional := false
+	if err := k.RegisterRecordType(recordkernel.RegisterTypeRequest{
+		Face: recordkernel.FaceG, RecordType: s1port.HarnessEventRecordType, AuditRequired: &optional,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	src := &s1port.Source{Store: k}
+	sink := &s1port.Sink{Kernel: k, Scope: work}
+	req := harness.SourceReadRequest{Work: work, Face: "G", Limit: 16}
+	var originalAction string
+	for _, boot := range []string{"first", "restart"} {
+		ok := t.Run(boot, func(t *testing.T) {
+			mod := consumePolicyModule(t, src, sink, work)
+			consumeWireWake(t, mod, k, recordkernel.FaceG, "global")
+			stop := make(chan struct{})
+			if err := mod.RunConsumeLoop(stop, &harness.ConsumeConfig{MaxBatches: 2}, req); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				select {
+				case <-stop:
+				default:
+					close(stop)
+				}
+				consumeWaitFor(t, "release first consumer", func() bool { return mod.ConsumeStats().Held == 0 }, 5*time.Second)
+			})
+			consumeWaitWakeLive(t, mod, "initial drain finished")
+			if boot == "first" {
+				// This is live input on the first instance, not startup backlog.
+				kernelSubmitG(t, k, work, work+"/fact", "review-restart-audit")
+				consumeWaitFor(t, "delivery receipt committed and read back", func() bool {
+					page, err := src.ReadCommitted(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, event := range page.Events {
+						if event.Envelope.Type == harness.EventHarnessActionDelivered && event.Envelope.Data["result"] == harness.ResultDelivered {
+							return true
+						}
+					}
+					return false
+				}, 5*time.Second)
+			}
+			close(stop)
+			consumeWaitFor(t, "consumer stopped", func() bool { return mod.ConsumeStats().Held == 0 }, 5*time.Second)
+			sent := mod.Pipe().Deliver.Sent
+			t.Logf("S2 requests=%d", len(sent))
+			for _, record := range sent {
+				t.Logf("action_id=%q result=%q", record.Req.ActionID, record.Result)
+			}
+			if boot == "first" {
+				if len(sent) != 1 || sent[0].Result != harness.ResultDelivered {
+					t.Fatalf("first boot must deliver the new input exactly once")
+				}
+				originalAction = sent[0].Req.ActionID
+			} else if len(sent) > 0 {
+				t.Errorf("restart should issue zero S2 requests for an already delivered input; matches previous action_id=%v", sent[0].Req.ActionID == originalAction)
+			}
+		})
+		if !ok && boot == "first" {
+			t.FailNow()
+		}
+	}
+}

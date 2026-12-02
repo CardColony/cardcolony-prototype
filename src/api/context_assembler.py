@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from ..storage import card_db, card_store, memory_store, work_store
+from ..storage import card_archive, card_db, card_store, memory_store, work_store
 from ..storage.hash_utils import parse_front_matter
 from . import context_regions
 
@@ -24,7 +24,8 @@ logger = logging.getLogger("api.context_assembler")
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 
-def _load_cards_index(work_id: str) -> list[dict[str, Any]]:
+def _load_cards_index(work_id: str, current_id: str = "",
+                      document_ids: set[str] | None = None) -> list[dict[str, Any]]:
     """查库，返回 [{card_id, title, parent}]（按 card_id 排序）。
 
     [卡片存储迁移 SQLite 2026-10-14] 数据源从 ``cards/*.md`` 改为库——
@@ -53,21 +54,45 @@ def _load_cards_index(work_id: str) -> list[dict[str, Any]]:
                      "detail": e["detail"]})
         except Exception:  # noqa: BLE001 边表不在 ⇒ 全靠列回退
             edge_rels = {}
+        selected = set(document_ids or ())
+        document_column = "" if document_ids is not None else ", requirements"
         for r in conn.execute(
-                "SELECT card_id, title, parent, relations, created_at, card_type,"
-                " requirements FROM cards ORDER BY card_id"):
+                "SELECT card_id, title, parent, relations, created_at, card_type"
+                f"{document_column} FROM cards ORDER BY card_id"):
             try:
                 rels = _json.loads(r["relations"] or "[]")
             except (TypeError, ValueError):
                 rels = []
             cid = r["card_id"]
+            relations = edge_rels.get(cid, rels if isinstance(rels, list) else [])
+            if document_ids is not None:
+                for edge in relations:
+                    if not isinstance(edge, dict):
+                        continue
+                    target = str(edge.get("target") or "")
+                    if target == current_id:
+                        selected.add(cid)
+                    if cid == current_id and target:
+                        selected.add(target)
             out.append({"card_id": cid, "title": r["title"] or "",
                         "parent": r["parent"] or "",
-                        "relations": (edge_rels[cid] if cid in edge_rels
-                                      else (rels if isinstance(rels, list) else [])),
+                        "relations": relations,
                         "created_at": r["created_at"] or "",
                         "card_type": r["card_type"] or "",
-                        "requirements": r["requirements"] or ""})
+                        "requirements": (r["requirements"] or ""
+                                         if document_ids is None else "")})
+        if selected:
+            docs = {}
+            ids = sorted(selected)
+            for offset in range(0, len(ids), 400):
+                batch = ids[offset:offset + 400]
+                marks = ",".join("?" for _ in batch)
+                docs.update(conn.execute(
+                    f"SELECT card_id, requirements FROM cards WHERE card_id IN ({marks})",
+                    batch,
+                ).fetchall())
+            for card in out:
+                card["requirements"] = docs.get(card["card_id"]) or ""
         return out
 
     return card_db.read_sync(work_id, _fn, []) or []
@@ -112,17 +137,39 @@ def _dep_relations_for(cards: list[dict[str, Any]], current_id: str,
 _UPSTREAM_REQ_TYPES = {"ui", "worker", "qa_card", "pm_card"}
 
 
+def _upstream_sources(work_id: str, current_id: str,
+                      cur_meta: dict[str, Any]) -> list[tuple[str, str]]:
+    ctype = str(cur_meta.get("card_type") or "")
+    if ctype not in _UPSTREAM_REQ_TYPES:
+        return []
+    parent = str(cur_meta.get("parent") or "")
+    sources = [("父卡", parent)] if parent else []
+    if ctype in ("qa_card", "pm_card"):
+        try:
+            from ..storage import function_store
+            for dep in function_store.active_for_venue(
+                work_id, current_id, venue_kind="deploy",
+            ):
+                target = str(dep.get("target_card") or "")
+                if target and target != parent:
+                    sources.append(("对象卡", target))
+        except Exception:  # noqa: BLE001 差事账读不到＝只给父卡那份
+            pass
+    return sources
+
+
 def _load_upstream_requirements(work_id: str, current_id: str,
                                 cur_meta: dict[str, Any],
-                                cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                                cards: list[dict[str, Any]], *,
+                                sources: list[tuple[str, str]] | None = None
+                                ) -> list[dict[str, Any]]:
     """执行/差事卡的上游需求文档**投影**（参照尺，读侧投影＝每轮装配现取）。
 
     - ui/worker → 父卡的需求文档；
     - qa_card/pm_card → 父卡（派遣方）＋对象卡（差事账 ``target_card``，与父卡
       不同才单列——target 缺省＝派遣方时会重）。
 
-    requirements 列已在 ``_load_cards_index`` 里 ⇒ 卡面事实**零额外 IO**；
-    唯一新查询是差事账（且只对 qa/pm 类型发）。读侧投影，不写第二份。
+    正稿由卡片索引按已确定的引用对象批量加载。
     """
     ctype = str((cur_meta or {}).get("card_type") or "")
     if ctype not in _UPSTREAM_REQ_TYPES:
@@ -149,23 +196,15 @@ def _load_upstream_requirements(work_id: str, current_id: str,
         out.append({"label": label, "card_id": cid,
                     "title": title, "requirements": req})
 
-    parent = str((cur_meta or {}).get("parent") or "")
-    _add("父卡", parent)
-    if ctype in ("qa_card", "pm_card"):
-        try:
-            from ..storage import function_store as _fs
-            for dep in _fs.active_for_venue(work_id, current_id,
-                                          venue_kind="deploy"):
-                tgt = str(dep.get("target_card") or "")
-                if tgt and tgt != parent:
-                    _add("对象卡", tgt)
-        except Exception:  # noqa: BLE001 差事账读不到＝只给父卡那份
-            pass
+    if sources is None:
+        sources = _upstream_sources(work_id, current_id, cur_meta)
+    for label, cid in sources:
+        _add(label, cid)
     return out
 
 
 def _load_direct_child_status(work_id: str, parent_id: str) -> list[dict[str, Any]]:
-    """只取当前卡的**直接子卡** id/title/status_block/mission/card_type＋活性。
+    """取直接子卡身份和活性。派工卡的正文在这里不取。
 
     **SQL 不递归**（`WHERE work_id=? AND parent=?`，只一层）⇒ 孙级在结构上取不到
     ——「父卡只看直接子级」不靠过滤逻辑保证，靠查询本身。
@@ -178,8 +217,7 @@ def _load_direct_child_status(work_id: str, parent_id: str) -> list[dict[str, An
     **活性**（运行中/待推进/已暂停/卡住了/已收口 · 最近活动 · 已跑轮次），
     与 read_card 的「活性」字段同一出处（card_tools._card_activity）——
     同一个口径，装配即最新，不需要模型再逐卡 read_card 查活没活着。
-    card_type 一并选出：渲染层跳过 worker 的「现状」要靠它（此前 SQL 没选，
-    那个分支一直是死的）。
+    子项目等卡型仍取使命与现状。
     """
     if not parent_id:
         return []
@@ -193,7 +231,9 @@ def _load_direct_child_status(work_id: str, parent_id: str) -> list[dict[str, An
              "goal_state": r["goal_state"] or "",
              "goal_rounds": r["goal_rounds"] or 0}
             for r in conn.execute(
-                "SELECT card_id, title, card_type, mission, status_block,"
+                "SELECT card_id, title, card_type,"
+                " CASE WHEN card_type='worker' THEN '' ELSE mission END AS mission,"
+                " CASE WHEN card_type='worker' THEN '' ELSE status_block END AS status_block,"
                 " goal_state, goal_rounds FROM cards "
                 "WHERE work_id = ? AND parent = ? ORDER BY card_id",
                 (work_id, parent_id),
@@ -211,7 +251,7 @@ def _load_direct_child_status(work_id: str, parent_id: str) -> list[dict[str, An
     return rows
 
 
-def _load_current_card_state(work_id: str, card_id: str, *, facts_only: bool = False
+def _load_current_card_state(work_id: str, card_id: str
                              ) -> tuple[dict[str, Any], dict[str, str]]:
     """当前卡正文三块 ＋ 影子四节（**150 区常驻用，一次 IO 拿全**）。
 
@@ -219,10 +259,8 @@ def _load_current_card_state(work_id: str, card_id: str, *, facts_only: bool = F
     模型不必每轮 read_card / read_shadow。取数与渲染分离（本函数只取数）。
     取不到（卡不存在/库异常）⇒ 空 dict，渲染器按「空块不出现」自然降级。
     """
-    body_columns = ("status_block",) if facts_only else ("mission", "status_block", "requirements")
-    shadow_columns = ("progress", "coordination", "artifacts", "note")
-    if not facts_only:
-        shadow_columns += ("iterations",)
+    body_columns = ("mission", "status_block", "requirements")
+    shadow_columns = ("progress", "coordination", "artifacts", "note", "iterations")
 
     def _fn(conn: Any) -> tuple[dict[str, Any], dict[str, str]]:
         row = conn.execute(
@@ -514,7 +552,7 @@ def _resolve_task_scope(work_id: str, current_id: str, cur_meta: dict[str, Any],
 
 
 def _load_cards_index_light(work_id: str) -> list[dict[str, Any]]:
-    """只取清单要的列（id·标题·父卡·卡型·建卡时间）——**不取正稿**。
+    """只取清单与续跳派工权限需要的元数据，不取正稿。
 
     [批二·按任务缩量 2026-11-20] 同一回合内刷新当轮事实时用：清单区只用
     这几列，正稿（requirements）是依赖区的数据源、且依赖区走 system 通道
@@ -524,9 +562,10 @@ def _load_cards_index_light(work_id: str) -> list[dict[str, Any]]:
         return [
             {"card_id": r["card_id"], "title": r["title"] or "",
              "parent": r["parent"] or "", "card_type": r["card_type"] or "",
-             "created_at": r["created_at"] or ""}
+              "created_at": r["created_at"] or "",
+              "requirements_state": r["requirements_state"] or ""}
             for r in conn.execute(
-                "SELECT card_id, title, parent, card_type, created_at "
+                  "SELECT card_id, title, parent, card_type, created_at, requirements_state "
                 "FROM cards ORDER BY card_id")
         ]
 
@@ -534,8 +573,8 @@ def _load_cards_index_light(work_id: str) -> list[dict[str, Any]]:
 
 
 def refresh_tail_facts(ctx: context_regions.RegionCtx, work_id: str,
-                       card_id: str) -> None:
-    """同一逻辑回合内刷新本卡现状和影子、清单、子卡现状及对象卡正文。
+                        card_id: str) -> dict[str, Any] | None:
+    """同一逻辑回合内刷新清单、子卡现状及对象卡正文。
 
     [批二·按任务缩量 2026-11-20 · 成本优化任务书 §二.3] 清单与子卡现状走
     **tail 通道**（每个请求重渲染），但它们的数据取自**回合开始时**装配的
@@ -545,22 +584,21 @@ def refresh_tail_facts(ctx: context_regions.RegionCtx, work_id: str,
     [返工 2026-11-20] **对象卡正文（scope_target_body）也在 tail 里** ⇒ 同样
     要刷：对象卡现状更新后，下一跳仍发旧正文就是错版（复核复现过）。
 
-    只刷 tail 绑定的数据：system 通道的区走同回合缓存（稳定前缀不动）。
+    本卡现状和影子沿用回合开始时的快照，本轮编辑由工具回执提供改动。
     已有卡保留原正稿（依赖区若重渲染仍拿得到全文），新卡只带清单要的列。
+    返回本卡的最新轻量元数据，供续跳判断派工工具是否需要更新。
     """
-    if ctx.stable_card_prefix:
-        body, shadow = _load_current_card_state(work_id, ctx.card_id, facts_only=True)
-        if body:
-            ctx.cur_body = {**ctx.cur_body, **body}
-            ctx.cur_shadow = shadow
     try:
         light = _load_cards_index_light(work_id)
     except Exception:  # noqa: BLE001 刷新失败＝沿用旧版本，不阻断回合
         return
     old = {str(c.get("card_id") or ""): c for c in (ctx.cards or [])}
     merged: list[dict[str, Any]] = []
+    current = None
     for c in light:
         cid = str(c.get("card_id") or "")
+        if cid == card_id:
+            current = c
         prev = old.get(cid)
         if prev is None:
             merged.append(dict(c))          # 新卡：清单要的列齐了
@@ -569,8 +607,13 @@ def refresh_tail_facts(ctx: context_regions.RegionCtx, work_id: str,
             prev[k] = c.get(k, prev.get(k, ""))
         merged.append(prev)
     ctx.cards = merged
+    if ctx.stable_card_prefix and ctx.work_card_id == ctx.card_id:
+        cabinet = _load_role_cabinet(work_id, ctx.card_id, merged)
+        if cabinet:
+            ctx.role_cabinet = cabinet
     try:
         ctx.direct_child_status = _load_direct_child_status(work_id, card_id)
+        ctx.archived_worker_children = card_archive.list_worker_child_ids(work_id, card_id)
     except Exception:  # noqa: BLE001 刷不到＝沿用旧版本，不阻断回合
         pass
     # 对象卡正文：重新按**当前读权限**取材（权限可能也变了）
@@ -580,6 +623,7 @@ def refresh_tail_facts(ctx: context_regions.RegionCtx, work_id: str,
             and tgt and tgt != card_id):
         ctx.scope_target_body = _load_target_body(
             work_id, card_id, tgt, merged)
+    return current
 
 
 def _load_target_body(work_id: str, current_id: str, target_id: str,
@@ -661,7 +705,14 @@ def build_ctx(work_id: str, current_id: str,
     （回合来源／身份锚／读卡能力）。**缺省 None ⇒ 不判定 ⇒ 范围 unknown ⇒
     清单／子卡／依赖三处逐字同旧**（既有调用方零行为变化）。
     """
-    cards = _load_cards_index(work_id)
+    cur_meta = card_store._meta_of(work_id, current_id) or {}
+    upstream = _upstream_sources(work_id, current_id, cur_meta)
+    outgoing = cur_meta.get("relations")
+    document_ids = {cid for _, cid in upstream}
+    if isinstance(outgoing, list):
+        document_ids.update(str(edge["target"]) for edge in outgoing
+                            if isinstance(edge, dict) and edge.get("target"))
+    cards = _load_cards_index(work_id, current_id, document_ids)
     cur = next((c for c in cards if c["card_id"] == current_id), None)
     try:
         pc = card_store._root_project_class(work_id)
@@ -679,7 +730,6 @@ def build_ctx(work_id: str, current_id: str,
         state = _snap_state
     elif state is None and memory_store.condense_enabled():
         state = memory_store.load_memory(work_id, history_id)
-    cur_meta = card_store._meta_of(work_id, current_id) or {}
     # [常驻当前卡 2026-10-19 · permexp] 当前卡正文＋影子一次读全（150 区常驻）。
     cur_body, cur_shadow = _load_current_card_state(work_id, current_id)
     # [依赖关联线 2026-10-16] 双向依赖关联线：在已加载的 cards 索引上算（零额外 IO）。
@@ -726,6 +776,7 @@ def build_ctx(work_id: str, current_id: str,
         dep_relations_out=dep_out,
         dep_relations_in=dep_in,
         direct_child_status=children,
+        archived_worker_children=card_archive.list_worker_child_ids(work_id, current_id),
         # [批二·按任务缩量 2026-11-20] 本轮任务范围（unknown ⇒ 逐字同旧）。
         task_scope=scope,
         # [批三·评审按阶段缩量 2026-11-20] 受限当轮决定（空 ⇒ 逐字同旧）。
@@ -734,7 +785,7 @@ def build_ctx(work_id: str, current_id: str,
         scope_target_body=target_body,
         # [上游需求文档 2026-11-10] 执行/差事卡的参照尺（类型闸外零 IO）。
         upstream_requirements=_load_upstream_requirements(
-            work_id, current_id, cur_meta, cards),
+            work_id, current_id, cur_meta, cards, sources=upstream),
         # [第二层区 2026-10-20] 只对根卡取数（别的卡返回 {}，区不出现）。
         role_cabinet=_load_role_cabinet(work_id, current_id, cards),
         # [function 实体化第二步 2026-10-21 · card_031] 职能两区取数一次（装配层）。

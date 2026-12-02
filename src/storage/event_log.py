@@ -50,6 +50,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Optional
 from weakref import WeakKeyDictionary, WeakValueDictionary
@@ -305,6 +306,19 @@ def _write_record(work_id: str, card_id: str, record: dict[str, Any],
         return _append_locked(work_id, card_id, record), True
 
 
+async def _advance_deployments(work_id: str, card_id: str, rec: dict[str, Any]) -> None:
+    try:
+        from . import function_store
+        await function_store.apply_delivery_event(work_id, card_id, rec)
+    except Exception:
+        logger.exception("[event_log] 差事关账待补 work=%s card=%s seq=%s",
+                         work_id, card_id, rec.get("seq"))
+
+
+_DELIVERY_EVENTS = frozenset({"msg_sync", "msg_answer", "msg_directive", "msg_report",
+                              "card_block_edited"})
+
+
 async def append(work_id: str, card_id: str, record: dict[str, Any], *,
                  once_per_message: bool = False) -> dict[str, Any]:
     """追加一条记录，返回落盘后的完整记录（seq 已定）。
@@ -316,10 +330,8 @@ async def append(work_id: str, card_id: str, record: dict[str, Any], *,
             rec, written = await asyncio.get_running_loop().run_in_executor(
                 _WRITE_EXECUTOR, copy_context().run,
                 _write_record, work_id, card_id, record, once_per_message)
-        if not written:
-            return rec
         # [基础设施 2026-10-26] 批量落汇总表（阈值由 event_hub 控制）
-        if rec:
+        if rec and written:
             try:
                 from ..infra import event_hub
                 await event_hub.maybe_flush(work_id)
@@ -329,13 +341,16 @@ async def append(work_id: str, card_id: str, record: dict[str, Any], *,
             # **后台**评估：规则命中要读卡、读事件、发消息，比落盘慢得多，
             # 直接 await 会把高频事件通道拖垮。
             _notify_harness(work_id, card_id, rec)
+        if rec.get("type") in _DELIVERY_EVENTS:
+            await _advance_deployments(work_id, card_id, rec)
         return rec
     except Exception as exc:  # noqa: BLE001 事件日志零阻断
         logger.warning("[event_log] append 失败（不阻断）card=%s: %s", card_id, exc)
         return {}
 
 
-def append_sync(work_id: str, card_id: str, record: dict[str, Any]) -> dict[str, Any]:
+def append_sync(work_id: str, card_id: str, record: dict[str, Any], *,
+                once_per_message: bool = False) -> dict[str, Any]:
     """同步追加（无事件循环的调用点使用；与异步路径共用字节写互斥）。
 
     [系统消息 2026-10-26] **也接线**：``goal/change`` 走的就是这条路径
@@ -343,8 +358,13 @@ def append_sync(work_id: str, card_id: str, record: dict[str, Any]) -> dict[str,
     投递是否起得来看 ``policy_runner``（无事件循环时只记账不投递，不阻断写盘）。
     """
     try:
-        rec, _ = _write_record(work_id, card_id, record)
+        # Stable message IDs also let a caller recover the original event and
+        # re-feed Harness if the previous process stopped after the append.
+        rec, _ = _write_record(work_id, card_id, record, once_per_message)
         if rec:
+            if rec.get("type") in _DELIVERY_EVENTS:
+                # 无服务循环的同步写入由后台增量追补读取。
+                _schedule_background(work_id, card_id, lambda: _advance_deployments(work_id, card_id, rec))
             _notify_harness(work_id, card_id, rec)
         return rec
     except Exception as exc:  # noqa: BLE001 事件日志零阻断
@@ -357,25 +377,14 @@ def append_sync(work_id: str, card_id: str, record: dict[str, Any]) -> dict[str,
 _pending: dict[asyncio.Task, tuple[str, str]] = {}
 
 
-def append_bg(work_id: str, card_id: str, record: dict[str, Any]) -> None:
-    """同步调用点的落盘入口：有事件循环→排任务；无→当前线程同步写。
-
-    event_stream.emit/emit_token 是同步函数（展示层零阻塞契约），而本模块
-    的写是协程（asyncio.Lock）。两条路都写同一个文件、seq 由文件尾现算，
-    故无论走哪条路时序与取号都一致。
-    """
+def _schedule_background(work_id: str, card_id: str, make_task) -> bool:
     try:
         running = asyncio.get_running_loop()
     except RuntimeError:
-        running = None
-    if running is None:
-        append_sync(work_id, card_id, record)
-        return
+        return False
 
     def _mk() -> None:
-        async def _run() -> None:
-            await append(work_id, card_id, record)
-        task = asyncio.get_running_loop().create_task(_run())
+        task = asyncio.get_running_loop().create_task(make_task())
         _pending[task] = (work_id, card_id)
         task.add_done_callback(lambda done: _pending.pop(done, None))
 
@@ -387,10 +396,17 @@ def append_bg(work_id: str, card_id: str, record: dict[str, Any]) -> None:
         from ..infra import loops as _loops
         if _loops.main_loop() is not None and running is not _loops.main_loop():
             _loops.run_sync_on_main(_mk)
-            return
+            return True
     except Exception:  # noqa: BLE001 桥失败不阻断——退回调用方 loop
         pass
     _mk()
+    return True
+
+
+def append_bg(work_id: str, card_id: str, record: dict[str, Any]) -> None:
+    """同步调用点的落盘入口：有事件循环则排任务，否则在当前线程写盘。"""
+    if not _schedule_background(work_id, card_id, lambda: append(work_id, card_id, record)):
+        append_sync(work_id, card_id, record)
 
 
 async def drain(work_id: str | None = None, card_id: str | None = None) -> int:
@@ -467,6 +483,54 @@ def read(work_id: str, card_id: str, from_seq: int = 0) -> list[dict[str, Any]]:
         out.append(rec)
     out.sort(key=lambda r: r["seq"])
     return out
+
+
+def read_event_page(work_id: str, card_id: str, kinds: frozenset[str],
+                    cursor: tuple = (), end: int | None = None,
+                    ) -> tuple[list[dict[str, Any]], tuple, int, bool]:
+    """读取有限字节的原始事件。游标只越过完整行，记录号重复也不会丢行。"""
+    path = event_path(work_id, card_id)
+    needles = tuple(json.dumps(kind).encode("utf-8") for kind in kinds)
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        return [], cursor, 0, False
+
+    with stream:
+        stat = os.fstat(stream.fileno())
+        identity = (stat.st_dev, stat.st_ino)
+
+        def fingerprint(offset: int) -> str:
+            start = max(0, offset - _PREFIX_FP_BYTES)
+            stream.seek(start)
+            return _md5(stream.read(offset - start))
+
+        offset = 0
+        if (len(cursor) == 4 and cursor[:2] == identity and 0 <= cursor[2] <= stat.st_size
+                and fingerprint(cursor[2]) == cursor[3]):
+            offset = cursor[2]
+        else:
+            end = None  # 文件身份变化后按新快照读
+        end = stat.st_size if end is None else min(end, stat.st_size)
+        page_end = min(end, offset + 4 * 1024 * 1024)
+        records = []
+        stream.seek(offset)
+        partial = False
+        while offset < page_end:
+            line = stream.readline(end - offset)
+            if not line.endswith(b"\n"):
+                partial = True
+                break
+            offset += len(line)
+            if any(needle in line for needle in needles):
+                try:
+                    rec = _loads(line.decode("utf-8", errors="replace"))
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(rec, dict) and rec.get("type") in kinds:
+                    records.append(rec)
+        checkpoint = (*identity, offset, fingerprint(offset))
+        return records, checkpoint, end, offset < end and not partial
 
 
 def _tail_records(path: Path, spans: list[tuple[int, int]],
@@ -707,7 +771,121 @@ def _md5(b: bytes) -> str:
     return hashlib.md5(b).hexdigest()
 
 
-def _scan_state(path: Path, want_index: bool) -> "tuple[list, list | None]":
+_CHECKPOINT_MIN_BYTES = 8 * 1024 * 1024
+_CHECKPOINT_MAX_BYTES = 128 * 1024
+_CHECKPOINT_DIR = ".revoke-scan-v1"
+_CHECKPOINT_FIELDS = ("size", "size_scanned", "mtime_ns", "dev", "ino", "ctime",
+                      "fp_len", "fp", "tail_fp", "spans")
+
+
+def _checkpoint_path(path: Path) -> Path:
+    return path.parent / _CHECKPOINT_DIR / (path.name + ".json")
+
+
+def _read_checkpoint(path: Path, size: int) -> dict[str, Any] | None:
+    try:
+        with _checkpoint_path(path).open("rb") as f:
+            raw = f.read(_CHECKPOINT_MAX_BYTES + 1)
+        if len(raw) > _CHECKPOINT_MAX_BYTES:
+            return None
+        state = _loads(raw)
+        if not isinstance(state, dict):
+            return None
+        if not all(type(state.get(k)) is int for k in _CHECKPOINT_FIELDS[:7]):
+            return None
+        if not 0 < state["size_scanned"] <= state["size"] <= size:
+            return None
+        if not 0 < state["fp_len"] <= min(state["size_scanned"], _PREFIX_FP_BYTES):
+            return None
+        if not all(isinstance(state.get(k), str) and len(state[k]) == 32
+                   for k in ("fp", "tail_fp")):
+            return None
+        spans = state.get("spans")
+        if (not isinstance(spans, list)
+                or not all(isinstance(span, list) and len(span) == 2
+                           and all(type(n) is int for n in span) for span in spans)):
+            return None
+        if not _prefix_ok(path, state):
+            return None
+        return {**state, "spans": [tuple(span) for span in spans], "index": None,
+                "has_index": False, "index_dropped": False,
+                "checkpoint_size": state["size_scanned"]}
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def _write_checkpoint(path: Path, state: dict[str, Any]) -> bool:
+    import os
+    import tempfile
+
+    target = _checkpoint_path(path)
+    temp = None
+    try:
+        if len(state["spans"]) > _CHECKPOINT_MAX_BYTES // 6:
+            return False
+        payload = json.dumps({k: state[k] for k in _CHECKPOINT_FIELDS},
+                             separators=(",", ":")).encode("utf-8")
+        if len(payload) > _CHECKPOINT_MAX_BYTES:
+            return False
+        st = path.stat()
+        if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (
+                state["dev"], state["ino"], state["size"], state["mtime_ns"]):
+            return False
+        target.parent.mkdir(exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as f:
+            temp = Path(f.name)
+            f.write(payload)
+        os.replace(temp, target)
+        return True
+    except OSError:
+        return False
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _scan_lock_for(key: str):
+    import hashlib
+    bucket = int(hashlib.md5(key.encode("utf-8")).hexdigest()[:8], 16) % len(_SCAN_LOCKS)
+    return _SCAN_LOCKS[bucket]
+
+
+def _scan_revocations(raw: mmap.mmap, start: int, boundary: int,
+                      spans: list[tuple[int, int]]) -> None:
+    # Skip ordinary lines in mmap.find without visiting each line in Python.
+    pos = start
+    while (match := raw.find(b"revoke", pos, boundary)) >= 0:
+        line_start = max(pos, raw.rfind(b"\n", pos, match) + 1)
+        line_end = raw.find(b"\n", match, boundary)
+        if line_end < 0:
+            line_end = boundary
+        pos = line_end + 1
+        head = raw[line_start:min(line_end, line_start + _REVOKE_HEAD_BYTES)]
+        kind = _REVOKE_TYPE_RE.search(head)
+        if kind is not None and kind.group(1) != b"revoke":
+            continue
+        try:
+            rec = _loads(raw[line_start:line_end].decode("utf-8", errors="replace"))
+            if not isinstance(rec, dict) or rec.get("type") not in CONTROL_TYPES:
+                continue
+            data = rec.get("data")
+            if not isinstance(data, dict):
+                continue
+            first = int(data["from_seq"])
+            try:
+                end = int(rec.get("seq"))
+            except (TypeError, ValueError):
+                end = first
+            spans.append((first, end))
+        except (KeyError, TypeError, ValueError):
+            continue
+
+
+def _scan_state(path: Path, want_index: bool, *,
+                checkpoint: bool = False) -> "tuple[list, list | None]":
     """撤销区间（+可选行索引）的增量扫描入口。返回 (spans, index|None)。
 
     · (mtime, size) 未变 ⇒ 直接命中缓存（O(stat)，零扫描）；
@@ -727,16 +905,21 @@ def _scan_state(path: Path, want_index: bool) -> "tuple[list, list | None]":
     # 「保留端点、只改中段」的真实替换绕过（原样反例实测），身份信号抓得住。
     # POSIX 上 st_ctime＝inode change time（追加也会变）语义不同 ⇒ 仅
     # Windows 启用（生产平台 win32）；其他平台回退指纹行为。
-    ino, ctime = st.st_ino, getattr(st, "st_ctime_ns", 0)
-    import hashlib as _hl
-    _bucket = int(_hl.md5(key.encode("utf-8")).hexdigest()[:8], 16) % len(_SCAN_LOCKS)
-    with _SCAN_LOCKS[_bucket]:
+    dev, ino, ctime = st.st_dev, st.st_ino, st.st_ctime_ns
+    checkpoint = checkpoint and size >= _CHECKPOINT_MIN_BYTES
+    with _scan_lock_for(key):
         s = _SCAN_STATE.get(key)
-        _identity_same = (not _WIN_IDENTITY) or (
-            s is not None and s.get("ino") == ino and s.get("ctime") == ctime)
+        if s is None and checkpoint and not want_index:
+            s = _read_checkpoint(path, size)
+        _identity_same = (s is not None and s.get("dev") == dev and s.get("ino") == ino
+                          and (not _WIN_IDENTITY or s.get("ctime") == ctime))
         if (s is not None and _identity_same
                 and s["mtime_ns"] == mtime and s["size"] == size
                 and (not want_index or s["has_index"] or s["index_dropped"])):
+            if checkpoint and not s.get("checkpoint_size") and _write_checkpoint(path, s):
+                s["checkpoint_size"] = s["size_scanned"]
+            _prune_scan_state(key)
+            _SCAN_STATE[key] = s
             _SCAN_STATS["cache_hits"] += 1
             return s["spans"], (s["index"] if want_index and s["has_index"]
                                 else None)
@@ -784,7 +967,7 @@ def _scan_state(path: Path, want_index: bool) -> "tuple[list, list | None]":
         try:
             start = 0 if need_full else min(s["size_scanned"], size)
             # 完整记录边界＝最后一个 \n 之后（半行留给下次补读）
-            last_nl = raw.rfind(b"\n")
+            last_nl = raw.rfind(b"\n", 0, min(len(raw), size))
             boundary = (last_nl + 1) if last_nl >= 0 else 0
             if boundary <= start:
                 # 没有新的完整行：只刷新水位（mtime/size），缓存语义不变
@@ -794,50 +977,24 @@ def _scan_state(path: Path, want_index: bool) -> "tuple[list, list | None]":
                     return spans, (s["index"] if want_index and s["has_index"]
                                    else None)
                 return spans, (index if want_index and index else None)
+            _scan_revocations(raw, start, boundary, spans)
             pos = start
-            while pos < boundary:
+            while index is not None and pos < boundary:
                 nl = raw.find(b"\n", pos, boundary)
                 end = nl if nl >= 0 else boundary
                 if end > pos:
-                    # —— 撤销判定（与 P24 语义逐字一致：行首 2KB 判 type）——
-                    if raw.find(b"revoke", pos, end) >= 0:
+                    ik = _index_key_of(raw, pos, end)
+                    if ik is not None:
                         head = raw[pos:min(end, pos + _REVOKE_HEAD_BYTES)]
                         mt = _REVOKE_TYPE_RE.search(head)
-                        if mt is None or mt.group(1) == b"revoke":
-                            try:
-                                rec = _loads(raw[pos:end].decode(
-                                    "utf-8", errors="replace"))
-                            except (ValueError, TypeError):
-                                rec = None
-                            if isinstance(rec, dict) and \
-                                    str(rec.get("type") or "") in CONTROL_TYPES:
-                                data = rec.get("data") or {}
-                                try:
-                                    fseq = int(data.get("from_seq"))
-                                except (TypeError, ValueError):
-                                    fseq = None
-                                if fseq is not None:
-                                    try:
-                                        rseq = int(rec.get("seq"))
-                                    except (TypeError, ValueError):
-                                        rseq = fseq
-                                    spans.append((fseq, rseq))
-                    # —— 行索引（翻页免全量）——
-                    if index is not None and (end - pos) > 0:
-                        ik = _index_key_of(raw, pos, end)
-                        if ik is not None:
-                            head = raw[pos:min(end, pos + _REVOKE_HEAD_BYTES)]
-                            mt = _REVOKE_TYPE_RE.search(head)
-                            ctrl = (mt is not None
-                                    and mt.group(1) == b"revoke")
-                            index.append((ik[0], ik[1], pos, end, ctrl))
-                            _index_bytes += len(ik[0]) + 120
-                            if (len(index) > _INDEX_MAX_ENTRIES
-                                    or _index_bytes > _INDEX_MAX_BYTES):
-                                # 弃用索引：**继续**扫完 spans（不许因索引
-                                # 超限截断撤销区间），仅索引永久停用
-                                index = None
-                                index_dropped = True
+                        ctrl = (mt is not None and mt.group(1) == b"revoke")
+                        index.append((ik[0], ik[1], pos, end, ctrl))
+                        _index_bytes += len(ik[0]) + 120
+                        if (len(index) > _INDEX_MAX_ENTRIES
+                                or _index_bytes > _INDEX_MAX_BYTES):
+                            # 撤销区间已扫描完，只停用行索引。
+                            index = None
+                            index_dropped = True
                 pos = end + 1
             scanned = boundary
             fp_len = min(_PREFIX_FP_BYTES, scanned)
@@ -868,14 +1025,20 @@ def _scan_state(path: Path, want_index: bool) -> "tuple[list, list | None]":
             # prune 的 `key not in` 守卫永不成立 ⇒ 路径上限从未生效，2026-11-19
             # 反例③实证）。
             _prune_scan_state(key)
-            _SCAN_STATE[key] = {"mtime_ns": mtime, "size": size,
-                                "ino": ino, "ctime": ctime,
+            state = {"mtime_ns": mtime, "size": size,
+                                "dev": dev, "ino": ino, "ctime": ctime,
                                 "size_scanned": scanned, "spans": spans,
                                 "index": index, "has_index": index is not None,
                                 "index_dropped": index_dropped,
                                 "fp": fp, "fp_len": fp_len,
                                 "tail_fp": tail_fp,
-                                "index_bytes": _index_bytes}
+                                "index_bytes": _index_bytes,
+                                "checkpoint_size": (s.get("checkpoint_size", 0)
+                                                    if s and not need_full else 0)}
+            if (checkpoint and scanned - state["checkpoint_size"] >= _CHECKPOINT_MIN_BYTES
+                    and _write_checkpoint(path, state)):
+                state["checkpoint_size"] = scanned
+            _SCAN_STATE[key] = state
             return spans, index
         finally:
             raw.close()
@@ -911,10 +1074,15 @@ def invalidate_scan_cache(path: Optional[Path] = None,
         keys = [str(event_path(work_id, card_id))]
     else:
         keys = list(_SCAN_STATE.keys())
+        keys.extend(str(p.parent.parent / p.name.removesuffix(".json"))
+                    for p in session_store.WORKS_DIR.glob(f"*/events/{_CHECKPOINT_DIR}/*.json"))
     n = 0
-    for k in keys:
-        if _SCAN_STATE.pop(k, None) is not None:
-            n += 1
+    for k in set(keys):
+        with _scan_lock_for(k):
+            if _SCAN_STATE.pop(k, None) is not None:
+                n += 1
+            _checkpoint_path(Path(k)).unlink(missing_ok=True)
+    _activity_tail_cached.cache_clear()
     return n
 
 
@@ -943,6 +1111,34 @@ def _in_revoked(seq: int, spans: list[tuple[int, int]]) -> bool:
         if f <= seq < r:
             return True
     return False
+
+
+@lru_cache(maxsize=1024)
+def _activity_tail_cached(path: Path, stamp: tuple[int, ...]) -> tuple[dict, ...]:
+    spans, _index = _scan_state(path, want_index=False, checkpoint=True)
+    rows = _tail_records(path, spans, 40)
+    rows.sort(key=lambda row: (_norm_ts(row.get("ts")), row["seq"]))
+    compact = []
+    for row in rows:
+        data = row.get("data")
+        compact.append({
+            "type": row.get("type"),
+            "ts": row.get("ts"),
+            "data": {key: data[key] for key in ("outcome", "end_reason", "error_type")
+                     if isinstance(data, dict) and key in data},
+        })
+    return tuple(compact)
+
+
+def activity_tail(work_id: str, card_id: str) -> tuple[dict, ...]:
+    """The 40 visible activity events, without the tool and message payloads."""
+    path = event_path(work_id, card_id)
+    try:
+        st = path.stat()
+    except OSError:
+        return ()
+    return _activity_tail_cached(
+        path, (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size, st.st_mtime_ns))
 
 
 def timeline(work_id: str, card_id: str, from_seq: int = 0,

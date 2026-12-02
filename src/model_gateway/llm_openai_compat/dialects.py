@@ -225,8 +225,10 @@ def _wants_thinking(spec: ThinkingSpec, requested: Optional[str], purpose: Optio
     return None
 
 
+OPENCODE_VENDORS = frozenset({"opencode", "opencode2", "opencode3", "opencode4"})
+
 DIALECTS: dict[str, Callable[[dict[str, Any], ThinkingSpec, Optional[str], Optional[str]], None]] = {
-    "opencode": _deepseek_fields,
+    **dict.fromkeys(OPENCODE_VENDORS, _deepseek_fields),
     "deepseek": _deepseek_fields,
     "aliyun": _qwen_fields,
     "zhipu": _glm_fields,
@@ -242,6 +244,10 @@ DIALECTS: dict[str, Callable[[dict[str, Any], ThinkingSpec, Optional[str], Optio
     # Kimi Code 的思考档位用 reasoning_effort。
     "kimi": _kimi_fields,
     "openai-official": _nous_fields,
+    # [2026-12-01 用户令] 阶跃星辰 Step Plan：step-5 吃顶层 ``reasoning_effort``
+    # 全档位（low/medium/high/xhigh/max 实测 200），与 openai-official 同形（原样透传）。
+    # 注意不能用默认 deepseek 方言——_validate_effort 只认 off/high/max，xhigh 会被静默丢弃。
+    "stepfun-plan": _nous_fields,
 }
 
 

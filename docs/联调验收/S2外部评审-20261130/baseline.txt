@@ -1,0 +1,441 @@
+go test -count=1 -json ./components/core/executionbase/... ./components/s2port ./test/executionbase
+exit=1
+{('cardcolony/components/core/executionbase', 'pass'): 34, ('cardcolony/components/s2port', 'pass'): 15, ('cardcolony/components/core/executionbase', 'fail'): 1, ('cardcolony/components/core/executionbase/s1journal', 'pass'): 10, ('cardcolony/test/executionbase', 'pass'): 299, ('cardcolony/components/core/executionbase/s1journal', 'fail'): 1}
+skip cardcolony/components/core/executionbase/testsupport 
+pass cardcolony/components/core/executionbase TestCodeRebuildNotReadyRetryable
+pass cardcolony/components/core/executionbase TestDevDepsOpenConstructs
+pass cardcolony/components/core/executionbase TestDevJournalAppendReplay
+pass cardcolony/components/core/executionbase TestDevJournalConcurrentAppendReplay
+pass cardcolony/components/core/executionbase TestDevJournalReplayUnknownAgent
+pass cardcolony/components/core/executionbase TestDevJournalAppendAfterClose
+pass cardcolony/components/core/executionbase TestDevJournalReplayAfterClose
+pass cardcolony/components/core/executionbase TestGateProfileStopExactEntry
+pass cardcolony/components/core/executionbase TestGateProfileInjectExactEntry
+gateprofile_internal_test.go:74: PROBE deliver profile: ActionID="deliver" ScopeType="agent" LineType="management" SubjectKind="card" SubjectLineEnd="upstream" TargetObject="agent" TargetLineEnd="downstream" ActionTableVersion="1.6.0" ContractVersion="1.6.0" LineVersion=0 ChannelGeneration=0
+gateprofile_internal_test.go:74: PROBE wake profile: ActionID="wake" ScopeType="agent" LineType="management" SubjectKind="card" SubjectLineEnd="upstream" TargetObject="agent" TargetLineEnd="downstream" ActionTableVersion="1.6.0" ContractVersion="1.6.0" LineVersion=0 ChannelGeneration=0
+pass cardcolony/components/core/executionbase TestGateProfileDeliverWakeEntries
+gateprofile_internal_test.go:122: PROBE GateProfileForTable("deliver"): ActionID="deliver" ScopeType="" LineType="management" TargetObject="agent" ActionTableVersion="1.6.0" ContractVersion="1.6.0"
+gateprofile_internal_test.go:122: PROBE GateProfileForTable("wake"): ActionID="wake" ScopeType="" LineType="management" TargetObject="agent" ActionTableVersion="1.6.0" ContractVersion="1.6.0"
+pass cardcolony/components/core/executionbase TestGateProfileDeliverWakeExactLookup
+pass cardcolony/components/core/executionbase TestGateProfileUnknownActionNamedRefusal
+pass cardcolony/components/core/executionbase TestGateProfileOffTableActionsRefused
+pass cardcolony/components/core/executionbase TestB1InjectGateUnbound
+pass cardcolony/components/core/executionbase TestB1InjectGateDenied
+inject_gate_internal_test.go:285: conservation: {Issued:3 Accepted:1 Rejected:2 Faulted:0 Delivered:0 Undelivered:0 SinkFault:0} appends=2
+pass cardcolony/components/core/executionbase TestB1InjectGateConservation
+pass cardcolony/components/core/executionbase TestB1InjectGateDeadAnchorNoDoubleCount
+pass cardcolony/components/s2port TestGateLocMaterial
+pass cardcolony/components/s2port TestGateMaterialDeliverMessage
+pass cardcolony/components/s2port TestGateMaterialDeliverInject
+pass cardcolony/components/s2port TestGateMaterialDeliverContinue
+pass cardcolony/components/s2port TestGateMaterialAbsentOnNonGateRefusals
+pass cardcolony/components/s2port TestT1InterfaceSatisfied
+pass cardcolony/components/s2port TestT2SessionUnresolved
+pass cardcolony/components/s2port TestT3DeliverMessageEntersInboxDeliver
+adapter_test.go:198: T4 actual Reason = "gate_unbound" (Detail="")
+pass cardcolony/components/s2port TestT4DeliverInjectEntersInjectorInject
+pass cardcolony/components/s2port TestT5DeliverContinueEntersWakerWake
+pass cardcolony/components/s2port TestT6PayloadPassesThrough
+pass cardcolony/components/s2port TestT7PartialDeliveryRejected
+inject_scope_derive_internal_test.go:39: PROBE action_table.json inject target raw line: "target": {"objects": ["agent"], "line_end": "downstream"},
+inject_scope_derive_internal_test.go:49: PROBE inject entry target.objects = [agent]
+inject_scope_derive_internal_test.go:55: PROBE inject profile ScopeType = "agent" (source: deriveScopeType(inject entry target.objects))
+inject_scope_derive_internal_test.go:56: PROBE stop profile ScopeType = "" (unchanged, zero; scope carried per request per R18)
+inject_scope_derive_internal_test.go:57: PROBE deliver/wake profile ScopeType = "agent" / "agent" (derived from own entry target.objects — card_1551)
+pass cardcolony/components/core/executionbase TestInjectScopeDeriveProbe
+pass cardcolony/components/s2port TestT8WakeReceiptWriteDegradationSurfaced
+inject_scope_derive_internal_test.go:94: parse scratch fake table: actiontable: action_table_malformed: enums (all seven enum vocabularies must be non-empty)
+--- FAIL: TestInjectScopeDeriveNegativeFakeTable (0.04s)
+fail cardcolony/components/core/executionbase TestInjectScopeDeriveNegativeFakeTable
+inject_scope_derive_internal_test.go:146: objects=[session agent] -> ScopeType="session"
+inject_scope_derive_internal_test.go:146: objects=[agent session] -> ScopeType="agent"
+inject_scope_derive_internal_test.go:146: objects=[card session] -> ScopeType="session"
+inject_scope_derive_internal_test.go:146: objects=[card] -> ScopeType=""
+inject_scope_derive_internal_test.go:146: objects=[] -> ScopeType=""
+pass cardcolony/components/core/executionbase TestDeriveScopeTypeObjectsOrder
+line_fence_internal_test.go:61: LINE_REQ stop line_type="management" line_version=7 generation=3
+line_fence_internal_test.go:61: LINE_REQ inject line_type="management" line_version=7 generation=3
+line_fence_internal_test.go:61: LINE_REQ deliver line_type="management" line_version=7 generation=3
+line_fence_internal_test.go:61: LINE_REQ wake line_type="management" line_version=7 generation=3
+pass cardcolony/components/core/executionbase TestLineFenceCurrentValueReachesGateRequest
+pass cardcolony/components/core/executionbase TestLineFenceAbsentUsesZeroValues
+pass cardcolony/components/core/executionbase TestLineFenceReadFailureRefusesBuilders
+pass cardcolony/components/core/executionbase TestM2aWakeDigestIsRealDigest
+pass cardcolony/components/core/executionbase TestM2aStopDigestIsRealDigest
+pass cardcolony/components/core/executionbase TestOwnershipBuilderOwnedPresentsZeroLineMaterial
+pass cardcolony/components/core/executionbase TestOwnershipBuilderUnavailablePresentsFullLineMaterial
+pass cardcolony/components/core/executionbase TestOwnershipBuilderNotOwnedFallbackIsLineShape
+pass cardcolony/components/core/executionbase TestOwnershipBuilderIdentityFailuresPrecedeScopeAndPort
+pass cardcolony/components/core/executionbase TestOwnershipBuilderScopeFailureKeepsUnavailableFact
+pass cardcolony/components/core/executionbase TestOwnershipBuilderEmptyWorkIDSkipsPort
+pass cardcolony/components/core/executionbase TestOwnershipBuilderDefensiveAgentScopeOnEmptySession
+pass cardcolony/components/core/executionbase TestOwnershipScopeDenialReachesGateByName
+pass cardcolony/components/core/executionbase TestOwnershipProofBindsSessionAndRechecksShape
+pass cardcolony/components/core/executionbase TestW20AC7_RegistryDrainsOnRejectedEnact
+fail cardcolony/components/core/executionbase 
+pass cardcolony/components/s2port TestT9DeliveredMessageReadback
+adapter_test.go:478: T10 PASS payload_invalid Detail="json: unsupported type: func()"; journal facts=0 live entries=0
+pass cardcolony/components/s2port TestT10ParamMarshalFailureNamedReject
+pass cardcolony/components/s2port 
+adapter_test.go:259: T1 PASS payload_hex want=00fffe6100807fc32801000a
+adapter_test.go:260: T1 PASS payload_hex got =00fffe6100807fc32801000a
+pass cardcolony/components/core/executionbase/s1journal TestT1RoundTripByteLossless
+adapter_test.go:312: T2 PASS direct S1 ReadPage records=2; Replay facts=2
+pass cardcolony/components/core/executionbase/s1journal TestT2ReplayTrulyReadsS1
+adapter_test.go:342: T3-A PASS sessions_unresolved facts=nil
+adapter_test.go:368: T3-B PASS unknown_fact_kind; new S1 records=0
+adapter_test.go:382: T3-C PASS audit_ref_missing; new S1 records=0
+pass cardcolony/components/core/executionbase/s1journal TestT3NamedErrors
+adapter_test.go:438: T4 PASS 28 FactKinds mapped; targets registered on their faces (L=[audit_event delivery_event inject_event lease_event run_event stop_event tool_event turn_event] C=[card_message message run_end run_start session_anchor thinking_ref tool_call tool_result turn_end turn_start])
+pass cardcolony/components/core/executionbase/s1journal TestT4FactKindMappingComplete
+adapter_test.go:476: T5 PASS audit-optional(lease/audit)=accepted; audit-required(run/session_anchor)=audit_ref_missing
+pass cardcolony/test/executionbase TestW19AC1SameBatchIndependentOutcomes
+pass cardcolony/components/core/executionbase/s1journal TestT5AuditClassification
+pass cardcolony/test/executionbase TestW19AC2AuditFailureFactStands
+pass cardcolony/components/core/executionbase/s1journal TestNewValidation
+pass cardcolony/test/executionbase TestW19AC3GapMarkedListAlertsImmediate
+pass cardcolony/test/executionbase TestW19AC4RepairSettlesOnceIdempotent
+adapter_test.go:610: T6 PASS stored run_id raw="123"; Replay RunID=123; payload bytes.Equal=true
+pass cardcolony/components/core/executionbase/s1journal TestT6NonZeroRunIDRoundTrip
+pass cardcolony/test/executionbase TestW19AC5RepairFailureKeepsListRestartRebuilds
+pass cardcolony/test/executionbase TestW19AC6FactRejectedAuditAcceptedNotSuccess
+pass cardcolony/test/executionbase TestW19AC7StopImmediateUnderAuditFailure
+pass cardcolony/test/executionbase TestW19AC8LedgerCarriesReferencesOnly
+pass cardcolony/test/executionbase TestW19AC9AssemblyFailClosed
+pass cardcolony/test/executionbase TestW19AC10BatchFaultUnknownFateVerbatim
+pass cardcolony/test/executionbase TestAC5ConstructionFailsClosedWithoutBounds
+adapter_test.go:669: T7 PASS stored payload has no run_id key; Replay RunID=0, no error
+pass cardcolony/components/core/executionbase/s1journal TestT7AbsentRunIDCompatible
+pass cardcolony/test/executionbase TestAC5InboxRecordBound
+pass cardcolony/test/executionbase TestAC5PartitionBoundIsPerSession
+pass cardcolony/test/executionbase TestAC5ByteBounds
+pass cardcolony/test/executionbase TestAC5JournalVerdictsPropagate
+pass cardcolony/test/executionbase TestAC5ClosedInboxRejects
+adapter_test.go:744: T8-abc PASS journal_corrupt loc=map[raw_run_id:abc seq:1 session:sess-909] facts=nil
+pass cardcolony/test/executionbase TestPermitRequiredForConsumption
+pass cardcolony/test/executionbase TestRebuildOverBound
+adapter_test.go:744: T8-empty PASS journal_corrupt loc=map[raw_run_id: seq:1 session:sess-909] facts=nil
+pass cardcolony/test/executionbase TestW05AC1SessionCancelRecordsComplete
+pass cardcolony/components/core/executionbase/s1journal TestT8InvalidRunIDStringRejected
+pass cardcolony/test/executionbase TestW05AC1AgentCancelRecordsAllCovered
+pass cardcolony/test/executionbase TestW05AC1EmptyCoverageYieldsZeroRecords
+pass cardcolony/test/executionbase TestW05CancelRecordFailureExposedNotFatal
+adapter_test.go:795: Replay: code=replay_all_skipped loc=map[agent:ag-909 read:1 record_types:map[runid_probe_event:1] skipped:1] — numeric run_id must not be rejected
+--- FAIL: TestT9NumericRunIDCompatible (0.49s)
+fail cardcolony/components/core/executionbase/s1journal TestT9NumericRunIDCompatible
+pass cardcolony/test/executionbase TestW05RunFactsReplayToleratedNotRebuilt
+pass cardcolony/test/executionbase TestW05PostMarkAppendGetsNoCancelRecord
+cleanup_test.go:102: reading: {"agent":"a1","cleanable":false,"facts":1,"high":{"stream":"a1","seq":1},"classes":[{"class":"unprocessed_entry","state":"counted","open":1,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"stream_o
+pass cardcolony/test/executionbase TestW18AC1UnprocessedEntry
+cleanup_test.go:133: reading: {"agent":"a1","cleanable":false,"facts":1,"high":{"stream":"a1","seq":1},"classes":[{"class":"unprocessed_entry","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":1,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"stream_o
+pass cardcolony/test/executionbase TestW18AC1GeneratedUndelivered
+cleanup_test.go:157: reading: {"agent":"a1","cleanable":false,"facts":2,"high":{"stream":"a1","seq":2},"classes":[{"class":"unprocessed_entry","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":1,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"stream_o
+pass cardcolony/test/executionbase TestW18AC1DeliveredUnran
+cleanup_test.go:195: reading: {"agent":"a1","cleanable":false,"facts":5,"high":{"stream":"a1","seq":5},"classes":[{"class":"unprocessed_entry","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":1,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"stream_o
+pass cardcolony/test/executionbase TestW18AC1RanUnaccepted
+cleanup_test.go:227: reading: {"agent":"a1","cleanable":false,"facts":2,"high":{"stream":"a1","seq":2},"classes":[{"class":"unprocessed_entry","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":1,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"stream_o
+pass cardcolony/test/executionbase TestW18AC1UnknownAction
+adapter_test.go:879: T10 PASS replay Pos == receipt Pos per fact: [{Stream:L:sess-a Seq:1} {Stream:L:sess-a Seq:2} {Stream:L:sess-b Seq:1}]
+cleanup_test.go:263: reading-sourced: {"agent":"a1","cleanable":false,"facts":0,"high":{"stream":"","seq":0},"classes":[{"class":"unprocessed_entry","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":1,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"st
+cleanup_test.go:282: reading-unbound: {"agent":"a1","cleanable":false,"facts":0,"high":{"stream":"","seq":0},"classes":[{"class":"unprocessed_entry","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"unvouched","open":0,"basis":"no_fact_source"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"st
+pass cardcolony/test/executionbase TestW18AC1BackfillPending
+pass cardcolony/components/core/executionbase/s1journal TestT10ReplayBackfillsStreamPos
+fail cardcolony/components/core/executionbase/s1journal 
+cleanup_test.go:379: reading-clean: {"agent":"a1","cleanable":true,"facts":20,"high":{"stream":"a1","seq":20},"classes":[{"class":"unprocessed_entry","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"s
+pass cardcolony/test/executionbase TestW18AC2AllSettledCleanable
+cleanup_test.go:473: reading-wake: {"agent":"a1","cleanable":false,"facts":3,"high":{"stream":"a1","seq":3},"classes":[{"class":"unprocessed_entry","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":1,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"str
+cleanup_test.go:473: reading-run: {"agent":"a1","cleanable":false,"facts":1,"high":{"stream":"a1","seq":1},"classes":[{"class":"unprocessed_entry","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":1,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"stre
+cleanup_test.go:473: reading-inject: {"agent":"a1","cleanable":false,"facts":2,"high":{"stream":"a1","seq":2},"classes":[{"class":"unprocessed_entry","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":1,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":1,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"s
+cleanup_test.go:473: reading-lease: {"agent":"a1","cleanable":false,"facts":1,"high":{"stream":"a1","seq":1},"classes":[{"class":"unprocessed_entry","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":1,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"st
+cleanup_test.go:473: reading-mark: {"agent":"a1","cleanable":false,"facts":1,"high":{"stream":"a1","seq":1},"classes":[{"class":"unprocessed_entry","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":1,"basis":"mark_no_clear"},{"class":"str
+cleanup_test.go:473: reading-stream: {"agent":"a1","cleanable":false,"facts":2,"high":{"stream":"a1","seq":2},"classes":[{"class":"unprocessed_entry","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":1,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"s
+pass cardcolony/test/executionbase TestW18AC2EveryOpenClassBlocks
+cleanup_test.go:502: unreadable: executionbase: execlog.clean_read: rebuild_unreadable map[agent:a1 sink_code:journal_fault]
+pass cardcolony/test/executionbase TestW18AC3UnreadableLog
+cleanup_test.go:529: lagged: executionbase: execlog.clean_read: projection_lagged map[agent:a1 axis:entry_projected pos:{a1 2}]
+cleanup_test.go:538: reading-reopened: {"agent":"a1","cleanable":false,"facts":2,"high":{"stream":"a1","seq":2},"classes":[{"class":"unprocessed_entry","state":"counted","open":2,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":
+pass cardcolony/test/executionbase TestW18AC3ProjectionLagged
+cleanup_test.go:568: unbound: executionbase: inbox.clean_read: config_invalid map[field:execlog]
+cleanup_test.go:581: source-fault: executionbase: execlog.clean_read: backfill_unreadable map[agent:a1 sink_code:sink_boom]
+pass cardcolony/test/executionbase TestW18AC3IndexNotReady
+cleanup_test.go:670: AC4 scan: journal/fs mutations, substrate writes, goroutines — 0 hits
+pass cardcolony/test/executionbase TestW18AC4NoErasePaths
+cleanup_test.go:693: AC7 scan: sleeps/tickers/goroutines/unbounded registries — 0 hits
+pass cardcolony/test/executionbase TestW18AC7NoGrowOnlyOrBusyWait
+cleanup_test.go:727: reading-1: {"agent":"a1","cleanable":false,"facts":4,"high":{"stream":"a1","seq":4},"classes":[{"class":"unprocessed_entry","state":"counted","open":1,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":1,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":1,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":1,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"stream
+cleanup_test.go:728: reading-3: {"agent":"a1","cleanable":false,"facts":4,"high":{"stream":"a1","seq":4},"classes":[{"class":"unprocessed_entry","state":"counted","open":1,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":1,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":1,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":1,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"stream
+cleanup_test.go:751: reads x3: journal 4 facts, waits 0, live 2 — unchanged
+pass cardcolony/test/executionbase TestW18AC8PureRead
+cleanup_test.go:773: reading-before: {"agent":"a1","cleanable":false,"facts":3,"high":{"stream":"a1","seq":3},"classes":[{"class":"unprocessed_entry","state":"counted","open":1,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":1,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"s
+cleanup_test.go:774: reading-after: {"agent":"a1","cleanable":false,"facts":3,"high":{"stream":"a1","seq":3},"classes":[{"class":"unprocessed_entry","state":"counted","open":1,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":1,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"counted","open":0,"basis":"external_pending"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"st
+pass cardcolony/test/executionbase TestW18ReopenJournalReading
+cleanup_test.go:798: reading: {"agent":"a1","cleanable":false,"facts":0,"high":{"stream":"","seq":0},"classes":[{"class":"unprocessed_entry","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"generated_undelivered","state":"counted","open":0,"basis":"created_no_entry"},{"class":"delivered_unran","state":"counted","open":0,"basis":"entry_no_consume"},{"class":"ran_unaccepted","state":"counted","open":0,"basis":"consume_no_result"},{"class":"unknown_action","state":"counted","open":0,"basis":"inflight_no_return"},{"class":"backfill_pending","state":"unvouched","open":0,"basis":"no_fact_source"},{"class":"wake_pending","state":"counted","open":0,"basis":"queued_no_merge"},{"class":"run_open","state":"counted","open":0,"basis":"start_no_end"},{"class":"inject_open","state":"counted","open":0,"basis":"accepted_no_closure"},{"class":"lease_open","state":"counted","open":0,"basis":"acquire_no_termination"},{"class":"mark_open","state":"counted","open":0,"basis":"mark_no_clear"},{"class":"stream_ope
+pass cardcolony/test/executionbase TestW18ClassTableDeclared
+pass cardcolony/test/executionbase TestW04AC1SessionStopZeroSelfStart
+pass cardcolony/test/executionbase TestW04AC2OtherSessionUnaffected
+pass cardcolony/test/executionbase TestW04AC3NamedInputStartsNewRun
+pass cardcolony/test/executionbase TestW04AC4AgentHoldZeroRunsUnderThreePressures
+pass cardcolony/test/executionbase TestW04AC5HoldCoversLateSessions
+pass cardcolony/test/executionbase TestW04AC6ContinueScopeSessionOnly
+pass cardcolony/test/executionbase TestW04AC7AgentContinueReleasesAll
+pass cardcolony/test/executionbase TestW04AC8NoDedicatedResumeMechanism
+pass cardcolony/test/executionbase TestW04ConsumeGateRefusedUnderMark
+pass cardcolony/test/executionbase TestW04ParkedConsumerReleasedByMark
+pass cardcolony/test/executionbase TestW04GateScopeProvenance
+pass cardcolony/test/executionbase TestW06AC1FourStatesIndependentFacts
+pass cardcolony/test/executionbase TestW06AC2NotRunStopsAtDelivered
+pass cardcolony/test/executionbase TestW06AC3DeliveredIsNotRunNorResolved
+pass cardcolony/test/executionbase TestW06AC4IdenticalSubmissionsIndependentWrites
+pass cardcolony/test/executionbase TestW06AC5SeqCompareCrossDomainRefused
+pass cardcolony/test/executionbase TestW06AC6MachineOnlyVocab
+pass cardcolony/test/executionbase TestW06DeliverRefusalsZeroSideEffects
+pass cardcolony/test/executionbase TestW06CommitResultRefusals
+pass cardcolony/test/executionbase TestW06TimelineUnknownRefs
+pass cardcolony/test/executionbase TestW06DeliveryFactsReplayTolerated
+pass cardcolony/test/executionbase TestW06DeliverUnderCoverageLandsNotRun
+pass cardcolony/test/executionbase TestFirstRunRealS1AnchorAndRunStart
+pass cardcolony/test/executionbase TestFirstRunSecondAndRestartRefuse
+pass cardcolony/test/executionbase TestFirstRunTwoAgentsDistinctSessions
+pass cardcolony/test/executionbase TestFirstRunAnchorWriteRefusedNoRun
+pass cardcolony/test/executionbase TestFirstRunRefusalClasses
+pass cardcolony/test/executionbase TestFirstRunFileJournalSuccessShape
+pass cardcolony/test/executionbase TestFirstRunConcurrentSingleWinner
+pass cardcolony/test/executionbase TestFirstRunSecondRunSameSessionKeepsSingleAnchor
+pass cardcolony/test/executionbase TestAC1SessionIsolationAndParallel
+pass cardcolony/test/executionbase TestAC2CrashDurability
+pass cardcolony/test/executionbase TestAC3SameSessionSingleActiveRun
+pass cardcolony/test/executionbase TestAC3HeldPermitNamedRefusalAndParallelSessions
+pass cardcolony/test/executionbase TestAC4NamedWaits
+pass cardcolony/test/executionbase TestW05AC2InflightReturnLandsMarked
+pass cardcolony/test/executionbase TestW05AC2UncoveredReturnLandsUnmarked
+pass cardcolony/test/executionbase TestW05AC3ReturnArrivalDrivesNothing
+pass cardcolony/test/executionbase TestW05InflightRefusals
+pass cardcolony/test/executionbase TestW14AC1ActiveRunAccepts
+pass cardcolony/test/executionbase TestW14AC1QueuedWakeAccepts
+pass cardcolony/test/executionbase TestW14AC1NoThirdCondition
+pass cardcolony/test/executionbase TestW14AC2NamedRejectionLeavesZero
+pass cardcolony/test/executionbase TestW14AC2RejectedIsNotRedelivered
+pass cardcolony/test/executionbase TestW14AC3SessionStopRejects
+pass cardcolony/test/executionbase TestW14AC3AgentStopRejectsAll
+pass cardcolony/test/executionbase TestW14AC3StopDominatesAnActiveRun
+pass cardcolony/test/executionbase TestW14AC4RunEndClosesUndelivered
+pass cardcolony/test/executionbase TestW14AC4StopCancelsWakeAnchor
+pass cardcolony/test/executionbase TestW14AC4InboxCloseClosesUndelivered
+pass cardcolony/test/executionbase TestW14AC4AnchorDiesInsideAcceptWindow
+inject_test.go:554: conservation readings: issued=1 accepted=1 rejected=0 faulted=0 delivered=0 undelivered=1 live=0
+pass cardcolony/test/executionbase TestW14AC4AnchorDiesConservation
+pass cardcolony/test/executionbase TestW14AC4DeliverWriteFailures
+pass cardcolony/test/executionbase TestW14TakeDeliversInPlace
+pass cardcolony/test/executionbase TestW14TakeUsesTheConsumeGate
+pass cardcolony/test/executionbase TestW14WakeAnchorRebindsOntoNextRun
+pass cardcolony/test/executionbase TestW14SessionPartition
+pass cardcolony/test/executionbase TestW14InjectionWritesNoEntry
+pass cardcolony/test/executionbase TestW14ReplayToleratesNeverRebuilds
+pass cardcolony/test/executionbase TestW14JournalRefusalOnAccept
+pass cardcolony/test/executionbase TestW14ReceiptPushFailureExposed
+pass cardcolony/test/executionbase TestW14BoundSetDualLimit
+pass cardcolony/test/executionbase TestW14InjectIDLiveUnique
+pass cardcolony/test/executionbase TestW14MalformedAndConfig
+pass cardcolony/test/executionbase TestW14Conservation
+pass cardcolony/test/executionbase TestW14ConcurrentSessions
+pass cardcolony/test/executionbase TestW14StaticSeparateIndependentEntries
+pass cardcolony/test/executionbase TestR2RunEndRejectSurfacesS1ReasonInLoc
+pass cardcolony/test/executionbase TestR2RunEndAuditRefMissingStaysFault
+pass cardcolony/test/executionbase TestR2ReplayMixedStreamFiltersForeignTypes
+pass cardcolony/test/executionbase TestR2ReplayCleanStreamSkipsNothing
+pass cardcolony/test/executionbase TestR2ReplayAllSkippedFailsNamed
+pass cardcolony/test/executionbase TestJournalRejectSurfacesS1Reason
+pass cardcolony/test/executionbase TestJournalFaultKeepsFaultClass
+pass cardcolony/test/executionbase TestReplayFiltersForeignRecordTypes
+pass cardcolony/test/executionbase TestReplayCleanStreamSkipsNothing
+pass cardcolony/test/executionbase TestReplayAllSkippedFailsNamed
+pass cardcolony/test/executionbase TestW07AC1LeaseHeldParallelRuns
+pass cardcolony/test/executionbase TestW07AC2ThreeTerminationsDistinctFacts
+pass cardcolony/test/executionbase TestW07AC3IdentityUnconfirmedNotExecutable
+pass cardcolony/test/executionbase TestW07AC4HeartbeatFailureOnlyUnknown
+pass cardcolony/test/executionbase TestW07AC5WindDownBlocksSecondInstance
+pass cardcolony/test/executionbase TestW07AC6MachineOnlyVocab
+pass cardcolony/test/executionbase TestW07ConfigFailClosed
+pass cardcolony/test/executionbase TestW07RenewAndExpiryBoundary
+pass cardcolony/test/executionbase TestW07TakeoverRefusals
+pass cardcolony/test/executionbase TestW07AcquireWaitHeldThenGranted
+pass cardcolony/test/executionbase TestW07LeaseFactsReplayTolerated
+pass cardcolony/test/executionbase TestW07SelfAcquireRefused
+pass cardcolony/test/executionbase TestW07LeaseStatsConserved
+pass cardcolony/test/executionbase TestM1WakeVerdictRetryable
+pass cardcolony/test/executionbase TestM1DeliverVerdictRetryable
+pass cardcolony/test/executionbase TestM1InjectVerdictRetryable
+pass cardcolony/test/executionbase TestM1StopVerdictRetryable
+pass cardcolony/test/executionbase TestM1ReturnVerdictRetryable
+m2b_s2_fence_test.go:58: M2B_CASE1 code=line_unbound error_code=line_unbound appends=0
+pass cardcolony/test/executionbase TestM2BLineFenceUnboundRefusesWithZeroAppends
+m2b_s2_fence_test.go:83: M2B_CASE2 code=line_state_unconfirmable error_code=line_state_unconfirmable appends=0
+pass cardcolony/test/executionbase TestM2BLineFenceReadFailureRefusesWithZeroAppends
+m2b_s2_fence_test.go:105: M2B_CASE3 code= generated=accepted appends=2 fence=(7,3)
+pass cardcolony/test/executionbase TestM2BLineFenceCurrentValueAdmitsRequest
+m2b_s2_fence_test.go:133: M2B_CASE4 code=gate_denied gate_reason=channel_stale appends=0
+pass cardcolony/test/executionbase TestM2BLineFenceMismatchDeniedChannelStale
+pass cardcolony/test/executionbase TestM3AgentStopSurvivesReopen
+pass cardcolony/test/executionbase TestM3SessionStopSurvivesReopen
+pass cardcolony/test/executionbase TestM3ClearBeforeReopenReleases
+pass cardcolony/test/executionbase TestM3MixedMarksConvergeByOrder
+pass cardcolony/test/executionbase TestM3BadStopFactNamedError
+pass cardcolony/test/executionbase TestW17AC1RunFormsSurviveUntilDriverEnds
+pass cardcolony/test/executionbase TestW17AC2StaticNoRunEndHeuristics
+pass cardcolony/test/executionbase TestW17AC3MachineReadings
+pass cardcolony/test/executionbase TestW17AC3HeartbeatSeparateFromRun
+pass cardcolony/test/executionbase TestW17AC4UserSideFieldSet
+pass cardcolony/test/executionbase TestW17AC5SessionRunDerivation
+pass cardcolony/test/executionbase TestW17AC5CardRunAggregate
+pass cardcolony/test/executionbase TestW17AC5RestartDerivesFromRecord
+pass cardcolony/test/executionbase TestW17AC6MessageWriteFailureScoped
+pass cardcolony/test/executionbase TestW17AC7ClosedStateVocabulary
+pass cardcolony/test/executionbase TestW17AC8NoDisplayFields
+pass cardcolony/test/executionbase TestW17AC10ReadOnlySurface
+pass cardcolony/test/executionbase TestW17EndDeclaresTerminalOutcome
+pass cardcolony/test/executionbase TestW17EndFailedFactShape
+pass cardcolony/test/executionbase TestW17ObserverBindingAndRefusals
+pass cardcolony/test/executionbase TestW13AC1PermitCloseEvictsOwnOrphansOnly
+pass cardcolony/test/executionbase TestW13AC1AC3OrphanReadbackAbandoned
+pass cardcolony/test/executionbase TestW13AC1SuccessorRefusalsFromJournal
+pass cardcolony/test/executionbase TestW13AC3ExistingTerminalsReadbackUnregressed
+pass cardcolony/test/executionbase TestW13AC1UncommittedAbandonKeepsRegistration
+pass cardcolony/test/executionbase TestW13AC1RacingEndStreamAndCloseSingleTerminal
+pass cardcolony/test/executionbase TestW13AC5RegistryBaselineAcrossOrphanCycles
+pass cardcolony/test/executionbase TestW13AC1InFlightCallsUntouchedByClose
+pass cardcolony/test/executionbase TestOwnershipOwnedDeliverExecutes
+pass cardcolony/test/executionbase TestOwnershipOwnedWakeExecutes
+pass cardcolony/test/executionbase TestOwnershipNotOwnedFallsBackToLineRoute
+pass cardcolony/test/executionbase TestOwnershipNotOwnedWakeFallsBack
+pass cardcolony/test/executionbase TestOwnershipUnavailableCarriesFactVerbatim
+pass cardcolony/test/executionbase TestOwnershipOutOfSetResultCarriedVerbatim
+pass cardcolony/test/executionbase TestOwnershipSessionSwapChangesAnswer
+pass cardcolony/test/executionbase TestOwnershipProviderDeclinesDeniedByName
+pass cardcolony/test/executionbase TestOwnershipEmptyPrincipalIDDeniedByName
+pass cardcolony/test/executionbase TestOwnershipBadPrincipalSourceDeniedByName
+pass cardcolony/test/executionbase TestOwnershipBindRefusals
+pass cardcolony/test/executionbase TestOwnershipUnwiredPortIsUnavailableNotAllowed
+pass cardcolony/test/executionbase TestOwnershipEmptyWorkIDSkipsPort
+pass cardcolony/test/executionbase TestOwnershipPublicInputsCarryNoPrincipalFields
+pass cardcolony/test/executionbase TestW28AC1QueuedCountFirstLastVerbatim
+pass cardcolony/test/executionbase TestW28AC2HeldPermitZeroesSession
+pass cardcolony/test/executionbase TestW28AC3NoCrossScopeMixing
+pass cardcolony/test/executionbase TestW28AC4UnreadableIsNamedNotZero
+pass cardcolony/test/executionbase TestW28AC5RebuildableConsistent
+pass cardcolony/test/executionbase TestW28StopHoldStillReports
+pass cardcolony/test/executionbase TestW28AC6UserSideWhitelistClean
+pass cardcolony/test/executionbase TestW08AC1JudgeAndReleaseDistinctFacts
+pass cardcolony/test/executionbase TestW08AC2UnconfirmedIdentityNoSecondInstance
+pass cardcolony/test/executionbase TestW08AC3SessionMutexAndParallelSessions
+pass cardcolony/test/executionbase TestW08AC4RecoveryWritesOnlyTwoFactKinds
+pass cardcolony/test/executionbase TestW08AC5RestartReadsCommittedSetVerbatim
+pass cardcolony/test/executionbase TestW08AC6NoAutomaticRecoveryPath
+pass cardcolony/test/executionbase TestW08AC7HalfBatchNeverReadsComplete
+pass cardcolony/test/executionbase TestW08AC8RestartEmitsNoState
+pass cardcolony/test/executionbase TestW08AC9MachineOnlyVocab
+pass cardcolony/test/executionbase TestW08ReapNoneOnCleanRecord
+pass cardcolony/test/executionbase TestW08ReapRefusalsNamedZeroEffects
+pass cardcolony/test/executionbase TestW08ReapConfigFailClosed
+pass cardcolony/test/executionbase TestW08ReapMalformedRequestRefused
+pass cardcolony/test/executionbase TestW08AbandonedReadOnly
+pass cardcolony/test/executionbase TestW08ReapRecordCorruptFailsClosed
+pass cardcolony/test/executionbase TestW08ReapSecondCallFindsNone
+pass cardcolony/test/executionbase TestW08ReapStatsConserved
+pass cardcolony/test/executionbase TestRunStartBindRefusals
+pass cardcolony/test/executionbase TestRunStartUnboundRefusesAllFourPaths
+pass cardcolony/test/executionbase TestRunStartRefusalMatrix
+pass cardcolony/test/executionbase TestRunStartFirstRunZeroAnchorOnRefusal
+pass cardcolony/test/executionbase TestRunStartPermitCarriesSnapshot
+pass cardcolony/test/executionbase TestRunStartPermitDeepCopiesSessions
+pass cardcolony/test/executionbase TestRunStartSnapshotImmutableAcrossSave
+pass cardcolony/test/executionbase TestRunStartWakeQueueDoesNotRead
+pass cardcolony/test/executionbase TestRunStartClaimRunDoesNotRead
+pass cardcolony/test/executionbase TestRunIndexEmptyAndClosed
+pass cardcolony/test/executionbase TestRunIndexLiveEntries
+pass cardcolony/test/executionbase TestRunIndexReadsNoJournal
+pass cardcolony/test/executionbase TestRunStartConcurrentSnapshotsNoMix
+pass cardcolony/test/executionbase TestRunStartFirstRunPostAnchorRecheck
+pass cardcolony/test/executionbase TestStaticNoPollingAndNoBackgroundWork
+pass cardcolony/test/executionbase TestStaticNoDisplayVocabNames
+pass cardcolony/test/executionbase TestAC1SessionScopeAppliesAndCovers
+pass cardcolony/test/executionbase TestAC1SessionNotOwnedRejectedZeroEffects
+pass cardcolony/test/executionbase TestAC2AgentScopeAppliesAndCoversAllKnown
+pass cardcolony/test/executionbase TestAC2AgentMismatchRejected
+pass cardcolony/test/executionbase TestAC3IllegalScopesRejectedBeforeSideEffects
+pass cardcolony/test/executionbase TestAC4TriplePreservedVerbatim
+pass cardcolony/test/executionbase TestAC5StepCountersFreezeOnSessionStop
+pass cardcolony/test/executionbase TestAC5StoppedSessionNeverStarts
+pass cardcolony/test/executionbase TestAC5AgentHoldCancelsPreExistingTokenAndDone
+pass cardcolony/test/executionbase TestAC6JournalFailuresStillStop
+pass cardcolony/test/executionbase TestAC6AuditFailureStillStops
+pass cardcolony/test/executionbase TestAC7NoProcessTerminationCalls
+pass cardcolony/test/executionbase TestStopAssemblyFailsClosed
+pass cardcolony/test/executionbase TestStopOnClosedInboxRejected
+pass cardcolony/test/executionbase TestClearReleasesMarks
+pass cardcolony/test/executionbase TestOwnerUnreadableFaults
+pass cardcolony/test/executionbase TestStopFactsReplayRebuildsMarks
+pass cardcolony/test/executionbase TestW05AC4CommittedRecordsByteIdentical
+pass cardcolony/test/executionbase TestW05AC5TruncatedStreamNeverMarkedComplete
+pass cardcolony/test/executionbase TestW05StreamRefusals
+pass cardcolony/test/executionbase TestW11AC1TerminalEvictsOnlyEnded
+pass cardcolony/test/executionbase TestW11AC1EvictedIDRefusalsFromJournal
+pass cardcolony/test/executionbase TestW11AC3EvictedStreamsReadbackAllTerms
+pass cardcolony/test/executionbase TestW11AC1UncommittedTerminalKeepsRegistration
+pass cardcolony/test/executionbase TestW11AC1TerminatedIDRefusedAfterReopen
+pass cardcolony/test/executionbase TestW11AC4RegistryReturnsToBaseline
+pass cardcolony/test/executionbase TestW16AC0PartialLimitsFailsClosed
+pass cardcolony/test/executionbase TestW16AC0dConstructedAlwaysEnforces
+pass cardcolony/test/executionbase TestW16AC1CallsBoundRejectsAndRecycles
+pass cardcolony/test/executionbase TestW16AC1OtherTargetsContinueAtBound
+pass cardcolony/test/executionbase TestW16AC2StreamsCountBoundNeverEvicts
+pass cardcolony/test/executionbase TestW16AC2StreamsByteBoundZeroSideEffects
+pass cardcolony/test/executionbase TestW16AC3RetryableTableTotalAndConsistent
+pass cardcolony/test/executionbase TestW16AC4ColdBoundRefusesNotQueues
+pass cardcolony/test/executionbase TestW16AC4ColdScanNeverBlocksHotPath
+pass cardcolony/test/executionbase TestW20AC1_GatedExecution
+pass cardcolony/test/executionbase TestW20AC3_GateDenyNoExecute
+pass cardcolony/test/executionbase TestW20AC1_ProofClasses
+pass cardcolony/test/executionbase TestW20AC2_UnboundRefusesAllThree
+pass cardcolony/test/executionbase TestW20AC4_LineVersionAdvanceRejectsOldProof
+pass cardcolony/test/executionbase TestW21AC1TwoTreeQueuesLocksDistinguishable
+pass cardcolony/test/executionbase TestW21AC2IntraTreeSessionsParallelAcrossTrees
+pass cardcolony/test/executionbase TestW21AC3SingleSharedRecordKernel
+pass cardcolony/test/executionbase TestW21AC3StaticNoSecondWriteFace
+pass cardcolony/test/executionbase TestW21AC4BackpressureNoCrossTreeDrag
+pass cardcolony/test/executionbase TestW24ACaFactoryReleaseReallyReleases
+pass cardcolony/test/executionbase TestW24ACbUnwiredJournalReturnsNamedCode
+pass cardcolony/test/executionbase TestW24ACdFailClosedSurvivesFactory
+pass cardcolony/test/executionbase TestAC1SingleWakeEntryAndSingleGrantSite
+pass cardcolony/test/executionbase TestAC1WakeVerdictIsRequesterView
+pass cardcolony/test/executionbase TestAC2ActiveRunWakesMergeConserve
+pass cardcolony/test/executionbase TestAC2AcquireAlsoSatisfiesPending
+pass cardcolony/test/executionbase TestAC2PendingBoundExplicitRefusal
+pass cardcolony/test/executionbase TestAC3ParallelSessionsEachRun
+pass cardcolony/test/executionbase TestAC4MergePreservesInputs
+pass cardcolony/test/executionbase TestAC5VerdictsMachineReadable
+pass cardcolony/test/executionbase TestWakerAssemblyFailsClosed
+pass cardcolony/test/executionbase TestClaimRunIsClaimNotStart
+pass cardcolony/test/executionbase TestAC5WakePathNoWaiting
+pass cardcolony/test/executionbase TestW15AC1ExecLogBindsOnce
+pass cardcolony/test/executionbase TestW15AC1WakeReceiptsRoundTrip
+pass cardcolony/test/executionbase TestW15AC1AcquirePathsWriteStart
+pass cardcolony/test/executionbase TestW15AC1RunEndOnceAndExposed
+pass cardcolony/test/executionbase TestW15AC1QueuedWriteRejectedExposed
+watermark_test.go:359: journal: {"kind":"run_started","agent":"a1","session":"s1","entry_id":"","ref":{"stream":"","seq":0},"request_id":"rq-1","at":1796048374704245600,"run_id":1,"pos":{"stream":"a1","seq":1}}
+watermark_test.go:359: journal: {"kind":"wake_queued","agent":"a1","session":"s1","entry_id":"","ref":{"stream":"","seq":0},"request_id":"rq-2","pending_id":1,"at":1796048374731475700,"run_id":1,"pos":{"stream":"a1","seq":2}}
+watermark_test.go:359: journal: {"kind":"run_ended","agent":"a1","session":"s1","entry_id":"","ref":{"stream":"","seq":0},"at":1796048374755096400,"run_id":1,"pos":{"stream":"a1","seq":3}}
+pass cardcolony/test/executionbase TestW15AC1UnboundStillWritesReceipts
+pass cardcolony/test/executionbase TestW15AC1UnboundReadsConfigInvalid
+pass cardcolony/test/executionbase TestW15AC1RejectedWakeWritesNothing
+pass cardcolony/test/executionbase TestW15AC1FiveCategoriesOneLog
+pass cardcolony/test/executionbase TestW15AC2WatermarkFold
+pass cardcolony/test/executionbase TestW15AC2ReopenRebuildsIdentical
+pass cardcolony/test/executionbase TestW15AC2RebuildFailures
+pass cardcolony/test/executionbase TestW15AC3SettlementIdenticalReassembly
+pass cardcolony/test/executionbase TestW15AC4SettlementNeverPretends
+pass cardcolony/test/executionbase TestW15SettlementClasses
+pass cardcolony/test/executionbase TestW15RunFactOrdering
+pass cardcolony/test/executionbase TestW15ForeignAgentIgnored
+pass cardcolony/test/executionbase TestW15StaticNewFilesClean
+pass cardcolony/test/executionbase TestW25bMultiStreamGrouping
+pass cardcolony/test/executionbase 

@@ -1,0 +1,72 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+
+	"cardcolony/components/core/executionbase"
+	"cardcolony/components/core/executionbase/testsupport"
+	"cardcolony/components/runtime/adapter/baseline"
+	"cardcolony/components/shell/ports"
+)
+
+// Exercise the same session before and after a second anchor becomes visible.
+// Use the real shell writer, index, bindings and kernel. Only the gate's
+// authority facts are a permissive fixture; no runtime or model is needed.
+func TestExternalS2ExplicitSession(t *testing.T) {
+	const work = "external-s2-session"
+	k, inbox, releaseKernel, releaseInbox := rundriveSpawnMode(t, t.TempDir(), work, false)
+	defer releaseKernel()
+	defer releaseInbox()
+	gate, err := testsupport.NewAdmittingGate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.Bind(inbox); err != nil {
+		t.Fatal(err)
+	}
+	waker, we := inbox.NewWaker(executionbase.WakeConfig{Pending: s2WakePendingBound})
+	if we != nil {
+		t.Fatal(we)
+	}
+	injector, ie := inbox.NewInjector(executionbase.InjectConfig{Bound: s2InjectBound, Sink: &injectReceiptSink{}})
+	if ie != nil {
+		t.Fatal(ie)
+	}
+	index := &sessionIndex{api: k, workID: work}
+	delivery := &s2Bindings{}
+	if err := delivery.fill(inbox, gate.Gate, waker, injector, index.runSessions); err != nil {
+		t.Fatal(err)
+	}
+	writer := newUserDeliveryWriter(newKernelRecordWriter(k), delivery, inbox.Agent())
+	for i, added := range []string{"conversation-a", "conversation-b"} {
+		if err := baseline.EnsureSessionAnchor(k, inbox.Agent(), added, work, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := index.fill(); err != nil {
+			t.Fatal(err)
+		}
+		sessions := index.runSessions(inbox.Agent())
+		if len(sessions) != i+1 {
+			t.Fatalf("unexpected authoritative sessions: %v", sessions)
+		}
+		req := ports.WriteRequest{Face: ports.FaceC, SessionID: "conversation-a",
+			RecordType: "message", ContractVer: 1, WorkID: work, AgentID: inbox.Agent(),
+			IdemKey: fmt.Sprintf("session-a-input-%d", i), AuditRef: fmt.Sprintf("review-%d", i),
+			Payload: json.RawMessage(`{"role":"user","body":"hello","completion":"complete"}`)}
+		receipt, err := writer.Submit(req)
+		if err != nil || receipt.Status != ports.WriteStatusAccepted || receipt.Scope != req.SessionID {
+			t.Fatalf("shell's S1 write: receipt=%+v err=%v", receipt, err)
+		}
+		readings := writer.snapshot()
+		if len(readings) != i+1 {
+			t.Fatalf("expected a delivery attempt per write: %v", readings)
+		}
+		r := readings[i]
+		t.Logf("sessions=%v requested=%s S1=%s@%s delivery=%s reason=%s", sessions, req.SessionID, receipt.Status, receipt.Scope, r.Result, r.Reason)
+		if r.Result != "delivered" {
+			t.Errorf("adding another conversation must preserve delivery to the explicit session")
+		}
+	}
+}

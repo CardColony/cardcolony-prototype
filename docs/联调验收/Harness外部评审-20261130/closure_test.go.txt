@@ -1,0 +1,111 @@
+package harness
+
+import (
+	"fmt"
+	"testing"
+)
+
+// Keep both source events, the policy identity, the target, and the action
+// fixed. The policy author's count threshold is the only variable.
+func TestExternalReviewPolicyOwnsRepeat(t *testing.T) {
+	const typ = "external.review.signal"
+	for _, tc := range []struct {
+		threshold int
+		want      int
+	}{{1, 2}, {2, 1}, {3, 0}} {
+		t.Run(fmt.Sprintf("threshold_%d", tc.threshold), func(t *testing.T) {
+			p := polThen(mkPol("p.review.repeat", ScopeCard, "", rCount(typ, "gte", float64(tc.threshold)), nil, typ),
+				ActionMessage, "card.self")
+			m, release := rE2EMustBuild(t, []PolicyDefinition{p})
+			defer release()
+			for i, id := range []string{"signal-1", "signal-2"} {
+				m.ProcessEvent(rEVs(id, typ, uint64(i+1)))
+				m.Pipe().FlushDeliveries()
+			}
+			var causes []string
+			for _, record := range m.Pipe().Deliver.Sent {
+				if record.Result != ResultDelivered {
+					t.Fatalf("expected delivery at the recording port, got %s", record.Result)
+				}
+				causes = append(causes, record.Req.CausedBy)
+			}
+			t.Logf("threshold=%d inputs=[signal-1 signal-2] delivered=%d causes=%v", tc.threshold, len(causes), causes)
+			if len(causes) != tc.want {
+				t.Errorf("expected %d deliveries from the configured threshold", tc.want)
+			}
+		})
+	}
+}
+
+func TestExternalReviewTwoResolutionWindows(t *testing.T) {
+	const openType, closeType = "example.local.event", "example.other.event"
+	p := polThen(mkPol("p.res", ScopeCard, "", evNode(openType), evNode(closeType), openType, closeType), ActionMessage, "card:c9")
+	j, e, d := wired(t, &stubS2{}, &stubCards{}, p)
+	if n := len(j.HarnessEvents()); n != 0 {
+		t.Fatalf("expected fresh journal, got %d events", n)
+	}
+
+	var triggerIDs []string
+	for i, step := range []struct{ id, typ string }{
+		{"t1", openType}, {"r1", closeType}, {"t2", openType}, {"r2", closeType},
+	} {
+		event := ev(step.id, step.typ, "w1").at("c1", "s1", uint64(i+1))
+		round := j.Ingest(e, &event, nil)
+		d.Flush()
+		t.Logf("input=%s seq=%d triggers=%d resolves=%d receipts(total)=%d", step.id, i+1, len(round.Triggers), len(round.Resolves), len(d.Sent))
+		if step.typ == openType {
+			if len(round.Triggers) != 1 || len(round.Resolves) != 0 {
+				t.Fatalf("%s must open a window without resolving it", step.id)
+			}
+			triggerIDs = append(triggerIDs, round.Triggers[0].Env.EventID)
+			continue
+		}
+
+		if len(round.Triggers) != 0 || len(round.Resolves) != 1 {
+			t.Errorf("%s must resolve its own window exactly once", step.id)
+			continue
+		}
+		body := round.Resolves[0].Payload.(*HarnessResolved)
+		if body.TriggerEventRef != triggerIDs[len(triggerIDs)-1] || body.ResolveEventRef != step.id {
+			t.Errorf("wrong resolution attribution for %s: %+v", step.id, body)
+		}
+	}
+}
+
+func TestExternalReviewRelationDeliveryChain(t *testing.T) {
+	for _, kind := range []string{RelationKindManagement, RelationKindCommunication, RelationKindDependency} {
+		t.Run(kind, func(t *testing.T) {
+			const initial = "mystery.relflow"
+			a := polThen(mkPol("p.a", ScopeRelation, "", evNode(initial), nil, initial), ActionMessage, "card:c9")
+			b := polThen(mkPol("p.b", ScopeRelation, "", evNode(EventHarnessActionDelivered), nil, EventHarnessActionDelivered), ActionMessage, "card:c9")
+			j, e, d := wired(t, &stubS2{}, &stubCards{}, a, b)
+			e.linkSource = stubLinks(CardLink{Kind: kind, From: "C", To: "D"})
+			event := ev("e1", initial, "w1").g(1)
+			switch kind {
+			case RelationKindManagement:
+				event = event.rel("C", "D")
+			case RelationKindCommunication:
+				event = event.comm("C", "D")
+			case RelationKindDependency:
+				event = event.dep("C", "D")
+			}
+			j.Ingest(e, &event, nil)
+			d.Flush()
+
+			triggers := map[string]int{}
+			for _, record := range j.HarnessEvents() {
+				switch record.Env.Type {
+				case EventHarnessTriggered:
+					triggers[record.Policy]++
+				case EventHarnessActionDelivered:
+					r := record.Env
+					t.Logf("receipt for %s: card=%q parent=%q from=%q to=%q", record.Policy, r.Card, r.RelationParent, r.RelationFrom, r.RelationTo)
+				}
+			}
+			t.Logf("triggers A=%d B=%d", triggers["p.a"], triggers["p.b"])
+			if triggers["p.a"] != 1 || triggers["p.b"] != 1 {
+				t.Error("policy B should observe policy A's delivery on the same line")
+			}
+		})
+	}
+}

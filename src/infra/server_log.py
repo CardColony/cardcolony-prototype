@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import logging
 import os
-from logging.handlers import RotatingFileHandler
+import queue
+import threading
+from logging.handlers import QueueHandler, RotatingFileHandler
 from pathlib import Path
 
 #: 日志文件名（相对仓库根）。
@@ -27,6 +29,64 @@ MAX_BYTES = 16 * 1024 * 1024
 BACKUP_COUNT = 2
 #: 要挂文件 handler 的 logger（"" ＝ root）。
 _LOGGERS = ("", "uvicorn", "uvicorn.access", "uvicorn.error", "uvicorn.asgi")
+
+
+_QUEUE_MAX = 1024
+
+
+class _QueuedServerLog(QueueHandler):
+    """Move file checks, writes and rotation off the serving thread."""
+
+    def __init__(self, file_handler: RotatingFileHandler, console: list[logging.Handler]):
+        super().__init__(queue.Queue(maxsize=_QUEUE_MAX))
+        self.baseFilename = file_handler.baseFilename
+        self.console = console
+        self.dropped = 0
+        self._closing = threading.Event()
+        self._writer = threading.Thread(
+            target=self._write, args=(file_handler,), name="server-log", daemon=True,
+        )
+        self._writer.start()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # QueueHandler's default error path can write to stderr on the caller.
+        if self.queue.full() or self._closing.is_set():
+            self.dropped += 1
+            return
+        try:
+            self.enqueue(self.prepare(record))
+        except Exception:
+            self.dropped += 1
+
+    def _write(self, file_handler: RotatingFileHandler) -> None:
+        destinations = (file_handler, *self.console)
+        try:
+            while not self._closing.is_set() or not self.queue.empty():
+                try:
+                    record = self.queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                try:
+                    for handler in destinations:
+                        if record.levelno >= handler.level:
+                            try:
+                                handler.handle(record)
+                            except Exception:
+                                continue
+                finally:
+                    self.queue.task_done()
+        finally:
+            file_handler.close()
+
+    def close(self) -> None:
+        self._closing.set()
+        self._writer.join(timeout=0.5)
+        super().close()
+
+
+def dropped_logs() -> int:
+    handler = getattr(install_file_logging, "_handler", None)
+    return handler.dropped if handler is not None else 0
 
 
 def install_file_logging(repo_root: Path | str,
@@ -43,16 +103,28 @@ def install_file_logging(repo_root: Path | str,
         path = logs / "server-condense.log"
     else:
         path = logs / LOG_NAME
-    existing = getattr(install_file_logging, "_installed", None)
-    if existing == str(path):
+    root_logger = logging.getLogger()
+    existing = getattr(install_file_logging, "_handler", None)
+    if existing in root_logger.handlers and existing.baseFilename == str(path):
         return path
     h = RotatingFileHandler(path, maxBytes=MAX_BYTES, backupCount=BACKUP_COUNT,
                            encoding="utf-8")
     h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-    for name in _LOGGERS:
-        lg = logging.getLogger(name)
-        lg.addHandler(h)
-        if name == "":
-            lg.setLevel(level)
-    install_file_logging._installed = str(path)
+    console = [handler for handler in root_logger.handlers
+               if type(handler) is logging.StreamHandler]
+    if existing in root_logger.handlers:
+        console.extend(existing.console)
+        for name in _LOGGERS:
+            logging.getLogger(name).removeHandler(existing)
+        existing.close()
+    for handler in console:
+        root_logger.removeHandler(handler)
+    queued = _QueuedServerLog(h, console)
+    root_logger.addHandler(queued)
+    root_logger.setLevel(level)
+    for name in _LOGGERS[1:]:
+        logger = logging.getLogger(name)
+        if not logger.propagate:
+            logger.addHandler(queued)
+    install_file_logging._handler = queued
     return path

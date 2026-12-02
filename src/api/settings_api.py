@@ -31,6 +31,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -848,6 +849,10 @@ async def get_model_override_effective(work_id: str, card_id: str = "") -> JSONR
     那个口回**整个项目每一行**（实测 work_073 975 行 ≈ 260KB），而徽标
     只需要当前这一张卡的一个模型键。徽标改走本口后，首屏不再下载项目覆盖表。
     """
+    return await asyncio.to_thread(_read_model_override_effective, work_id, card_id)
+
+
+def _read_model_override_effective(work_id: str, card_id: str) -> JSONResponse:
     missing = _override_work_or_404(work_id)
     if missing is not None:
         return missing

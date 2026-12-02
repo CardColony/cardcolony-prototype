@@ -318,6 +318,7 @@ async def _handle_event(obj: dict, tools: list, errors: list, texts: list,
     if sub == "tool_queued":
         rec = {"id": str(ev.get("toolCallId") or ""),
                "name": str(ev.get("toolName") or ""),
+               "session_id": state.get("session_id") or "",
                "input": ev.get("input") or {},
                "status": "running", "output": ""}
         tools.append(rec)
@@ -327,8 +328,10 @@ async def _handle_event(obj: dict, tools: list, errors: list, texts: list,
         for rec in tools:
             if rec["id"] and rec["id"] == str(ev.get("toolCallId") or ""):
                 rec["status"] = "running"
+                _fire(on_event, "tool_running", {**rec, "timestamp": ev.get("timestamp")})
+                break
         return
-    if sub == "tool_completed":
+    if sub in ("tool_completed", "tool_errored"):
         cid = str(ev.get("toolCallId") or "")
         out = ""
         for part in (ev.get("result") or []):
@@ -342,9 +345,18 @@ async def _handle_event(obj: dict, tools: list, errors: list, texts: list,
             rec = {"id": cid, "name": str(ev.get("toolName") or ""),
                    "input": {}, "status": "completed", "output": ""}
             tools.append(rec)
-        rec["status"] = "completed"
+        result = ev.get("result") or []
+        failed = (sub == "tool_errored" or ev.get("isError") is True or bool(ev.get("error"))
+                  or ev.get("status") in ("failed", "error", "cancelled", "aborted")
+                  or (isinstance(result, list) and any(isinstance(part, dict)
+                      and part.get("isError") is True for part in result)))
+        rec["status"] = "error" if failed else "completed"
         rec["output"] = out
-        _fire(on_event, "tool_result", rec)
+        _fire(on_event, "tool_result", {**rec, "session_id": state.get("session_id") or "",
+                                       "timestamp": ev.get("timestamp"),
+                                       "change": ev.get("metadata"),
+                                       "native_completion": sub == "tool_completed",
+                                       "is_error": failed})
         return
     if sub == "tool_hook_blocked":
         errors.append(str(ev.get("hookOutput") or "工具被拦截"))

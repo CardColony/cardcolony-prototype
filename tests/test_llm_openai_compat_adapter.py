@@ -88,6 +88,16 @@ async def _drain(adapter, options):
     return [c async for c in adapter.stream(options)]
 
 
+async def test_opencode_usage_rejection_with_nonstandard_error_envelope(patch_transport):
+    patch_transport(lambda request: httpx.Response(
+        429, json={"data": {"message": "Usage limit reached. Wait until reset."}},
+        headers={"Retry-After": "224454"}))
+    with pytest.raises(LlmError) as exc:
+        await _drain(_adapter(vendor="opencode2"), _opts())
+    assert exc.value.failure.code == "QUOTA"
+    assert exc.value.failure.provider_retry_after_ms == 224454000
+
+
 def _opts():
     return GenerateOptions(provider="opencode", model="deepseek-chat", messages=())
 

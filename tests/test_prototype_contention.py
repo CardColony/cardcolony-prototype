@@ -4,7 +4,7 @@ import threading
 
 import httpx
 import pytest
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 
 from src.api import routes
 from src.infra import event_hub, procs
@@ -73,6 +73,73 @@ async def test_card_stream_reconnect_resumes_each_channel(sandbox, monkeypatch):
         assert sorted(json.loads(f.split("data: ")[1])["seq"] for f in frames) == [11, 21]
     finally:
         await stream.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect_at", ["idle", "sending", "send_error"])
+async def test_fanin_disconnect_joins_pumps_and_closes_upstream(monkeypatch, disconnect_at):
+    connected = asyncio.Event()
+    sending = asyncio.Event()
+    pumps = {}
+    closed = set()
+
+    class Stream(httpx.AsyncByteStream):
+        def __init__(self, host):
+            self.host = host
+
+        async def __aiter__(self):
+            pumps[self.host] = asyncio.current_task()
+            if len(pumps) == 2:
+                connected.set()
+            if self.host == "r0" and disconnect_at != "idle":
+                await connected.wait()
+                yield b"data: 1\n\n"
+            await asyncio.Future()
+
+        async def aclose(self):
+            await asyncio.sleep(0)
+            closed.add(self.host)
+
+    def upstream(request):
+        return httpx.Response(200, stream=Stream(request.url.host),
+                              headers={"Content-Type": "text/event-stream"})
+
+    async def receive():
+        await (connected if disconnect_at == "idle" else sending).wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] != "http.response.body":
+            return
+        assert message["body"] == b"data: 1\n\n"
+        if disconnect_at == "send_error":
+            raise OSError("disconnected")
+        sending.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(procs, "_RUNNER_COUNT", 2)
+    monkeypatch.setattr(procs, "runner_url", lambda i: f"http://r{i}")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        monkeypatch.setattr(procs, "_loop_clients", lambda: {"sse": client})
+        response = await procs._fanin_sse_stream("work_001", "")
+        asgi_version = "2.4" if disconnect_at == "send_error" else "2.3"
+        scope = {"type": "http", "asgi": {"spec_version": asgi_version}}
+        try:
+            if disconnect_at == "send_error":
+                with pytest.raises(ClientDisconnect):
+                    await asyncio.wait_for(response(scope, receive, send), 2)
+            else:
+                await asyncio.wait_for(response(scope, receive, send), 2)
+            assert closed == {"r0", "r1"}
+            assert all(pump.done() for pump in pumps.values())
+            assert not client.is_closed
+        finally:
+            # 断言失败时也释放旧实现遗留的测试任务。
+            await response.body_iterator.aclose()
+            for pump in pumps.values():
+                if not pump.done():
+                    pump.cancel()
+            await asyncio.gather(*pumps.values(), return_exceptions=True)
 
 
 @pytest.mark.asyncio

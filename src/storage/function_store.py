@@ -27,11 +27,12 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
 import uuid
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from . import card_db
 
@@ -808,9 +809,8 @@ async def verify_directive(work_id: str, function_id: str, directive_id: str,
 # 谁派的（delegator）、干什么（mandate）、授了什么工具（tools）、
 # 怎么算完（exit 判据）、结果（result）。
 #
-# 「何时派」由调用方/harness 决定——本层只负责：记账、幂等、
-# 惰性核退出、显式关账。**没有核对器的 exit_kind 只能显式关**；
-# 核对器只做读判定不改写 DB（effective_status 是读出来的）。
+# 「何时派」由调用方/harness 决定。本层记账，并按落盘交付或正式投票关账。
+# 未持久关账的评审席位仍可从当前票判定有效状态，signoff 和 explicit 显式关账。
 # DDL 落本层（function_ledgers 同法）——card_db 是禁改文件。
 # ============================================================
 
@@ -896,19 +896,21 @@ def _dep_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _contains_from(obj: Any, want: str, _depth: int = 0) -> bool:
-    """事件记录里递归找 from==want（记录形状不钉死，宽容扫）。"""
-    if _depth > 4 or not want:
-        return False
+def _message_senders(obj: Any, depth: int = 0) -> set[str]:
+    """兼容旧记录的嵌套 from，同时避免按每张差事重复遍历事件。"""
+    senders: set[str] = set()
+    if depth > 4:
+        return senders
     if isinstance(obj, dict):
-        for k, v in obj.items():
-            if str(k) == "from" and str(v) == want:
-                return True
-            if isinstance(v, (dict, list)) and _contains_from(v, want, _depth + 1):
-                return True
-    elif isinstance(obj, list):
-        return any(_contains_from(x, want, _depth + 1) for x in obj)
-    return False
+        if obj.get("from"):
+            senders.add(str(obj["from"]))
+        obj = obj.values()
+    elif not isinstance(obj, list):
+        return senders
+    for value in obj:
+        if isinstance(value, (dict, list)):
+            senders.update(_message_senders(value, depth + 1))
+    return senders
 
 
 def _verdict_exit(work_id: str, dep: dict[str, Any]) -> bool:
@@ -938,131 +940,59 @@ def _verdict_exit(work_id: str, dep: dict[str, Any]) -> bool:
         return False
 
 
-def _answer_exit(work_id: str, dep: dict[str, Any]) -> bool:
-    """answer 判据的退出：职能把答案**送回了派遣方**——派遣方（venue_ref）
-    的卡事件流里出现一条 from=该职能的消息事件（msg_sync 等）。
-    """
-    venue = str(dep.get("venue_ref") or "")
-    fn = str(dep.get("function_id") or "")
-    if not venue or not fn:
+class _DeliveryEvent(NamedTuple):
+    kind: str
+    timestamp: str
+    senders: set[str]
+    block: str
+
+
+def _delivery_evidence(rec: dict[str, Any]) -> _DeliveryEvent:
+    kind = str(rec.get("type") or "")
+    timestamp = str(rec.get("ts") or "")
+    if kind == "card_block_edited":
+        data = rec.get("data")
+        if isinstance(data, dict):
+            return _DeliveryEvent(kind, timestamp, {str(data.get("by") or "")},
+                                  str(data.get("block") or ""))
+        return _DeliveryEvent(kind, timestamp, set(), "")
+    return _DeliveryEvent(kind, timestamp, _message_senders(rec), "")
+
+
+def _delivery_streams(dep: dict[str, Any]) -> tuple[str, ...]:
+    venue = dep["venue_ref"]
+    if dep["exit_kind"] == "answer":
+        return (venue,) if venue else ()
+    target = dep["target_card"]
+    if dep["exit_spec"] in ("msg", "report"):
+        return tuple(card for card in dict.fromkeys((dep["delegator"], target, venue))
+                     if card and ":" not in card)
+    return (target or venue,) if target or venue else ()
+
+
+def _delivery_matches(dep: dict[str, Any], event: _DeliveryEvent) -> bool:
+    if dep["function_id"] not in event.senders:
         return False
-    try:
-        from . import event_log
-        recs = event_log.read(work_id, venue) or []
-    except Exception:  # noqa: BLE001 事件流读不到 ⇒ 当没办完
+    created = dep["created_at"]
+    if dep["exit_kind"] == "answer":
+        return (event.kind != "card_block_edited"
+                and not (created and event.timestamp and event.timestamp < created))
+    if created and event.timestamp < created:
         return False
-    created = str(dep.get("created_at") or "")
-    for rec in recs:
-        if not isinstance(rec, dict):
-            continue
-        if str(rec.get("type") or "") not in (
-                "msg_sync", "msg_answer", "msg_directive", "msg_report"):
-            continue
-        ts = str(rec.get("ts") or "")
-        if created and ts and ts < created:
-            continue
-        if _contains_from(rec, fn):
-            return True
-    return False
-
-
-def _deliverable_exit(work_id: str, dep: dict[str, Any]) -> bool:
-    """派驻/执笔差事的退出：职能**把产出落到了卡的面上**——差事创建后，
-    承载事实的那张卡的事件流里出现一条它名下的产出事实。
-
-    [两源模型 2026-11-01 · 用户令「卡面是唯一权威事实源，不需要台账」]
-    [差事卡 2026-11-01 · 落点修正] 场卡（``venue_ref``）是职能干活的
-    **场**（验收卡/执笔卡），事实落在别处：
-
-    - ``msg`` / ``report`` ：结论发给**派遣方**（``delegator``）——它的事件
-                           流里出现 from=该职能的消息（``report`` 只看
-                           msg_report；``msg`` 四种消息类型都算）。派遣方不是
-                           卡时回落 target_card → venue（旧场即对象模型）。
-    - ``cardwrite[:<块>]`` ：草稿写在**对象卡**（``target_card``）面上——
-                           它的事件流里出现 ``card_block_edited`` 且
-                           ``by=该职能``。无对象卡时回落 venue。
-    """
-    spec = str(dep.get("exit_spec") or "")
-    venue = str(dep.get("venue_ref") or "")
-    fn = str(dep.get("function_id") or "")
-    created = str(dep.get("created_at") or "")
-    if not fn:
-        return False
-
-    def _stream(card_id: str) -> list[dict[str, Any]]:
-        if not card_id:
-            return []
-        try:
-            from . import event_log
-            return event_log.read(work_id, card_id) or []
-        except Exception:  # noqa: BLE001 事件流读不到 ⇒ 当没办完
-            return []
-
+    spec = dep["exit_spec"]
     if spec in ("msg", "report"):
-        want_types = (("msg_report",) if spec == "report"
-                      else ("msg_sync", "msg_answer", "msg_directive",
-                            "msg_report"))
-        # 回执落派遣方流；派遣方不是卡（harness:xxx）时回落对象卡→场卡。
-        streams = [str(dep.get("delegator") or ""),
-                   str(dep.get("target_card") or ""), venue]
-        seen: set[str] = set()
-        for cid in streams:
-            if not cid or cid in seen or ":" in cid:
-                continue
-            seen.add(cid)
-            for rec in _stream(cid):
-                if not isinstance(rec, dict):
-                    continue
-                if str(rec.get("type") or "") not in want_types:
-                    continue
-                if created and str(rec.get("ts") or "") < created:
-                    continue
-                if _contains_from(rec, fn):
-                    return True
-        return False
-    block = (spec.split(":", 1)[1].strip()
-             if spec.startswith("cardwrite:") else "")
-    recs = _stream(str(dep.get("target_card") or "") or venue)
-    for rec in recs:
-        if not isinstance(rec, dict):
-            continue
-        if str(rec.get("type") or "") != "card_block_edited":
-            continue
-        if created and str(rec.get("ts") or "") < created:
-            continue
-        # by/block 在 data 载荷里（record_state_change 的落盘形状），不在顶层。
-        payload = rec.get("data") if isinstance(rec.get("data"), dict) else {}
-        if str(payload.get("by") or "") != fn:
-            continue
-        if block and str(payload.get("block") or "") != block:
-            continue
-        return True
-    return False
-
-
-# 退出判据 → 惰性核对器。读层凭它给出「这张差事实际办完没有」，
-# 不写库；持久关账仍走 close_deployment（显式）或事件通道。
-# **没有核对器的判据（signoff/explicit）只能靠显式关**——signoff 是
-# 派遣方/用户的事后确认，机器没有可判的事实。
-exit_checkers: dict[str, Any] = {
-    "verdict": _verdict_exit,
-    "answer": _answer_exit,
-    "deliverable": _deliverable_exit,
-}
+        return (event.kind != "card_block_edited"
+                and (spec == "msg" or event.kind == "msg_report"))
+    block = spec.split(":", 1)[1].strip() if spec.startswith("cardwrite:") else ""
+    return event.kind == "card_block_edited" and (not block or block == event.block)
 
 
 def effective_status(work_id: str, dep: dict[str, Any]) -> str:
-    """有效状态＝库状态 ⊕ 惰性核对。终态行直接返回库状态。"""
-    st = str(dep.get("status") or "")
-    if st not in DEPLOY_ACTIVE:
-        return st
-    chk = exit_checkers.get(str(dep.get("exit_kind") or ""))
-    if chk is None:
-        return st
-    try:
-        return "done" if chk(work_id, dep) else st
-    except Exception:  # noqa: BLE001 核对器坏 ⇒ 不信它
-        return st
+    """评审票允许撤回，读取时查当前票。交付状态从已落盘事件投影。"""
+    status = str(dep.get("status") or "")
+    if status in DEPLOY_ACTIVE and dep.get("exit_kind") == "verdict" and _verdict_exit(work_id, dep):
+        return "done"
+    return status
 
 
 def _with_effective(work_id: str, dep: dict[str, Any]) -> dict[str, Any]:
@@ -1121,7 +1051,6 @@ async def create_deployment(work_id: str, function_id: str,
         raise ValueError("function_id / venue_ref 不能为空")
     mandate = str(mandate or "").strip()
     tools = [str(t) for t in (tools or [])]
-    now = _now()
     if once_per_batch and not batch_id:
         raise ValueError("once_per_batch 需要稳定的 batch_id")
 
@@ -1143,6 +1072,7 @@ async def create_deployment(work_id: str, function_id: str,
              str(batch_id or ""), mandate)).fetchone()
         if row is not None:
             return _dep_row(row), True
+        now = _now()
         cur = conn.execute(
             "INSERT INTO function_deployments"
             " (work_id,function_id,venue_kind,venue_ref,venue_label,"
@@ -1162,12 +1092,12 @@ async def create_deployment(work_id: str, function_id: str,
     if not emit:
         return dep
     _emit_deploy(work_id, dep, "deployment_created")
-    try:
-        # 顺手一扫：票/台账先于差事就位（重演、补建）的态直接判完，
-        # 不留"开出来就已过期"的假在派。
-        await sweep_deployments(work_id)
-    except Exception as exc:  # noqa: BLE001 扫不动不拦建账
-        logger.warning("[function_store] 建账后扫场失败: %s", exc)
+    if dep["exit_kind"] == "verdict" and dep["status"] in DEPLOY_ACTIVE:
+        try:
+            # 补建席位时票可能已经存在，只核对这一个批次和席位。
+            await finish_deployment_verdicts(work_id, dep["batch_id"], [dep["function_id"]])
+        except Exception:
+            logger.exception("[function_store] 补核评审票失败 dep=%s", dep["id"])
     return dep
 
 
@@ -1249,28 +1179,184 @@ async def close_deployment(work_id: str, deployment_id: int, *,
     return dep
 
 
-async def sweep_deployments(work_id: str) -> int:
-    """扫在派差事：惰性核对判完的**持久关账**——status=done + closed_at +
-    `deployment_closed` 事件（策略可监听）。返回关掉的条数。
-
-    调用点（本线的写路径，幂等随便跑）：
-      · `create_deployment` 落账后顺手一扫（票/台账先于差事就位的态）；
-      · `card_tools.execute_tool` 工具落完后（deliverable 的场卡产出
-        事实可能就此翻完——单点覆盖所有写通道）；
-      · harness 若要主动收口，可在策略触发后调它——判据全在库内。
-    """
-    rows = _query_deployments(
-        work_id, "AND status IN ('created','active')", (), limit=500)
-    closed = 0
-    for r in rows:
-        if effective_status(work_id, r) != "done":
-            continue
-        dep = await _set_status(work_id, int(r["id"]), "done",
-                                result=r.get("result") or "")
-        if dep:
-            _emit_deploy(work_id, dep, "deployment_closed")
-            closed += 1
+def _finish_active(conn: sqlite3.Connection, work_id: str,
+                   ids: list[int]) -> list[dict[str, Any]]:
+    """只由赢得状态更新的调用发关账事件。迟到的回执不能覆盖显式撤回。"""
+    stamp = _now()
+    closed = []
+    for dep_id in ids:
+        change = conn.execute(
+            "UPDATE function_deployments SET status='done',updated_at=?,closed_at=?"
+            " WHERE work_id=? AND id=? AND status IN ('created','active')",
+            (stamp, stamp, work_id, dep_id))
+        if change.rowcount:
+            row = conn.execute("SELECT * FROM function_deployments WHERE id=?", (dep_id,)).fetchone()
+            closed.append(_dep_row(row))
     return closed
+
+
+def _emit_closed(work_id: str, closed: list[dict[str, Any]]) -> int:
+    for dep in closed:
+        _emit_deploy(work_id, dep, "deployment_closed")
+    return len(closed)
+
+
+async def _finish_standing_verdicts(work_id: str, extra: str, args: tuple) -> int:
+    def finish(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+        if not _has_deployments(conn):
+            return []
+        ids = conn.execute(
+            "SELECT d.id FROM function_deployments d JOIN review_approvals a"
+            " ON a.work_id=d.work_id AND a.batch_id=d.batch_id AND a.role_id=d.function_id"
+            " WHERE d.work_id=? AND d.exit_kind='verdict'"
+            " AND d.status IN ('created','active') AND a.revoked=0" + extra,
+            (work_id, *args)).fetchall()
+        return _finish_active(conn, work_id, [int(row["id"]) for row in ids])
+
+    return _emit_closed(work_id, await card_db.run_write(work_id, finish))
+
+
+async def finish_deployment_verdicts(work_id: str, batch_id: str, roles: list[str]) -> int:
+    """正式投票只查对应的批次和席位，关账事务内复核票仍有效。"""
+    if not batch_id or not roles:
+        return 0
+    seats = ",".join("?" for _ in roles)
+    return await _finish_standing_verdicts(
+        work_id, f" AND d.batch_id=? AND d.function_id IN ({seats})", (batch_id, *roles))
+
+
+def _has_deployments(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table'"
+                        " AND name='function_deployments'").fetchone() is not None
+
+
+def _matching_deliveries(conn: sqlite3.Connection, work_id: str, card_id: str,
+                         events: list[_DeliveryEvent]) -> list[int]:
+    by_sender: dict[str, list[_DeliveryEvent]] = {}
+    for event in events:
+        for sender in event.senders - {""}:
+            by_sender.setdefault(sender, []).append(event)
+    if not by_sender or not _has_deployments(conn):
+        return []
+    rows = conn.execute(
+        "SELECT * FROM function_deployments WHERE work_id=? AND exit_kind IN ('answer','deliverable')"
+        " AND status IN ('created','active') AND (delegator=? OR target_card=? OR venue_ref=?)"
+        " AND function_id IN (SELECT value FROM json_each(?))",
+        (work_id, card_id, card_id, card_id, _dumps(list(by_sender))))
+    ids = []
+    for row in rows:
+        dep = _dep_row(row)
+        if card_id in _delivery_streams(dep) and any(
+                _delivery_matches(dep, event) for event in by_sender.get(dep["function_id"], ())):
+            ids.append(dep["id"])
+    return ids
+
+
+async def apply_delivery_event(work_id: str, card_id: str, record: dict[str, Any]) -> int:
+    """由已落盘的事件驱动关账。SQL 通道在线程中执行，事件源不回读文件。"""
+    from . import event_log
+
+    if record.get("type") not in event_log._DELIVERY_EVENTS:
+        return 0
+    event = _delivery_evidence(record)
+    matches = await card_db.run_read(
+        work_id, lambda conn: _matching_deliveries(conn, work_id, card_id, [event]), [])
+    if not matches:
+        return 0
+    closed = await card_db.run_write(work_id, lambda conn: _finish_active(conn, work_id, matches))
+    return _emit_closed(work_id, closed)
+
+
+_RECOVERY_DDL = """CREATE TABLE IF NOT EXISTS function_deployment_event_cursors (
+    card_id TEXT PRIMARY KEY,
+    cursor TEXT NOT NULL
+)"""
+
+
+def _delivery_recovery_sources(conn: sqlite3.Connection, work_id: str) -> dict[str, tuple]:
+    if not _has_deployments(conn):
+        return {}
+    rows = conn.execute("SELECT * FROM function_deployments WHERE work_id=?"
+                        " AND status IN ('created','active')"
+                        " AND exit_kind IN ('answer','deliverable')", (work_id,))
+    sources = {card: () for row in rows for card in _delivery_streams(_dep_row(row))}
+    if not sources or conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='function_deployment_event_cursors'").fetchone() is None:
+        return sources
+    for row in conn.execute("SELECT card_id,cursor FROM function_deployment_event_cursors"):
+        if row["card_id"] in sources:
+            sources[row["card_id"]] = tuple(_loads(row["cursor"], []))
+    return sources
+
+
+async def recover_deployment_deliveries(work_id: str) -> int:
+    """后台补投旧记录和中断窗口。只读在途差事关联流，按完整行推进持久游标。"""
+    from . import event_log
+
+    sources = await card_db.run_read(
+        work_id, lambda conn: _delivery_recovery_sources(conn, work_id), {})
+    count = 0
+    for card_id, saved in sources.items():
+        end = None
+        while True:
+            records, checkpoint, end, more = await asyncio.to_thread(
+                event_log.read_event_page, work_id, card_id, event_log._DELIVERY_EVENTS, saved, end)
+            if checkpoint == saved:
+                break
+            def apply_page(conn: sqlite3.Connection) -> list[dict[str, Any]] | None:
+                conn.execute(_RECOVERY_DDL)
+                row = conn.execute("SELECT cursor FROM function_deployment_event_cursors WHERE card_id=?",
+                                   (card_id,)).fetchone()
+                current = tuple(_loads(row["cursor"], [])) if row else ()
+                if current != saved:
+                    return None
+                evidence = [_delivery_evidence(record) for record in records]
+                ids = _matching_deliveries(conn, work_id, card_id, evidence)
+                closed = _finish_active(conn, work_id, ids)
+                conn.execute("INSERT INTO function_deployment_event_cursors(card_id,cursor) VALUES(?,?)"
+                             " ON CONFLICT(card_id) DO UPDATE SET cursor=excluded.cursor",
+                             (card_id, _dumps(checkpoint)))
+                return closed
+            closed = await card_db.run_write(work_id, apply_page)
+            if closed is None:
+                break
+            count += _emit_closed(work_id, closed)
+            saved = checkpoint
+            if not more:
+                break
+    return count
+
+
+async def sweep_deployments(work_id: str) -> int:
+    """手动对账入口。日常工具路径按对应的事件或评审票关账。"""
+    closed = await recover_deployment_deliveries(work_id)
+    return closed + await _finish_standing_verdicts(work_id, " AND d.batch_id<>''", ())
+
+
+_deployment_recovery_task: asyncio.Task | None = None
+
+
+async def _run_deployment_recovery() -> None:
+    from . import work_store
+
+    while True:
+        works = await asyncio.to_thread(work_store.list_work_headers)
+        for work in works:
+            work_id = work["work_id"]
+            try:
+                await recover_deployment_deliveries(work_id)
+            except Exception:
+                logger.exception("[function_store] 差事交付补账失败 work=%s", work_id)
+        await asyncio.sleep(60)
+
+
+def install_deployment_recovery() -> None:
+    """只起一份后台追补，并立即返回，让其余启动任务继续。"""
+    from ..infra import procs
+
+    global _deployment_recovery_task
+    if procs.is_primary_runner() and (_deployment_recovery_task is None or _deployment_recovery_task.done()):
+        _deployment_recovery_task = asyncio.create_task(_run_deployment_recovery())
 
 
 def _query_deployments(work_id: str, where: str, args: tuple,

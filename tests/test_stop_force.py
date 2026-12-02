@@ -43,8 +43,7 @@ async def _tree():
                                         parent=root))["meta"]["card_id"]
     leaf = (await card_store.create_card(wid, "子卡", "模型生成",
                                          parent=mid))["meta"]["card_id"]
-    # 叶子=legacy 自动卡(有 goal、goal_state=active):stop_auto 的 goal 暂停
-    # 对这类卡走「投影列回退」分支,对 goal 域卡走正规 pause——两态都覆盖。
+    # 叶子为自动卡，停止后关闭续轮开关。
     await card_store.update_card(wid, leaf,
                                  {"auto_mode": 1, "goal": "子目标"}, "t")
     await card_store.update_card(wid, leaf, {"goal_state": "active"}, "t")
@@ -184,7 +183,8 @@ async def test_stop_card_halt_by_parent(sandbox):
     assert out.get("mode") == "halt"
     assert control.is_halted(wid, leaf) is not None
     m = card_store._meta_of(wid, leaf) or {}
-    assert str(m.get("goal_state") or "") == "paused"   # goal 正规暂停
+    assert m["auto_mode"] == 0
+    assert m["goal_state"] == "active"
     # 权限:兄弟不可停兄弟
     other = (await card_store.create_card(wid, "兄弟", "模型生成",
                                           parent=root))["meta"]["card_id"]
@@ -239,7 +239,8 @@ async def test_http_stop_is_forced(sandbox):
         assert resp.status_code == 200
     assert control.is_halted(wid, leaf) is not None       # 强制标记
     m = card_store._meta_of(wid, leaf) or {}
-    assert str(m.get("goal_state") or "") == "paused"
+    assert m["auto_mode"] == 0
+    assert m["goal_state"] == "active"
     control.unhalt(wid, leaf)                             # 清理,人类可再启
 
 

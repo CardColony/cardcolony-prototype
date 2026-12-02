@@ -24,6 +24,79 @@
  },
  "policies": [
   {
+   "id": "investigation_streak_hint",
+   "active": true,
+   "desc": "一张卡连续五个模型回合只调用调查类工具时，提醒检查是否在空转。每个卡片回合注入一次。",
+   "scope": {
+    "kind": "card"
+   },
+   "watch": [
+    "hop_accounting"
+   ],
+   "window": "1s",
+   "when": {
+    "activity": {
+     "pattern": "investigation",
+     "rounds": 5,
+     "tools": [
+      "read_card",
+      "read_linked",
+      "list_cards",
+      "read_shadow",
+      "read_memory",
+      "memory_expand",
+      "read_archive",
+      "read_file",
+      "list_files",
+      "search_files",
+      "glob_files",
+      "web_search",
+      "fetch_web",
+      "list_manuscript",
+      "read_manuscript",
+      "search_manuscript"
+     ]
+    }
+   },
+   "then": {
+    "target": "self",
+    "mode": "inject",
+    "wake": false,
+    "dedup_fields": [
+     "pair_id"
+    ],
+    "message": "你已连续 {event.activity_rounds} 个模型回合只调用调查类工具。请检查是否在空转。已有足够依据时，推进下一项可执行工作或收口。如仍需调查，明确还缺哪条证据，以及它会改变什么决定。"
+   }
+  },
+  {
+   "id": "execution_status_polling_hint",
+   "active": true,
+   "desc": "已受理的派工仍待汇报，派工卡连续三个工具回合只读同一执行卡的现状，提醒等待回执。同一派工注入一次。",
+   "scope": {
+    "kind": "card"
+   },
+   "watch": [
+    "hop_accounting"
+   ],
+   "window": "1s",
+   "when": {
+    "activity": {
+     "pattern": "execution_polling",
+     "rounds": 3
+    }
+   },
+   "then": {
+    "target": "self",
+    "mode": "inject",
+    "wake": false,
+    "dedup_fields": [
+     "execution_card",
+     "dispatch_identity"
+    ],
+    "message": "你已派工给 {event.execution_card}，并在多个模型回合反复查看它的现状。如果这次派工仍未收到汇报，且没有其他事情需要推进，可以结束当前回合，等待执行卡汇报。有独立待办时可以继续推进。"
+   }
+  },
+  {
    "id": "review_step_not_finished",
    "active": true,
    "desc": "只在评审事实 runnable=true 时续跑。席位回合正常结束仅作为 continued 事实，补投后仍缺票则等待新票、稿次或回应。历史事件缺 runnable 时不自动续跑。",
@@ -389,6 +462,36 @@
     }
    },
    "window": "1h"
+  },
+  {
+   "id": "shadow_note_oversize_reminder",
+   "active": true,
+   "desc": "本卡私有笔记达到 2 万字符时登记整理事项，下一次自然主对话注入一次。",
+   "scope": {
+    "kind": "card"
+   },
+   "watch": [
+    "shadow_note_length"
+   ],
+   "window": "1s",
+   "when": {
+    "field": "trigger_data.new_len",
+    "cmp": ">=",
+    "value": 20000
+   },
+   "then": {
+    "target": "self",
+    "mode": "turn_inject",
+    "wake": false,
+    "matter": {
+     "kind": "shadow_note_oversize",
+     "key": "note",
+     "check_on": [
+      "shadow_note_length"
+     ]
+    },
+    "message": "〔Harness 提醒｜本卡私有影子笔记待整理〕你的影子笔记已有 {event.new_len} 字符，已达到整理提醒线。本轮请择机用 edit_note 分段整理：删除已作废的口径和已清账的流水，合并重复事项，保留现行裁定、未清待办、恢复条件和原始证据坐标。请按内容价值判断取舍。此提醒针对本卡笔记节。"
+   }
   },
   {
    "id": "new_child_wire_relations",
@@ -1166,7 +1269,7 @@
    "id": "inspection/work_073/cc8-domain-reports",
    "desc": "只核三域负责卡明确提交给统筹的验收或跨域交接结果，映射当前计划的验收标准、证据层级和接收方；域内派工、子卡汇报、worker 回执和一般施工过程由责任卡自理，不越级追踪。",
    "work": "work_073",
-   "active": true,
+   "active": false,
    "scope": {
     "kind": "work"
    },
@@ -1220,7 +1323,7 @@
    "id": "inspection/work_073/cc8-domain-completion",
    "desc": "对照该域正稿和当前计划，核完工所依赖的生产证据、正负例、故障范围与接收方独立验收；局部组件、契约、隔离替身不得闭合完整域目标。",
    "work": "work_073",
-   "active": true,
+   "active": false,
    "scope": {
     "kind": "work"
    },
@@ -1267,7 +1370,7 @@
    "id": "inspection/work_073/cc8-domain-stopped",
    "desc": "只检查被停域负责卡名下是否仍有未完成计划、是否已有明确接替责任，以及是否需要用户恢复或统筹重新指定唯一域收口；不接管其域内派工。",
    "work": "work_073",
-   "active": true,
+   "active": false,
    "scope": {
     "kind": "work"
    },
@@ -1314,7 +1417,7 @@
    "id": "inspection/work_073/cc8-domain-idle",
    "desc": "这是域级回看点，不是日常催办。只核该域计划事项是否已有符合验收标准的新结果、是否存在真实前置依赖，以及责任卡是否仍能推进；不检查或指挥其子卡日常过程。",
    "work": "work_073",
-   "active": true,
+   "active": false,
    "scope": {
     "kind": "work"
    },
@@ -1370,6 +1473,166 @@
     ],
     "signature": "5ac3089d1adeb553efacda5938a72c44f5f84823a46df556acb1f5057f073627",
     "saved_at": 1795452197.3647418
+   }
+  },
+  {
+   "id": "inspection/work_073/cc9-two-lines-turn-review",
+   "desc": "对照用户最新方向核查本次回合及必要的当前证据。底座：先按根卡正稿在真实路径逐条实跑，修正真实偏离，再按完成度进入多链路、高并发和完整链路验收；ACC-1、W性能窗等旧主线暂停不等于完成。卡侧：六模块按根卡补真实生产实现，并做真实数据、压力、长稳、隔离测试，再进入多业务链路、多网络拓扑并行集成和全链路高并发验收。区分当前施工、需求评审、组件测试、真实生产证据及暂停旧主线；只核会改变方向判断的事实，不逐卡盘点，不重查已有结论。",
+   "work": "work_073",
+   "active": false,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "turn_end"
+   ],
+   "window": "24h",
+   "when": {
+    "all": [
+     {
+      "field": "trigger_data.type",
+      "value": "turn_end"
+     },
+     {
+      "field": "trigger_data.card",
+      "cmp": "in",
+      "value": [
+       "card_007",
+       "card_009"
+      ]
+     }
+    ]
+   },
+   "then": {
+    "target": "card:coordination",
+    "message": "对照用户最新方向核查本次回合及必要的当前证据。底座：先按根卡正稿在真实路径逐条实跑，修正真实偏离，再按完成度进入多链路、高并发和完整链路验收；ACC-1、W性能窗等旧主线暂停不等于完成。卡侧：六模块按根卡补真实生产实现，并做真实数据、压力、长稳、隔离测试，再进入多业务链路、多网络拓扑并行集成和全链路高并发验收。区分当前施工、需求评审、组件测试、真实生产证据及暂停旧主线；只核会改变方向判断的事实，不逐卡盘点，不重查已有结论。",
+    "wake": true,
+    "mode": "inspect",
+    "assignment_id": "asg_277bd16b51a7",
+    "trigger": "turn_end",
+    "subject": "card",
+    "card_ids": [
+     "card_007",
+     "card_009"
+    ],
+    "wake_when": "发现明确偏离用户最新方向、重新把暂停旧主线当当前重点、施工超出当前阶段且挤占主线、用组件或文书证据冒充真实生产闭环、真实偏离无人修复、可独立推进却错误停等、责任链失效或跨域无法裁定时，唤醒统筹向007或009作针对性正式介入；正常按新方向推进、真实依赖等待或一般进度变化不唤醒。",
+    "signature": "1b03816026bd3293de9c1b4433049e96ee7349f38359b3fbcbda945fad187e81",
+    "saved_at": 1796122340.3436432
+   }
+  },
+  {
+   "id": "inspection/work_073/cc9-two-lines-idle-1h",
+   "desc": "这是一次1小时静默补检，不是墙钟定时巡检。对照用户最新方向核查对应域当前目标、最近有效交付和下一动作：底座应按根卡正稿真实路径实跑并修正偏离，再进入多链路、高并发和完整链路；卡侧六模块应补真实生产实现并做真实数据、压力、长稳、隔离，再进入多业务链路、多拓扑并行集成和全链路高并发。区分真实外部依赖等待与责任悬空，区分组件、评审和生产证据；只读必要增量，不做全树扫描。",
+   "work": "work_073",
+   "active": false,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "card_idle"
+   ],
+   "window": "24h",
+   "when": {
+    "all": [
+     {
+      "field": "trigger_data.type",
+      "value": "card_idle"
+     },
+     {
+      "field": "trigger_data.card",
+      "cmp": "in",
+      "value": [
+       "card_007",
+       "card_009"
+      ]
+     },
+     {
+      "field": "trigger_data.silent_sec",
+      "cmp": "ge",
+      "value": 3600.0
+     },
+     {
+      "field": "trigger_data.silent_since",
+      "cmp": "gt",
+      "value": 0
+     }
+    ]
+   },
+   "then": {
+    "target": "card:coordination",
+    "message": "这是一次1小时静默补检，不是墙钟定时巡检。对照用户最新方向核查对应域当前目标、最近有效交付和下一动作：底座应按根卡正稿真实路径实跑并修正偏离，再进入多链路、高并发和完整链路；卡侧六模块应补真实生产实现并做真实数据、压力、长稳、隔离，再进入多业务链路、多拓扑并行集成和全链路高并发。区分真实外部依赖等待与责任悬空，区分组件、评审和生产证据；只读必要增量，不做全树扫描。",
+    "wake": true,
+    "mode": "inspect",
+    "assignment_id": "asg_277bd16b51a7",
+    "trigger": "card_idle",
+    "subject": "card",
+    "card_ids": [
+     "card_007",
+     "card_009"
+    ],
+    "wake_when": "静默满1小时且存在明确偏离最新方向、真实偏离无人修、可独立工作错误停等、责任链失效、用组件或文书冒充生产闭环，或跨域问题需要统筹裁定时，唤醒统筹向007或009正式介入；子树正常推进、责任与下一动作清楚或真实依赖等待不唤醒。",
+    "idle_for": "1h",
+    "dedup_fields": [
+     "card",
+     "silent_since"
+    ],
+    "signature": "b85ee797aca828e4ad67dac599bcbc3ccb3baca445b1a9d4f3771931fc22a5ab",
+    "saved_at": 1796122808.7372913
+   }
+  },
+  {
+   "id": "inspection/work_073/cc9-two-lines-hourly",
+   "desc": "你在独立核查 CardColony 重构的两条线。先用 coord_read_card 和 coord_read_events 分别查 007、009 的当前目标、正文现状和最近交付、运行或验收事件。遇到疑点再查对应责任卡和原始回执。若没有上一轮结论，按最近一次有实质变化的正式回执建立基线。007 是底座负责人。对照当前需求和验收判据，检查正式装配、跨模块投递到实际运行及原始读回是否推进。若某个入口阻断，写清最早断点、责任卡和下一条能验证修复的结果。分开写组件通过与正式联调通过。009 是卡片系统负责人。对照当前阶段和六个模块的正式实现，检查在做模块的联调、真实样本及该阶段要求的并发、隔离、压测或长稳证据。区分测试替身与正式装配，CLI 启动成功只算启动。两线各写一段，给出本轮新增实证、未验证项、最早卡点、责任卡和下一可验证结果，引用卡号和事件坐标、消息号或回执路径。指令已发、卡已启动、实现已交付、独立验收通过是四个不同阶段。证据不足就写未验证。",
+   "work": "work_073",
+   "active": true,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "project_inspection_due"
+   ],
+   "window": "none",
+   "when": {
+    "all": [
+     {
+      "field": "trigger_data.type",
+      "value": "project_inspection_due"
+     },
+     {
+      "field": "trigger_data.card",
+      "value": "_harness_clock"
+     },
+     {
+      "field": "trigger_data.policy_id",
+      "value": "inspection/work_073/cc9-two-lines-hourly"
+     },
+     {
+      "field": "trigger_data.assignment_id",
+      "value": "asg_277bd16b51a7"
+     }
+    ]
+   },
+   "then": {
+    "target": "card:coordination",
+    "message": "你在独立核查 CardColony 重构的两条线。先用 coord_read_card 和 coord_read_events 分别查 007、009 的当前目标、正文现状和最近交付、运行或验收事件。遇到疑点再查对应责任卡和原始回执。若没有上一轮结论，按最近一次有实质变化的正式回执建立基线。007 是底座负责人。对照当前需求和验收判据，检查正式装配、跨模块投递到实际运行及原始读回是否推进。若某个入口阻断，写清最早断点、责任卡和下一条能验证修复的结果。分开写组件通过与正式联调通过。009 是卡片系统负责人。对照当前阶段和六个模块的正式实现，检查在做模块的联调、真实样本及该阶段要求的并发、隔离、压测或长稳证据。区分测试替身与正式装配，CLI 启动成功只算启动。两线各写一段，给出本轮新增实证、未验证项、最早卡点、责任卡和下一可验证结果，引用卡号和事件坐标、消息号或回执路径。指令已发、卡已启动、实现已交付、独立验收通过是四个不同阶段。证据不足就写未验证。",
+    "wake": true,
+    "mode": "inspect",
+    "assignment_id": "asg_277bd16b51a7",
+    "trigger": "project_inspection_due",
+    "subject": "policy_id",
+    "card_ids": [
+     "card_007",
+     "card_009"
+    ],
+    "wake_when": "先查同一问题是否已有责任卡施工或统筹在处理。只有真实证据显示需求或关键方案偏离尚无人纠正，跨线或跨域依赖没有接手人，或相同故障反复阻断且现有处理没有进展，才调用 coord_wake_strong。说清新证据、已做处置以及强模型现在需要决定的一件事。整点、回合数、普通汇报和有负责人的正常等待不单独构成升级理由。",
+    "every": "1h",
+    "dedup_fields": [
+     "assignment_id",
+     "saved_at",
+     "scheduled_at"
+    ],
+    "signature": "a3bb8b05b9c28db0c3197bac24366e0a9ca373278e783037f637b60c393ecc40",
+    "saved_at": 1796128113.957233
    }
   }
  ]

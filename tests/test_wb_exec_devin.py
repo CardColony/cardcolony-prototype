@@ -114,7 +114,7 @@ class _HungProc:
 
 def _fake_feed(events):
     """造一个受控实时事件源：喂完给定事件就睡死（等取消）。"""
-    async def _feed(_marker, on_event):
+    async def _feed(_db, _watermark, _marker, on_event):
         for kind, payload in events:
             on_event(kind, payload)
         await asyncio.Event().wait()
@@ -136,8 +136,9 @@ async def test_post_text_idle_closes_hung_run(monkeypatch, tmp_path):
         return proc
 
     monkeypatch.setattr(devin_client.asyncio, "create_subprocess_exec", fake_exec)
-    monkeypatch.setattr(devin_client, "_poll_live_events",
+    monkeypatch.setattr(devin_client.devin_live, "listen",
                         _fake_feed([("text", {"content": "干完了，报告在 x.md"})]))
+    monkeypatch.setattr(devin_client, "_sessions_db_path", lambda: str(tmp_path / "sessions.db"))
     monkeypatch.setattr(devin_client, "_tail_devin_log", _noop_tailer)
 
     r = devin_client.DevinRunner(r"C:\devin\devin.exe", model="swe-2-max",
@@ -162,10 +163,11 @@ async def test_pending_tool_blocks_idle_close(monkeypatch, tmp_path):
 
     monkeypatch.setattr(devin_client.asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr(
-        devin_client, "_poll_live_events",
+        devin_client.devin_live, "listen",
         _fake_feed([("tool_call", {"tool": "bash"}),
                     ("text", {"content": "中间话"})]))  # tool_result 永远不来
     monkeypatch.setattr(devin_client, "_tail_devin_log", _noop_tailer)
+    monkeypatch.setattr(devin_client, "_sessions_db_path", lambda: str(tmp_path / "sessions.db"))
 
     r = devin_client.DevinRunner(r"C:\devin\devin.exe", model="swe-2-max",
                                  cloud=False, timeout=0.8)

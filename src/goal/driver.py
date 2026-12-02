@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -63,6 +64,7 @@ class DriverState:
     requested: bool = False
     run: Optional[asyncio.Task] = None
     stopping: bool = False
+    wait_timer: asyncio.TimerHandle | None = None
 
 
 _states: dict[tuple[str, str], DriverState] = {}
@@ -87,6 +89,9 @@ def disarm(work_id: str, card_id: str) -> None:
     st = _state_for(work_id, card_id)
     st.attempt = None
     st.requested = False
+    if st.wait_timer is not None:
+        st.wait_timer.cancel()
+        st.wait_timer = None
     try:
         asyncio.get_running_loop().create_task(get_service().disarm(work_id, card_id))
     except RuntimeError:
@@ -110,6 +115,15 @@ def notify_idle(work_id: str, card_id: str, outcome: str = "ok", *,
     """
     st = _state_for(work_id, card_id)
     st.competing_queued = False
+    if outcome in ("aborted", "error", "max-tokens"):
+        from ..api import control
+        if control.is_halted(work_id, card_id) is not None:
+            st.attempt = None
+            st.requested = False
+            if st.wait_timer is not None:
+                st.wait_timer.cancel()
+                st.wait_timer = None
+            return
     if outcome in ("error", "max-tokens"):
         # 原版：agent/error 与 turn/end(max-tokens) 都 ⇒ disarm（异常结果不自动重试）
         logger.warning("[goal] 回合异常/截断，撤销续轮 card=%s outcome=%s", card_id, outcome)
@@ -232,11 +246,18 @@ async def drive(work_id: str, card_id: str, st: Optional[DriverState] = None) ->
     # [旁路对照 2026-11-20] 每个决策出口落一条影子记录（现行决定＋候选
     # 判断＋现场签名）——只记结果，不改任何行为。
     from . import shadow_eval, wait_store
+    if st.wait_timer is not None:
+        st.wait_timer.cancel()
+        st.wait_timer = None
     # [停止失效修复 2026-10-24] 用户开关优先：auto_mode 关掉就不驱动。
     # 位置在 goal 判定**之前**——开关关掉时连 goal 都不用读。
     if not _auto_enabled(work_id, card_id):
         logger.debug("[goal] auto_mode 已关，不驱动 card=%s", card_id)
         shadow_eval.note(work_id, card_id, "skip:auto_off")
+        return
+    from ..api import control
+    if control.is_halted(work_id, card_id) is not None:
+        shadow_eval.note(work_id, card_id, "hold:halted")
         return
     service = get_service()
     goal = await service.get(work_id, card_id)
@@ -250,15 +271,6 @@ async def drive(work_id: str, card_id: str, st: Optional[DriverState] = None) ->
                             f"Goal reached its configured limit of {goal.max_goal_rounds} rounds.")
         shadow_eval.note(work_id, card_id, "block:round-limit", goal=goal)
         return
-    # [人工停止闸 2026-11-20 · 目标推进方案] 停着的卡不许自动起轮——
-    # 恢复只有显式解除（用户发话/resume）一条，idle 事件到这也得刹住。
-    try:
-        from ..api import control as _ctl
-        if _ctl.is_halted(work_id, card_id) is not None:
-            shadow_eval.note(work_id, card_id, "hold:halted", goal=goal)
-            return
-    except Exception:  # noqa: BLE001 停表读不出不挡主链
-        pass
     eligible = []
     free_sources = frozenset()
     if wait_store.enabled(work_id):
@@ -278,6 +290,11 @@ async def drive(work_id: str, card_id: str, st: Optional[DriverState] = None) ->
                                     if not wait.get("independent_started")]
         free_sources = frozenset(str(wait["from"]) for wait in
                                  gate["ready"] + gate["waiting_but_free"])
+        deadlines = [w["deadline_at"] for w in gate["held"]
+                     if w.get("mode") == "dispatch" and w.get("deadline_at") is not None]
+        if deadlines:
+            st.wait_timer = asyncio.get_running_loop().call_later(
+                max(0.0, min(deadlines) - time.time()), request_drive, work_id, card_id)
         if gate["held"] and not eligible:
             shadow_eval.note(work_id, card_id, "hold:waiting", goal=goal)
             serial_gate.release(work_id, card_id)
@@ -309,6 +326,18 @@ async def drive(work_id: str, card_id: str, st: Optional[DriverState] = None) ->
         shadow_eval.note(work_id, card_id, "skip:no_objective", goal=goal)
         return
     content = render_goal_round_prompt(goal, round_no, objective=_obj)
+    for wait in eligible:
+        if wait.get("mode") != "dispatch" or not wait.get("satisfied"):
+            continue
+        result = wait["satisfied"]
+        outcome = {"completed": "子卡已交付，请验收", "blocked": "子任务已阻塞",
+                   "failed": "子任务失败", "stalled": "子任务执行已停止",
+                   "timeout": "等候到期，结果未确认"}[result["outcome"]]
+        if wait.get("child_goal_id") and result["outcome"] == "completed" and not result.get("by_msg"):
+            outcome = "子卡目标已结束，请查验产物"
+        evidence = result.get("by_msg") or result.get("reason") or ""
+        content += (f"\n\n〔系统等待回执〕{wait['from']} 的派工 {wait['task_id']}："
+                    f"{outcome}。{evidence}")
     source = GoalMessageSource(goal_id=goal.id, revision=goal.revision, round=round_no)
     st.attempt = RoundAttempt(goal_id=goal.id, revision=goal.revision, round=round_no,
                               content=content, phase="queued",
@@ -380,6 +409,8 @@ def validate_reservation(work_id: str, card_id: str,
         why = "stale or cancelled"
     elif not attempt.matches(source):
         why = "reservation mismatch"
+    elif not _auto_enabled(work_id, card_id):
+        why = "auto mode disabled"
     if why:
         # [意图与实际分账 2026-11-20] 预约没兑现成模型请求——与 spawn
         # 意图分开记（等待期新增模型请求=实际请求，不含被丢的意图）。
@@ -418,7 +449,7 @@ def drop_attempt(work_id: str, card_id: str) -> None:
 
 
 # ---------------------------------------------------------------- 父卡唤醒（我们的层）
-def notify_parent_idle(work_id: str, card_id: str) -> None:
+def notify_parent_idle(work_id: str, card_id: str, *, waiting_only: bool = False) -> None:
     """子卡**终止**（complete/blocked/paused）时，叫父卡重新评估。
 
     原版没有这一步——父子由 subagent family 表达（子 agent 在工具调用里阻塞返回，
@@ -426,23 +457,31 @@ def notify_parent_idle(work_id: str, card_id: str) -> None:
     否则父卡会一直让位等一个已经终止的子卡。**这是我们的层，不在 goal 包里。**
     """
     try:
-        asyncio.get_running_loop().create_task(_notify_parent(work_id, card_id))
+        asyncio.get_running_loop().create_task(
+            _notify_parent(work_id, card_id, waiting_only=waiting_only))
     except RuntimeError:
         pass
 
 
-async def _notify_parent(work_id: str, card_id: str) -> None:
+async def _notify_parent(work_id: str, card_id: str, *, waiting_only: bool = False) -> None:
     try:
+        from ..api import control
         from ..storage import card_store
         meta = card_store._meta_of(work_id, card_id) or {}
-        if not meta.get("auto_mode"):
+        parent = str(meta.get("parent") or "")
+        if not parent or parent == card_id:
+            return
+        if waiting_only:
+            from . import wait_store
+
+            if wait_store.has_dispatch_wait(work_id, parent, child=card_id):
+                request_drive(work_id, parent)
+            return
+        if not meta.get("auto_mode") or control.is_halted(work_id, card_id) is not None:
             return
         goal = await get_service().get(work_id, card_id)
         if goal is not None and goal.phase == "active":
             return          # 本卡还没终止 ⇒ 父卡继续让位
-        parent = str(meta.get("parent") or "")
-        if not parent or parent == card_id:
-            return
         parent_meta = card_store._meta_of(work_id, parent) or {}
         if not parent_meta.get("auto_mode"):
             return
@@ -462,6 +501,11 @@ def _on_goal_changed(work_id: str, card_id: str, change: Any) -> None:
     ——因为此刻没有回合在跑，也就没有 idle 事件可等。
     """
     request_drive(work_id, card_id)
+    from . import wait_store
+
+    if wait_store.enabled(work_id) and change.operation in (
+            "complete", "block", "pause", "clear", "edit", "create"):
+        notify_parent_idle(work_id, card_id, waiting_only=True)
 
 
 def install() -> None:
@@ -475,7 +519,7 @@ def install() -> None:
 
 
 # ---------------------------------------------------------------- 重启恢复
-async def rearm_active_goals() -> int:
+async def rearm_active_goals(*, waiting_only: bool = False) -> int:
     """**重启后把还在跑的目标重新授上权**，返回恢复张数。
 
     [goal 重启恢复 2026-10-28 · 用户实测「goal 明明没完成却停下了」]
@@ -488,12 +532,15 @@ async def rearm_active_goals() -> int:
       ③ **卡面 goal 非空**（目标真的还在——内容已搬成卡面一块）
     恢复后逐张 ``request_drive``：有活就接着跑，没活就停在 idle。
     """
+    from ..infra import procs
     from ..storage import card_store
+    from . import wait_store
 
     n = 0
     try:
         root = card_store.WORKS_DIR
-        works = [p.name for p in sorted(root.iterdir()) if p.is_dir()]
+        works = (sorted(wait_store.enabled_works()) if waiting_only
+                 else [p.name for p in sorted(root.iterdir()) if p.is_dir()])
     except Exception as exc:  # noqa: BLE001 目录读不了就什么都不做
         logger.warning("[goal] 重启恢复：扫 works 失败 %s", exc)
         return 0
@@ -512,6 +559,13 @@ async def rearm_active_goals() -> int:
             if not bool((m or {}).get("auto_mode")):
                 continue
             if not str((m or {}).get("goal") or "").strip():
+                continue
+            dispatch_wait = wait_store.enabled(wid) and wait_store.has_dispatch_wait(
+                wid, cid, goal=(m.get("goal_id"), m.get("goal_revision")))
+            if waiting_only and not dispatch_wait:
+                continue
+            if (dispatch_wait and procs.is_runner()
+                    and procs.owner_index_of(wid, cid) != procs.runner_index()):
                 continue
             try:
                 view = await svc.arm(wid, cid)

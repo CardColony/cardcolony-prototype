@@ -1,0 +1,42 @@
+package main
+
+import (
+    "testing"
+    eb "cardcolony/components/core/executionbase"
+    ts "cardcolony/components/core/executionbase/testsupport"
+)
+
+// Feed a real S2 permit through the same S9 port as a production model run.
+// The permission and journal adapters are isolated fixtures.
+func TestExternalS2StopSignalReachesRunDriver(t *testing.T) {
+    const agent, session = "a", "s"
+    j, err := ts.OpenFileJournal(t.TempDir())
+    if err != nil { t.Fatal(err) }
+    defer j.Close()
+    b, e := eb.Open(eb.Config{Agent: agent, Journal: j,
+        Inbox: eb.Bounds{MaxRecords: 16,MaxBytes: 1<<14}, Partition: eb.Bounds{MaxRecords: 8,MaxBytes: 1<<13},
+        Limits: eb.Limits{Calls: 8, Streams: 8, StreamBytes: 1<<14, Cold: 8}})
+    if e != nil { t.Fatal(e) }
+    defer b.Close()
+    ag, err := ts.NewAdmittingGate()
+    if err != nil { t.Fatal(err) }
+    if e := ag.Bind(b); e != nil { t.Fatal(e) }
+    if e := b.BindRunStartReader(ts.NewRunStartReader()); e != nil { t.Fatal(e) }
+    reg := ts.NewMapRegistry()
+    reg.Add(agent,session)
+    st, e := b.NewStopController(eb.StopConfig{Registry: reg})
+    if e != nil { t.Fatal(e) }
+    p, e := b.TryAcquireRun(session)
+    if e != nil { t.Fatal(e) }
+    defer p.Close()
+    accepted := &heldRunExec{agent: agent, session: session, permit: p}
+    runView, e2 := accepted.Acquire(agent, session)
+    if e2 != nil { t.Fatal(e2) }
+    token := st.Token(session)
+    directDone, runtimeDone := token.Done(), runView.Cancelled()
+    v, e := st.Stop(eb.StopRequest{RequestID:"audit-stop-1",TargetAgent:agent, ScopeType:eb.ScopeSession,ScopeID:session})
+    if e != nil || v.Outcome != eb.OutcomeStopApplied { t.Fatalf("unexpected stop: %v %v",v,e) }
+    select {case <-directDone: default: t.Fatal("positive control: S2 cancel token remains open")}
+    t.Logf("stop=%s S2_token_closed=true run_driver_nil=%t scope=%s",v.Outcome,runtimeDone==nil,v.ScopeID)
+    select {case <-runtimeDone: default: t.Error("same running session never received the S2 stop on its production driver permit")}
+}

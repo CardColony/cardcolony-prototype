@@ -145,6 +145,17 @@ providers:
       GoUsageLimitError「Go usage limit exceeded」（limitName: weekly）——
       **周额度用尽，不是 key 失效**（/models 会回 401 Invalid credential，别误判）。
       已下架：minimax-m3.1-flash-free（410）、deepseek-v4.1-flash-free（400）。
+  stepfun-plan:
+    protocol: openai
+    base_url: https://api.stepfun.com/step_plan/v1
+    api_key_env: STEPFUN_PLAN_API_KEY
+    note: >-
+      阶跃星辰 StepFun Step Plan（2026-12-01 用户令接入）· OpenAI 兼容。实测直连 200（国内端点，
+      不需走 7890 代理；走代理也通）。/v1/models 共 10 个（step-5 / step-5-preview / step-3.7-flash /
+      step-3.5-flash-2603 / step-3.5-flash / step-router-v1 + 4 个语音模型）。step-5：1M 上下文、
+      支持思考档位 low/medium/high/xhigh/max；temperature 接受（实测 200）；思考参数顶层
+      reasoning_effort 与 reasoning:{effort} 两种形态都吃（实测均 200），本配置走顶层（vendor 方言
+      stepfun-plan，见 dialects.py）。返回 reasoning + reasoning_content 双字段。
   openai-official:
     protocol: openai
     base_url: https://api.openai.com/v1
@@ -175,9 +186,7 @@ providers:
       x-opencode-session: zhuge-3080-d
       User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
         like Gecko) Chrome/131.0.0.0 Safari/537.36
-    note: 第四份 opencode **Go 订阅**（2026-11-24 用户令）· key 独立、端点与纪律同前三份：x-opencode-session
-      必带、必须浏览器 UA。⚠ 本份组织**未开 Global**：deepseek-v4.1-flash 报 unsupported_country（需在 opencode
-      console 的 privacy#regions 选 Global）；glm-5.3-flash 正常。
+    note: 第四份 opencode Go 订阅，使用独立 key 和会话标识。2026-11-30 实测 DeepSeek V4.1 Flash 可返回独立思考帧。
   opencode3:
     protocol: openai
     base_url: https://opencode.ai/zen/go/v1
@@ -692,8 +701,17 @@ models:
       占输出 token，max_tokens 太小会正文为空。
   ds-v41-flash-oc4:
     provider: opencode4
+    echo_reasoning: true
     model: deepseek-v4.1-flash
-    note: 第四份 opencode Go · deepseek-v4.1-flash（2026-11-24 待开 Global：当前 400 unsupported_country）
+    reasoning_echo_fill: ''
+    temperature: 0.7
+    thinking: 'on'
+    note: 第四份 opencode Go · DeepSeek V4.1 Flash
+    reasoning_efforts:
+    - low
+    - high
+    - max
+    default_effort: high
   cmd4-glm-53-flash:
     provider: commandcode4
     echo_reasoning: true
@@ -702,41 +720,44 @@ models:
     temperature: 1
     note: '[第四份套餐] Command Code · GLM 5.3 Flash（2026-11-26 实调 200，走 7890 代理）。⚠ 推理型：小
       token 上限正文可能为空。'
-  # ===== [2026-11-26 清理] opencode / command 免费档补全 =====
-  # opencode 端点 cost=0 四个：beam-free(已有 oc1) / hy4-flash-free / hungerg-free /
-  # iceman-contributor-free（需开训练许可，不配）。前三实测 200；每份账号各挂一套便于额度切换。
-  hy4-free-oc1:
-    provider: opencode
-    model: hy4-flash-free
-    note: opencode 免费档 · 腾讯 Hy4 Flash（1M 上下文、支持工具+reasoning、图片输入；2026-11-26 实调 200）
-  hungerg-free-oc1:
-    provider: opencode
-    model: hungerg-free
-    note: opencode 免费档 · HungerG 隐身推理模型（1M 上下文、支持工具、视频输入；2026-11-26 实调 200）
-  hy4-free-oc2:
+  # [2026-12-01 用户令] 阶跃星辰 Step Plan · step-5（1M 上下文，思考最高 xhigh）
+  step-5-sf:
+    provider: stepfun-plan
+    model: step-5
+    reasoning_efforts:
+    - low
+    - medium
+    - high
+    - xhigh
+    - max
+    default_effort: xhigh
+    note: StepFun step-5（2026-12-01 实调 200；thinking 双字段 reasoning/reasoning_content）
+  # ===== [2026-11-26 清理 / 2026-11-29 补齐] opencode / command 免费档 =====
+  # opencode 端点 cost=0 曾四个：beam-free / hy4-flash-free / hungerg-free /
+  # iceman-contributor-free（需开训练许可，不配）。[2026-12-01] 后两个限时免费 11-30 到期已下架，
+  #   对应座椅已删；当前只剩 beam-free（四份账号各挂一套）可用。
+  # [2026-11-29] beam-free 原只有 oc1 一把（清理时漏补 oc2/3/4），本批补齐——四份账号同套餐，
+  #   免费档应对齐。线上 11-26~29 账单实测 beam-free 完成率 176/177，是最稳的免费档。
+  beam-free-oc2:
     provider: opencode2
-    model: hy4-flash-free
-    note: 第二份 opencode · 免费档 Hy4 Flash（2026-11-26）
-  hungerg-free-oc2:
-    provider: opencode2
-    model: hungerg-free
-    note: 第二份 opencode · 免费档 HungerG（2026-11-26）
-  hy4-free-oc3:
+    model: beam-free
+    reasoning_echo_fill: ''
+    temperature: 0.7
+    note: 第二份 opencode · 免费档 beam（1M 上下文、工具+reasoning 含 xhigh；2026-11-29 补齐）
+  beam-free-oc3:
     provider: opencode3
-    model: hy4-flash-free
-    note: 第三份 opencode · 免费档 Hy4 Flash（2026-11-26）
-  hungerg-free-oc3:
-    provider: opencode3
-    model: hungerg-free
-    note: 第三份 opencode · 免费档 HungerG（2026-11-26）
-  hy4-free-oc4:
+    model: beam-free
+    reasoning_echo_fill: ''
+    temperature: 0.7
+    note: 第三份 opencode · 免费档 beam（2026-11-29 补齐）
+  beam-free-oc4:
     provider: opencode4
-    model: hy4-flash-free
-    note: 第四份 opencode · 免费档 Hy4 Flash（2026-11-26）
-  hungerg-free-oc4:
-    provider: opencode4
-    model: hungerg-free
-    note: 第四份 opencode · 免费档 HungerG（2026-11-26）
+    model: beam-free
+    reasoning_echo_fill: ''
+    temperature: 0.7
+    note: 第四份 opencode · 免费档 beam（2026-11-29 补齐）
+  # [2026-12-01] hy4-flash-free / hungerg-free 限时窗口 11-30 到期、已从 opencode 清单下架，
+  #   对应 8 把座椅（hy4-free-oc1..4 / hungerg-free-oc1..4）全部删除——线上实测 65 次发起 0 次成功。
   # command 清单免费档只有两个（无 cost 字段，靠 :free 命名）：flint-v1.0:free / glyph-cluster:free。
   # cmd1/2 已各有 cmd-beam-free(→flint) + cmd-glyph-free；cmd3/4 补全两把。
   cmd3-flint-free:

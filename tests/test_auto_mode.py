@@ -382,7 +382,7 @@ def test_block3_exec_mode_fail_open(monkeypatch, tmp_path):
     assert serial_gate.exec_mode() == "parallel"
 
 
-async def test_block3_stop_pauses_cascade_and_releases_lock(
+async def test_block3_stop_disables_auto_in_subtree_and_releases_lock(
         serial_mode, typed_registry, work, no_kick):
     """硬判据5：停止 ⇒ 关自动继续 ＋ 级联子卡 ＋ 释放执行锁。"""
     wid, p = await _mk_auto(work, goal="父目标")
@@ -391,8 +391,10 @@ async def test_block3_stop_pauses_cascade_and_releases_lock(
     assert serial_gate.holder_of(wid) == p
 
     await control.stop_auto(wid, p)
-    assert card_store._meta_of(wid, p)["goal_state"] == "paused"
-    assert card_store._meta_of(wid, c)["goal_state"] == "paused"
+    assert card_store._meta_of(wid, p)["auto_mode"] == 0
+    assert card_store._meta_of(wid, p)["goal_state"] == "active"
+    assert card_store._meta_of(wid, c)["auto_mode"] == 0
+    assert card_store._meta_of(wid, c)["goal_state"] == "active"
     assert serial_gate.holder_of(wid) == "", "停止必须释放执行锁（队列不饿死）"
 
 

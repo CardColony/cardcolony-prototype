@@ -74,34 +74,48 @@ await send("Page.addScriptToEvaluateOnNewDocument", { source: `
   window.__HS = { readable: null, readable2: null, want: null };
   const isRow = (el) => el && el.matches &&
     el.matches(".flow-user-bubble, .msg") && (el.textContent || "").trim().length > 0;
-  const inView = (el) => {
-    try {
-      const r = el.getBoundingClientRect();
-      const sc = document.querySelector(".flow-view, #chatArea") || document.documentElement;
-      const sr = sc === document.documentElement
-        ? { top: 0, bottom: innerHeight } : sc.getBoundingClientRect();
-      return r.height > 0 && r.bottom > sr.top + 1 && r.top < sr.bottom - 1;
-    } catch (e) { return true; }
-  };
-  const chk = () => {
+  const observed = new WeakSet();
+  const readable = (el, entry) => entry.isIntersecting && isRow(el)
+    && el.isConnected && !!el.closest("#chatArea .flow-view-column")
+    && (!window.__HS.want || window.__CARD_ID__ === window.__HS.want);
+  const observer = new IntersectionObserver(entries => {
     if (window.__HS.readable != null) return;
-    if (window.__HS.want && window.__CARD_ID__ !== window.__HS.want) return;
-    const col = document.querySelector(".flow-view-column");
-    if (!col) return;
-    for (const el of col.querySelectorAll(".flow-user-bubble, .msg")) {
-      if (isRow(el) && inView(el)) {
-        window.__HS.readable = performance.now();
-        requestAnimationFrame(() => requestAnimationFrame(() => {
-          window.__HS.readable2 = performance.now();
-        }));
-        return;
+    if (!entries.some(entry => readable(entry.target, entry))) return;
+    const start = window.__HS.t0;
+    const target = window.__HS.want;
+    window.__HS.readable = performance.now();
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (window.__HS.t0 === start && window.__HS.want === target) {
+        window.__HS.readable2 = performance.now();
+      }
+    }));
+  });
+  let scanFrame = null;
+  const scan = () => {
+    scanFrame = null;
+    if (window.__HS.readable != null) return;
+    const col = document.querySelector("#chatArea .flow-view-column");
+    for (const row of col?.querySelectorAll(".flow-user-bubble, .msg") || []) {
+      if (isRow(row) && !observed.has(row)) {
+        observed.add(row);
+        observer.observe(row);
       }
     }
   };
+  window.__hsRearm = () => {
+    const col = document.querySelector("#chatArea .flow-view-column");
+    for (const row of col?.querySelectorAll(".flow-user-bubble, .msg") || []) {
+      observer.unobserve(row);
+      observed.delete(row);
+    }
+  };
   const boot = () => {
-    const mo = new MutationObserver(chk);
-    mo.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
-    chk(); setInterval(chk, 30);
+    new MutationObserver(() => {
+      if (window.__HS.readable == null && scanFrame === null) {
+        scanFrame = requestAnimationFrame(scan);
+      }
+    }).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    scan();
   };
   if (document.documentElement) boot();
   else addEventListener("DOMContentLoaded", boot, { once: true });
@@ -123,7 +137,7 @@ for (let n = 0; n < ROUNDS; n++) {
   await ev(`window.__HS.readable=null; window.__HS.readable2=null; window.__HS.want=${JSON.stringify(target)}; "ok"`);
   const tMark = Date.now();
   /* 热切走真实入口：__openCard(cid, wid) 是 workspace 暴露的开卡路径。 */
-  await ev(`window.__HS.t0 = performance.now(); window.__openCard(${JSON.stringify(target)}, ${JSON.stringify(WID)}); "ok"`);
+  await ev(`window.__HS.t0 = performance.now(); window.__hsRearm(); window.__openCard(${JSON.stringify(target)}, ${JSON.stringify(WID)}); "ok"`);
   let hit = null;
   for (let i = 0; i < 400; i++) {               // 热切等待 ≤20s
     await sleep(50);

@@ -165,6 +165,7 @@ async def call_main(
     *,
     on_chunk: Optional[Any] = None,
     on_transport: Optional[Any] = None,
+    on_model_phase: Optional[Any] = None,
     trace_id: Optional[str] = None,
     caller: str = "",
     work_id: str = "",
@@ -276,6 +277,7 @@ async def call_main(
                 # [二轮审计] 卡位透给网关（在途台账与 model_call 行的「卡」位）
                 on_chunk=on_chunk,
                 on_transport=on_transport,
+                **({"on_model_phase": on_model_phase} if on_model_phase is not None else {}),
                 trace_id=trace_id,
                 caller=caller or (f"card:{work_id}/{card_id}" if (work_id or card_id) else ""),
                 work_id=work_id,

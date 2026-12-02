@@ -1232,6 +1232,104 @@ async def test_five_idle_matches_share_one_live_inspection_and_one_takeover(sand
     assert len(coordination_store.list_runs(wid)) == 1
 
 
+async def test_hourly_inspection_replays_one_durable_slot_with_both_targets(sandbox, monkeypatch):
+    from src.infra import fact_store
+
+    wid, _, _ = await _seeded_work(monkeypatch)
+    targets = [await _mk_card(wid, name) for name in ("底座线", "卡侧线")]
+    appt = (await coordination_store.configure_project_agent(wid, _appoint_kwargs()["models"]))["appointment"]
+    aid = appt["assignment_id"]
+    await coordination_store.consume_wake(wid, aid, "appoint", aid)
+    hour = int(datetime.now(timezone.utc).timestamp()) // 3600 * 3600
+    stamp = hour + 37
+    monkeypatch.setattr(coordination_policy, "time", SimpleNamespace(time=lambda: stamp))
+    monkeypatch.setattr(coordination_watcher, "now", lambda: stamp)
+    monkeypatch.setattr(coordination_watcher, "_last_clock_slot", {})
+    trigger = coordination_policy.CLOCK_EVENT
+    stream = coordination_policy.CLOCK_STREAM
+    args = {"op": "save", "id": "hourly", "trigger": trigger, "every": "1h",
+            "card_ids": targets, "check": "从正式回执核查两线工作",
+            "wake_when": "实证显示跨线阻塞无人负责"}
+    args2 = {**args, "id": "two-hours", "every": "2h"}
+    # The next hour is odd, so the second policy cannot be due at that time.
+    if (hour // 3600) % 2:
+        hour += 3600
+        stamp = hour + 37
+    coordination_policy.handle(wid, aid, args, set(targets))
+    coordination_policy.handle(wid, aid, args2, set(targets))
+    assert coordination_policy.handle(wid, aid, {"op": "read", "trigger": trigger},
+                                      set(targets))["requires"].startswith("every")
+    for bad in (None, "30s", "0", "none"):
+        with pytest.raises(ValueError, match="every"):
+            coordination_policy.handle(wid, aid, {**args, "every": bad}, set(targets))
+
+    model_calls = []
+
+    async def observe(system, user, **kwargs):
+        await kwargs["before_send"]()
+        assert kwargs["model_name"] == appt["models"]["weak"]
+        assert "从正式回执核查两线工作" in system
+        assert "two-hours" not in system
+        model_calls.append(user)
+        if user:
+            assert all(cid in user for cid in targets) and "定时巡检到点" in user
+            return {"tool_calls": [{"name": "coord_wake_strong", "arguments": {
+                "reason": "只有到点记录", "question": "是否接手？"
+            }}]}, kwargs["model_name"]
+        assert "请先查证" in kwargs["prior_messages"][-1]["content"]
+        return {"content": "两线尚无可用于接手的证据。"}, kwargs["model_name"]
+
+    monkeypatch.setattr(model_service, "call_main", observe)
+    stamp = hour + 3599
+    coordination_watcher.tick(wid, project_only=True)
+    assert event_log.read(wid, stream) == []
+    stamp += 1
+    with monkeypatch.context() as crash:
+        crash.setattr(event_log, "_notify_harness", lambda *args: None)
+        coordination_watcher.tick(wid, project_only=True)
+    first, = event_log.read(wid, stream)
+    assert not model_calls
+    assert fact_store.store().query(wid, types=[trigger]) == []
+    # Re-enter after an append/feed interruption, using the original event.
+    coordination_watcher._last_clock_slot.clear()
+    coordination_watcher.tick(wid, project_only=True)
+    await policy_runner.drain()
+    for _ in range(100):
+        if not coordination_watcher._weak_dispatching:
+            break
+        await asyncio.sleep(0.01)
+    assert len(model_calls) == 2 and model_calls[-1] == ""
+    assert event_log.read(wid, stream) == [first]
+    assert len(fact_store.store().query(wid, types=[trigger])) == 1
+    runs = coordination_store.list_runs(wid)
+    assert len(runs) == 1
+    assert not coordination_store.panel(wid, AGENT)["pending"]
+    # Replay a slot whose action has already reached the observer.
+    coordination_watcher._last_clock_slot.clear()
+    coordination_watcher.tick(wid, project_only=True)
+    await policy_runner.drain()
+    assert event_log.read(wid, stream) == [first]
+    assert coordination_store.list_runs(wid) == runs
+
+    coordination_policy.handle(wid, aid, {"op": "save", "id": "two-hours", "active": False}, set(targets))
+    stamp += 3600
+    coordination_watcher.tick(wid, project_only=True)
+    await policy_runner.drain()
+    for _ in range(100):
+        if not coordination_watcher._weak_dispatching:
+            break
+        await asyncio.sleep(0.01)
+    assert len(model_calls) == 4
+    slots = event_log.read(wid, stream)
+    _, second = slots
+    assert second["data"]["scheduled_at"] != first["data"]["scheduled_at"]
+    assert len(coordination_store.list_runs(wid)) == 2
+    coordination_policy.handle(wid, aid, {"op": "save", "id": "hourly", "active": False}, set(targets))
+    stamp += 3600
+    coordination_watcher.tick(wid, project_only=True)
+    assert event_log.read(wid, stream) == slots
+
+
 async def test_native_reports_group_by_explicit_item_across_policies(sandbox, monkeypatch):
     wid, _, _ = await _seeded_work(monkeypatch)
     owner, worker = [await _mk_card(wid, title) for title in ("收口卡", "执行卡")]

@@ -55,6 +55,7 @@ from .llm_openai_compat.adapter import (
     CompatConnectionOptions,
     OpenAICompatAdapter,
 )
+from .llm_openai_compat.dialects import OPENCODE_VENDORS
 from .llm_siwc import (
     RESPONSES_API_KEY_PROTOCOL, RESPONSES_REPLAY_KEY, SIWC_PROTOCOL,
     ResponsesAdapter, ResponsesAdapterOptions,
@@ -82,6 +83,8 @@ from .mavis_lease import get_default_client
 from .hop_budget import HopBudget, HopBudgetExhausted, HopBudgetUnverified
 
 logger = get_logger(__name__)
+
+OPENCODE_USAGE_LIMIT = "opencode_usage_limit"
 
 #: mavis 路由（MiniMax Code agent 网关）的 vendor 键——与 models.yaml 的 provider 名对应。
 #: 该路由走 Anthropic Messages 协议 + broker 租约鉴权，与 OpenAI 兼容路由平行。
@@ -810,7 +813,7 @@ class ModelGateway:
                     raise exc.error from None
                 except ModelError as exc:
                     last = exc
-                    if idx + 1 >= len(chain):
+                    if idx + 1 >= len(chain) or getattr(exc, "reason", "") == OPENCODE_USAGE_LIMIT:
                         break
                     logger.warning("[model] 层内兜底：%s 失败 ⇒ 换 %s（%s）",
                                    mname, chain[idx + 1], str(exc))
@@ -950,7 +953,8 @@ class ModelGateway:
                                 "response_model": assembler.response_model,
                             },
                         }
-                    raise ModelCallFailure(failure.message, _classify(failure))
+                    raise ModelCallFailure(failure.message, _classify(failure, _vendor_of(mc)),
+                                           getattr(failure, "provider_retry_after_ms", None))
 
                 result = self._result_from(assembler, model_name, started, tools)
                 from ..infra import cost_ledger as _cl
@@ -1020,6 +1024,9 @@ class ModelGateway:
                                 ledger=ledger,
                                 failure=str(reason or "model_failure"),
                                 seat=model_name)
+                if reason == OPENCODE_USAGE_LIMIT:
+                    _obs.call_end(_trace)
+                    raise _opencode_usage_error(model_name, exc.retry_after_ms) from None
                 logger.warning("model_call_retry", model_name=model_name,
                                attempt=attempt + 1, error=exc.message)
                 _emit("retry", attempt, reason=reason)
@@ -1140,7 +1147,8 @@ class ModelGateway:
                     # 预算用尽 ⇒ 换座也没额度出站，如实失败（账目在预算对象里）。
                     # [批五·裁定穿透] 确定性拒绝（auth/deterministic）不换座——
                     # 同一裁定在下一座同样成立（401/insufficient_balance 实录）。
-                    if emitted or idx + 1 >= len(chain) or (
+                    if (emitted or idx + 1 >= len(chain)
+                            or getattr(exc, "reason", "") == OPENCODE_USAGE_LIMIT) or (
                             hop_budget is not None
                             and (hop_budget.remaining() <= 0
                                  or getattr(exc, "reason", "")
@@ -1169,6 +1177,7 @@ class ModelGateway:
         *,
         on_chunk: Any = None,
         on_transport: Any = None,
+        on_model_phase: Any = None,
         trace_id: Optional[str] = None,
         caller: str = "",
         work_id: str = "",
@@ -1225,7 +1234,23 @@ class ModelGateway:
             transport_facts: dict[str, Any] = {}
             ledger_attempt = {"seat": model_name, "trace_id": _trace,
                               "gateway_attempt": attempt + 1}
+
+            endpoint_group = hashlib.sha256(json.dumps([
+                _vendor_of(mc), str(mc.get("base_url") or mc.get("api_base") or ""),
+                str(mc.get("model") or model_name),
+                str(mc.get("api_key_env") or ""),
+            ]).encode("utf-8")).hexdigest()[:16]
+
+            def model_phase(phase: str) -> None:
+                _obs.call_phase(_trace, phase, endpoint_group=endpoint_group)
+                if on_model_phase is not None:
+                    try:
+                        on_model_phase(phase)
+                    except Exception:
+                        logger.debug("模型阶段回调失败", exc_info=True)
+
             def observe_dispatch(facts: dict[str, Any]) -> None:
+                model_phase("model_wait")
                 # [批五] 实发确认进预算账：gate() 记尝试，这里记 sent。
                 if hop_budget is not None:
                     hop_budget.confirm_sent()
@@ -1257,10 +1282,16 @@ class ModelGateway:
             _build_opts_ms = (time.monotonic() - _ser0) * 1000.0
             assembler = BlockAssembler()
             _emitted = False
+            received = False
             try:
+                async def admit() -> None:
+                    model_phase("model_sending")
+                    if before_send is not None:
+                        await before_send()
+
                 response_stream = self._runtime.stream(options)
-                if before_send is not None:
-                    response_stream = _checked_stream(response_stream, before_send)
+                response_stream = _checked_stream(response_stream, admit)
+                model_phase("model_queued")
                 async for chunk in _guarded_stream(self._sem_for(model_name), response_stream):
                     if chunk.type == "serialize-timing":
                         # 〔返工3〕适配器实际发送编码耗时帧：入账后不透传、
@@ -1271,6 +1302,9 @@ class ModelGateway:
                             and on_transport is not None):
                         transport_facts.setdefault("response_model", str(chunk.model))
                         on_transport(dict(transport_facts))
+                    if not received and chunk.type not in ("response-meta", "error"):
+                        received = True
+                        model_phase("model_streaming")
                     _obs.call_chunk(_trace)
                     if chunk.type == "text-delta":
                         # 〔四段〕首个非空正文帧＝用户可见首字——同一台账基准。
@@ -1304,7 +1338,7 @@ class ModelGateway:
                 failure = _failure_of(assembler)
                 if failure is not None:
                     raise ModelCallFailure(
-                        failure.message, _classify(failure),
+                        failure.message, _classify(failure, _vendor_of(mc)),
                         getattr(failure, "provider_retry_after_ms", None))
                 if hop_budget is not None and not assembler.has_finish:
                     raise ModelCallFailure("模型流结束前未收到终帧", "stream_incomplete")
@@ -1347,9 +1381,12 @@ class ModelGateway:
                     serialize_ms=_build_opts_ms,
                     json_dumps_ms=_json_dumps_ms,
                     first_content_ms=_obs.content_chunk_ms(_trace))
-                yield result
                 _obs.call_end(_trace)
+                yield result
                 return
+            except (asyncio.CancelledError, GeneratorExit):
+                _obs.call_end(_trace)
+                raise
             except _SendGuardRejected:
                 _obs.call_end(_trace)
                 raise
@@ -1369,6 +1406,9 @@ class ModelGateway:
                                 seat=model_name)
                 if hop_budget is not None:
                     hop_budget.settle(exc.reason)
+                if exc.reason == OPENCODE_USAGE_LIMIT:
+                    _obs.call_end(_trace)
+                    raise _opencode_usage_error(model_name, exc.retry_after_ms) from None
                 # [批五·已发增量保护] 本尝试已吐可见正文/思考后断流 ⇒
                 # 按原跳收口：已输出内容与回执保住，绝不从头发第二次
                 # （两段输出会都进流）。换座/外层重发同判 exc.emitted。
@@ -1639,7 +1679,16 @@ def _legacy_finish(reason) -> str:
     return "stop"
 
 
-def _classify(failure) -> str:
+def _opencode_usage_error(model: str, retry_after_ms: float | None) -> ModelError:
+    seconds = round(retry_after_ms / 1000) if retry_after_ms else None
+    reset = f"（端点要求 {seconds} 秒后再试）" if seconds is not None else ""
+    err = ModelError(ErrorCode.QUOTA, f"{model} 的 OpenCode 账号用量已达上限{reset}")
+    err.reason = OPENCODE_USAGE_LIMIT
+    err.retry_after_ms = retry_after_ms
+    return err
+
+
+def _classify(failure, vendor: str = "") -> str:
     code = str(getattr(failure, "code", "") or "")
     if code == "AUTH":
         return "auth"
@@ -1659,6 +1708,8 @@ def _classify(failure) -> str:
         # [批五·裁定穿透] 配额/余额耗尽（card_013 insufficient_balance
         # 实录）——适配器本就裁定"不在可重试码集里"，预算口径同判
         # deterministic：不重发不换座。
+        if vendor in OPENCODE_VENDORS:
+            return OPENCODE_USAGE_LIMIT
         return "deterministic"
     return _classify_message(str(getattr(failure, "message", "")))
 

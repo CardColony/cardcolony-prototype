@@ -65,6 +65,7 @@ class RegionCtx:
     #: 只在**这一轮**的 system 里出现：整轮共用、不进会话历史、不唤醒。
     pending_inject: list[str] = field(default_factory=list)
     direct_child_status: list[dict[str, Any]] = field(default_factory=list)
+    archived_worker_children: list[str] = field(default_factory=list)
     # [卡片思维区 2026-10-15] 按卡类型挂的文本（多维度）：{维度: {类型 code: 文本}}。
     # 由装配前一处 IO（context_assembler.load_type_texts）取好放入，渲染器只读。
     type_texts: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -645,10 +646,10 @@ REGION_TABLE: list[dict[str, Any]] = [
         "source_owner": "assembler",
         "delivery": "tail",
         "profiles": ("main",),
-        "source": "当前卡现状和私有影子，工具续跳前刷新",
+        "source": "本回合开始时的本卡现状、私有影子快照",
         "render": lambda ctx: _as_tail_facts(
             "〔当前卡现状与影子〕", render_current_card_region(ctx, part="facts"))
-        if ctx.stable_card_prefix else [],
+        if ctx.stable_card_prefix and ctx.request_prior_key != "tool_turn" else [],
         "count": 1,
     },
     {
@@ -738,10 +739,12 @@ REGION_TABLE: list[dict[str, Any]] = [
             # [批三] 受限评审步不发子卡现状（与本次表态无关）
             ("" if _review_restricted(ctx)
              else render_direct_child_status_region(ctx.direct_child_status,
-                                                    scope=_scope_for(ctx)))),
+                                                    scope=_scope_for(ctx),
+                                                    archived_workers=ctx.archived_worker_children))),
         "count": lambda ctx, text: sum(
             1 for child in ctx.direct_child_status
-            if _child_status_body(child) or _child_mission_body(child)),
+            if child.get("card_type") == "worker" or child.get("activity")
+            or _child_status_body(child) or _child_mission_body(child)),
     },
     {
         # [第二层区 2026-10-20 · card_004] order 175：紧跟 170 直接子卡现状之后——
@@ -759,6 +762,7 @@ REGION_TABLE: list[dict[str, Any]] = [
         "delivery": "system",
         "profiles": ("main",),
         "source": "role_profiles ＋ role_verdicts（装配层一次 read_sync，仅根卡）",
+        "stable_prefix_tail_marker": "〔阁员现状与变化信号〕",
         "render": lambda ctx: render_role_cabinet_region(ctx),
         "count": lambda ctx, text: len((ctx.role_cabinet or {}).get("roles") or []),
     },
@@ -1427,19 +1431,25 @@ def compose_model_context(
     user_prompt = user_items[0] if user_items else ""
     once = [m for r in rendered_dyn if r["delivery"] == "once"
             for m in r["payload"]]
-    tail = [m for r in rendered_dyn if r["delivery"] == "tail"
-            for m in r["payload"]]
+    # 本卡快照在当轮输入开头，首跳之后原位留在轮槽的工具结果之前。
+    # 可刷新的清单等依旧由各自的尾区组装。
+    tail_rows = [r for r in rendered_dyn if r["delivery"] == "tail"]
+    tail_rows.sort(key=lambda r: r["key"] != "current_card_facts")
+    tail = [m for r in tail_rows for m in r["payload"]]
     card_fact_regions = [
         {"order": row["order"], "name": row["name"], "channel": row["channel"],
          "seats": row["seats"], "entries": row["entries"], "text": row["payload"][0]["content"]}
         for row in rendered_dyn
-        if row["delivery"] == "tail" and row["key"] in ("current_card_facts", "goal")
+        if row["delivery"] == "tail"
+        and row["key"] in ("current_card_facts", "goal", "role_cabinet")
     ]
     return {
         "system_prompt": sys_part["system_prompt"],
         "neutral_context": sys_part["neutral_context"],
         "system_regions": sys_part["system_regions"],
         "card_fact_regions": card_fact_regions,
+        "current_card_facts": [m for row in tail_rows
+                               if row["key"] == "current_card_facts" for m in row["payload"]],
         "prior_messages": prior,
         "user_prompt": user_prompt,
         "turn_once": once,
@@ -1924,6 +1934,8 @@ def render_current_card_region(ctx: "RegionCtx", *, part: str = "all") -> str:
     body = ctx.cur_body or {}
     identity = f"{cur['card_id']} · {cur['title']}"
     lines = [identity] if part == "facts" else ["## 当前卡", identity]
+    if part == "facts":
+        lines.append("以下是本回合开始时读取的本卡现状与私有影子。回合内的改动以成功写入的工具回执为准。")
 
     # ============================================================
     # [卡面区域语义 2026-10-28 · 用户令「模型根本没真正理解卡面各区域的含义和用法，
@@ -1991,37 +2003,30 @@ def render_current_card_region(ctx: "RegionCtx", *, part: str = "all") -> str:
             "edit_requirements 的回执里——它带草稿全文的标号。",
         ]
 
+    # 评审状态与该轮装配的正稿同源，续跳沿用同一版本。
+    req_meta = {**(ctx.cur or {}), **(ctx.cur_meta or {})}
+    req_state = str(req_meta.get("requirements_state") or "")
+    req_label = ("正稿" if req_state == "approved"
+                 else "尚无正稿" if req_state in ("", "draft") else "评审中")
+    draft_note = ("*另有一份草稿在改/在评（它不进上下文；"
+                  "edit_requirements 的回执带草稿全文行号）。*"
+                  if str(req_meta.get("requirements_draft") or "").strip() else "")
+
     for name, key in (("使命", "mission"), ("现状", "status_block"), (third, "requirements")):
         if part == "stable" and key == "status_block":
             continue
         if part == "facts" and key != "status_block":
+            if key == "requirements" and req_state == "in_review":
+                lines += ["", f"{name}评审中"]
             continue
         text = str(body.get(key) or "").strip()
         # 骨架模板（「（本卡作用/目标…）」这类）不是内容：常驻进去会让模型
         # 把模板当既有事实照抄（实测 system prompt 里整段模板原样出现）。
-        _label = name
-        _draft_note = ""
-        if key == "requirements":
-            # [2026-10-31 修] 状态必须读 **cur_meta**：`ctx.cur` 是卡片索引行，
-            # 只有 6 个键（card_id/title/parent/relations/created_at/card_type），
-            # 没有 requirements_state ⇒ 改前标签恒判「尚无正稿」。
-            # cur_meta 由 `card_store._meta_of` 取，两列都在。
-            _src = {**(ctx.cur or {}), **(ctx.cur_meta or {})}
-            _state = str(_src.get("requirements_state") or "")
-            _label = name + ("（正稿）" if _state == "approved"
-                             else "（尚无正稿）" if _state in ("", "draft")
-                             else "（评审中）")
-            # [2026-11-01 · 用户令「草稿和正稿不该同时出现在上下文里——
-            # 只有正稿始终出现，草稿的出现是污染；草稿只有一个用途：修改
-            # 正稿前用来评审」] 草稿正文**不渲染**：它在 edit_requirements
-            # 的回执和评审材料里，不在这。这里只留一行状态说明。
-            _has_draft = bool(str(_src.get("requirements_draft") or "").strip())
-            if _has_draft:
-                _draft_note = ("*另有一份草稿在改/在评（它不进上下文；"
-                               "edit_requirements 的回执带草稿全文行号）。*")
-        lines += ["", f"### {_label}", _BLOCK_DEF[key]]
-        if _draft_note:
-            lines.append(_draft_note)
+        legacy_req = part == "all" and key == "requirements"
+        label = f"{name}（{req_label}）" if legacy_req else name
+        lines += ["", f"### {label}", _BLOCK_DEF[key]]
+        if legacy_req and draft_note:
+            lines.append(draft_note)
         if text and not _is_placeholder(text):
             # [行号定位 2026-10-29 · 用户令「为什么需要它自己复制黏贴」]
             # 使命没有写通道 ⇒ 不给行号（给了等于暗示能改）。
@@ -2037,7 +2042,7 @@ def render_current_card_region(ctx: "RegionCtx", *, part: str = "all") -> str:
     # 改前影子只有【节名】＋内容，没有一句"这节放什么"——而 update_shadow 退役时
     # 把原来写在它 description 里的四节定义一起带走了（语义缺口）。
     _SHADOW_DEF = {
-        "笔记": "*只给自己：判断、备忘、待验证的猜想——写完它还在你上下文里，下轮也读得到。*",
+        "笔记": "*本卡私有影子笔记。内容是本卡留下的判断、备忘和待验证猜想，按笔记内标明的来源和时效使用。*",
         "产物清单": "*产生的文件/文档：路径＋一句话用途，一行一个；只写指针。*",
         "待协作事项": "*要别人给什么、卡在哪、等谁；不放产物位置、不放改动记录。*",
         "进度": "*时间线：什么时候做到哪一步、现在什么状态；不写结论与杂事。*",
@@ -2421,7 +2426,8 @@ def render_upstream_requirements_region(
 
 
 def render_direct_child_status_region(children: list[dict[str, Any]],
-                                      scope: Any = None) -> str:
+                                      scope: Any = None, *,
+                                      archived_workers: list[str] | None = None) -> str:
     """直接子卡区（order 170）：呈现当前卡**直接**子卡的**活性 ＋ 使命 ＋ 现状**。
 
     - 上游 SQL 只按 `parent=?` 取一层 ⇒ **结构上不可能含孙级**；
@@ -2434,6 +2440,7 @@ def render_direct_child_status_region(children: list[dict[str, Any]],
       原文是「我核对一下两张卡的**使命、现状和需求文档**，分别确认哪些已填、
       哪些还空着」——只给现状等于答非所问，它只好自己再读一遍。
     - **需求文档仍不给**（用户裁定：太长）。孙级仍不给（只一层）。
+    - 派工卡只给卡号、标题、活性。创建时存入使命字段的派工正文不进这个区。
     - 不带修改历史、不碰影子。
     - 空/纯空白/**占位符**（新建卡骨架）都没有信息 ⇒ 该块不出现；
       活性行总在 ⇒ 有活性的子卡即使两块都空也会出现（父卡要知道它活着与否）；
@@ -2454,11 +2461,10 @@ def render_direct_child_status_region(children: list[dict[str, Any]],
         title = str(child.get("title") or "")
         ctype = str(child.get("card_type") or "")
         activity = str(child.get("activity") or "").strip()
-        # [worker 无现状块 2026-11-05 改名前为 coder 无现状块 · 用户令] worker 的产出=代码+report_done
-        # 回执,现状块对它不存在——活性与使命照给（父卡照样要知道它跑没跑）。
-        status = "" if ctype == "worker" else _child_status_body(child)
-        mission = _child_mission_body(child)
-        if not activity and not status and not mission:
+        worker = ctype == "worker"
+        status = "" if worker else _child_status_body(child)
+        mission = "" if worker else _child_mission_body(child)
+        if not (worker or activity or status or mission):
             continue
         parts = [f"### {card_id} · {title}"]
         if activity:
@@ -2473,6 +2479,12 @@ def render_direct_child_status_region(children: list[dict[str, Any]],
         if status:
             parts.append(f"**现状**：\n{status}")
         sections.append("\n".join(parts))
+    if archived_workers:
+        live_ids = {child.get("card_id") for child in children or []}
+        archived_ids = [cid for cid in archived_workers if cid not in live_ids]
+        if archived_ids:
+            sections.append(f"**已归档派工卡（{len(archived_ids)} 张）**："
+                            + "、".join(archived_ids))
     if not sections:
         return ""
     head = "## 直接子卡（活性·使命·现状）"

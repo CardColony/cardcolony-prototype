@@ -231,9 +231,9 @@ async def test_current_card_facts_leave_shared_wire_prefix_intact(sandbox, monke
 
 
 @pytest.mark.asyncio
-async def test_outbound_current_card_facts_refresh_with_tools(sandbox, monkeypatch):
-    """工具续跳读新版现状与影子，旧值不会留在请求的前置材料中。"""
-    from src.storage import card_db, card_store, shadow_store
+async def test_outbound_current_card_facts_frozen_with_edit_receipts(sandbox, monkeypatch):
+    """本卡现状、笔记固定在工具消息前；本轮新版本只经改动回执。"""
+    from src.storage import card_store, shadow_store
 
     monkeypatch.setenv("CONTEXT_STABLE_CARD_PREFIX", "1")
     world = await _mk_world(sandbox)
@@ -242,27 +242,44 @@ async def test_outbound_current_card_facts_refresh_with_tools(sandbox, monkeypat
     await shadow_store.write_note(wid, card, "旧笔记标记-alpha")
     assert await shadow_store.read_note(wid, card) == "旧笔记标记-alpha"
 
-    def update_facts():
-        _sync_update_child(wid, card, "新现状标记-beta")
-        card_db.write_sync(wid, lambda conn: conn.execute(
-            "UPDATE shadows SET note=? WHERE owner_card_id=?",
-            ("新笔记标记-beta", card),
-        ))
+    def edit_script(index, _body):
+        if index == 0:
+            return sse(frame_tool("edit-status", "edit_status", {
+                "old_string": "旧现状标记-alpha", "new_string": "新现状标记-beta",
+            }), frame_finish("tool_calls"))
+        if index == 1:
+            return sse(frame_tool("edit-note", "edit_note", {
+                "old_string": "旧笔记标记-alpha", "new_string": "新笔记标记-beta",
+            }), frame_finish("tool_calls"))
+        return sse(frame_text("已整理。"), frame_finish("stop"))
 
-    recorder = await _run_turn(wid, card, TurnScript(on_first_hop=update_facts), monkeypatch)
-    assert len(recorder.requests) == 2
-    first, later = (r["body"]["messages"] for r in recorder.requests)
-    assert first[0] == later[0]
-    facts = [[m["content"] for m in messages if isinstance(m.get("content"), str)
-              and m["content"].startswith("〔当前卡现状与影子〕")]
-             for messages in (first, later)]
-    assert len(facts[0]) == len(facts[1]) == 1
-    assert "旧现状标记-alpha" in facts[0][0] and "旧笔记标记-alpha" in facts[0][0]
-    assert "新现状标记-beta" in facts[1][0] and "新笔记标记-beta" in facts[1][0]
-    assert "旧现状标记-alpha" not in facts[1][0] and "旧笔记标记-alpha" not in facts[1][0]
-    calls = [tc for m in later for tc in (m.get("tool_calls") or [])]
-    results = [m for m in later if m["role"] == "tool"]
-    assert len(calls) == len(results) == 1 and calls[0]["id"] == results[0]["tool_call_id"]
+    recorder = await _run_turn(wid, card, edit_script, monkeypatch)
+    assert len(recorder.requests) == 3
+    snapshots = []
+    for r in recorder.requests:
+        messages = r["body"]["messages"]
+        facts = [(i, m) for i, m in enumerate(messages)
+                 if str(m.get("content", "")).startswith("〔当前卡现状与影子〕")]
+        assert len(facts) == 1
+        index, message = facts[0]
+        assert all(index < i for i, m in enumerate(messages) if m.get("tool_calls"))
+        snapshots.append(message)
+    assert snapshots[0] == snapshots[1] == snapshots[2]
+    assert "本回合开始时" in snapshots[0]["content"]
+    assert "旧现状标记-alpha" in snapshots[0]["content"]
+    assert "旧笔记标记-alpha" in snapshots[0]["content"]
+    last = recorder.requests[-1]["body"]["messages"]
+    calls = [tc["id"] for m in last for tc in (m.get("tool_calls") or [])]
+    results = [m for m in last if m["role"] == "tool"]
+    assert calls == [m["tool_call_id"] for m in results]
+    assert "新现状标记-beta" in results[0]["content"]
+    assert "新笔记标记-beta" in results[1]["content"]
+    next_turn = await _run_turn(
+        wid, card, lambda *_: sse(frame_text("已看到最新内容。"), frame_finish("stop")),
+        monkeypatch)
+    latest = next(m["content"] for m in next_turn.requests[0]["body"]["messages"]
+                  if str(m.get("content", "")).startswith("〔当前卡现状与影子〕"))
+    assert "新现状标记-beta" in latest and "新笔记标记-beta" in latest
 
 
 def test_card_prefix_respects_render_profile_and_region_controls(sandbox):
@@ -287,6 +304,37 @@ def test_card_prefix_respects_render_profile_and_region_controls(sandbox):
     disabled = context_regions.compose_model_context(ctx, profile="main")
     assert disabled["card_fact_regions"] == []
     assert "本卡自己的现状" not in disabled["system_prompt"]
+
+
+def test_review_stage_and_cabinet_changes_keep_first_hop_system_identical(sandbox):
+    def request(stage, decision, *, stable):
+        ctx = context_regions.RegionCtx(
+            cur={"card_id": "card_root", "title": "项目根卡"},
+            work_card_id="card_root",
+            cur_body={"requirements": "已存档的需求正文"},
+            cur_meta={"requirements_state": stage,
+                      "requirements_draft": "不随请求发出的草稿" if stage == "in_review" else ""},
+            role_cabinet={"roles": [{"role_id": "fn_001", "duty": "active",
+                                    "recent": [{"decision": decision}]}]},
+            stable_card_prefix=stable,
+        )
+        return context_regions.compose_model_context(ctx, profile="main", user_content="继续")
+
+    approved = request("approved", "判词甲", stable=True)
+    reviewing = request("in_review", "判词乙", stable=True)
+    assert approved["system_prompt"] == reviewing["system_prompt"]
+    assert "已存档的需求正文" in reviewing["system_prompt"]
+    for view, decision in ((approved, "判词甲"), (reviewing, "判词乙")):
+        facts = [m["content"] for m in view["turn_tail"]]
+        assert sum(decision in msg for msg in facts) == 1
+        assert not any("不随请求发出的草稿" in msg for msg in facts)
+    after = "\n".join(m["content"] for m in reviewing["turn_tail"])
+    assert after.splitlines().count("需求文档评审中") == 1
+    assert "另有一份草稿在改/在评" not in after
+    for view in (approved, request("vetoed", "判词乙", stable=True)):
+        assert not any("需求文档评审中" in m["content"] for m in view["turn_tail"])
+    legacy = request("in_review", "判词乙", stable=False)
+    assert "（评审中）" in legacy["system_prompt"] and "判词乙" in legacy["system_prompt"]
 
 
 @pytest.mark.asyncio

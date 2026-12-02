@@ -1,0 +1,50 @@
+=== RUN   TestW04AC1SessionStopZeroSelfStart
+--- PASS: TestW04AC1SessionStopZeroSelfStart (0.71s)
+=== RUN   TestM3AgentStopSurvivesReopen
+--- PASS: TestM3AgentStopSurvivesReopen (0.19s)
+=== RUN   TestW17AC1RunFormsSurviveUntilDriverEnds
+=== RUN   TestW17AC1RunFormsSurviveUntilDriverEnds/long_run
+=== RUN   TestW17AC1RunFormsSurviveUntilDriverEnds/many_rounds
+=== RUN   TestW17AC1RunFormsSurviveUntilDriverEnds/large_output
+=== RUN   TestW17AC1RunFormsSurviveUntilDriverEnds/repeated_tool_failures
+=== RUN   TestW17AC1RunFormsSurviveUntilDriverEnds/long_no_output
+--- PASS: TestW17AC1RunFormsSurviveUntilDriverEnds (11.46s)
+    --- PASS: TestW17AC1RunFormsSurviveUntilDriverEnds/long_run (6.77s)
+    --- PASS: TestW17AC1RunFormsSurviveUntilDriverEnds/many_rounds (1.61s)
+    --- PASS: TestW17AC1RunFormsSurviveUntilDriverEnds/large_output (2.04s)
+    --- PASS: TestW17AC1RunFormsSurviveUntilDriverEnds/repeated_tool_failures (0.56s)
+    --- PASS: TestW17AC1RunFormsSurviveUntilDriverEnds/long_no_output (0.48s)
+=== RUN   TestW17AC3HeartbeatSeparateFromRun
+--- PASS: TestW17AC3HeartbeatSeparateFromRun (0.09s)
+=== RUN   TestW08AC1JudgeAndReleaseDistinctFacts
+--- PASS: TestW08AC1JudgeAndReleaseDistinctFacts (0.28s)
+=== RUN   TestW08AC2UnconfirmedIdentityNoSecondInstance
+=== RUN   TestW08AC2UnconfirmedIdentityNoSecondInstance/identity_missing
+=== RUN   TestW08AC2UnconfirmedIdentityNoSecondInstance/agent_mismatch
+=== RUN   TestW08AC2UnconfirmedIdentityNoSecondInstance/source_fault
+--- PASS: TestW08AC2UnconfirmedIdentityNoSecondInstance (0.60s)
+    --- PASS: TestW08AC2UnconfirmedIdentityNoSecondInstance/identity_missing (0.23s)
+    --- PASS: TestW08AC2UnconfirmedIdentityNoSecondInstance/agent_mismatch (0.17s)
+    --- PASS: TestW08AC2UnconfirmedIdentityNoSecondInstance/source_fault (0.20s)
+=== RUN   TestW08AC5RestartReadsCommittedSetVerbatim
+--- PASS: TestW08AC5RestartReadsCommittedSetVerbatim (0.34s)
+=== RUN   TestW08AC6NoAutomaticRecoveryPath
+--- PASS: TestW08AC6NoAutomaticRecoveryPath (0.04s)
+=== RUN   TestW08AC8RestartEmitsNoState
+--- PASS: TestW08AC8RestartEmitsNoState (0.37s)
+=== RUN   TestAC5StepCountersFreezeOnSessionStop
+--- PASS: TestAC5StepCountersFreezeOnSessionStop (0.40s)
+=== RUN   TestAC6JournalFailuresStillStop
+=== RUN   TestAC6JournalFailuresStillStop/rejected_verdict
+=== RUN   TestAC6JournalFailuresStillStop/seam_fault
+--- PASS: TestAC6JournalFailuresStillStop (0.32s)
+    --- PASS: TestAC6JournalFailuresStillStop/rejected_verdict (0.20s)
+    --- PASS: TestAC6JournalFailuresStillStop/seam_fault (0.12s)
+=== RUN   TestAC6AuditFailureStillStops
+=== RUN   TestAC6AuditFailureStillStops/fault
+=== RUN   TestAC6AuditFailureStillStops/reject
+--- PASS: TestAC6AuditFailureStillStops (0.42s)
+    --- PASS: TestAC6AuditFailureStillStops/fault (0.24s)
+    --- PASS: TestAC6AuditFailureStillStops/reject (0.18s)
+PASS
+ok  	cardcolony/test/executionbase	17.567s

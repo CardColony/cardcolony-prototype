@@ -292,19 +292,26 @@ async def read_note(work_id: str, owner_card_id: str) -> str:
     return str(await card_db.run_read(work_id, _fn, "") or "")
 
 
-async def write_note(work_id: str, owner_card_id: str, text: str) -> None:
+async def write_note(work_id: str, owner_card_id: str, text: str) -> bool:
     """写本卡**笔记**（只动 `note` 列，不碰其他四节）。
 
     调用方负责算出最终文本（精准编辑在 `card_tools._h_edit_note` 里做）——
     本层只落盘，不做内容判断。
     """
-    def _fn(conn: Any) -> None:
-        conn.execute(
+    def _fn(conn: Any) -> int:
+        return conn.execute(
             "UPDATE shadows SET note=?, updated_at=? WHERE owner_card_id=?",
             (text, _now_iso(), owner_card_id),
-        )
+        ).rowcount
 
-    await card_db.run_write(work_id, _fn)
+    if not await card_db.run_write(work_id, _fn):
+        return False
+    from . import event_log
+    await event_log.append(work_id, owner_card_id, {
+        "type": "shadow_note_length",
+        "data": {"new_len": len(text)},
+    })
+    return True
 
 
 def _upsert_sections_sync(conn: Any, work_id: str, owner_card_id: str,

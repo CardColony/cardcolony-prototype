@@ -1,7 +1,7 @@
 @echo off
 rem [multi-process topology 2026-11-07] cluster start:
 rem   kill watchdog -> already-running check -> launch web, runners and condense
-rem   independently -> watchdog + clear .manual_stop.
+rem   independently -> clear .manual_stop.
 rem Runner count: ECO_RUNNER_COUNT (default 4). runner_main.py self-sets
 rem ECO_ROLE=runner and ECO_RUNNER_INDEX from argv.
 rem NOTE: keep this file pure ASCII - chcp 65001 mid-batch races with the
@@ -80,7 +80,7 @@ rem    condensation; bare health probe on 127.0.0.1:5710) ----
 start "CardColony-condense" /min cmd /c "set ECO_ROLE=condense&& set ECO_RUNNER_COUNT=%ECO_RUNNER_COUNT%&& set ECO_RUNNER_URL=&& set ECO_RUNNER_URLS=&& set ECO_PORT=&& set ECO_STDOUT_LOG=logs\condense_stdout.log&& python condense_main.py >> logs\condense_boot.log 2>&1"
 echo starting condense (probe port 5710)...
 
-rem ---- 2) check web only; watchdog probes each other service independently ----
+rem ---- 2) check web listener ----
 set OK=0
 for /l %%i in (1,1,15) do (
     ping -n 2 127.0.0.1 >nul
@@ -98,10 +98,8 @@ if %OK%==1 (
     echo [FAIL] web did not start - see logs\service_stdout.log
 )
 
-rem ---- 3) watchdog + clear manual-stop flag ----
-start "CardColony-watchdog" /min cmd /c "set ECO_STDOUT_LOG=logs\watchdog_stdout.log&& python watchdog.py >> logs\watchdog_boot.log 2>&1"
+rem ---- 3) clear manual-stop flag ----
 del logs\.manual_stop >nul 2>&1
-echo watchdog started
 
 endlocal
 pause

@@ -126,7 +126,7 @@ BLOCK_FIELDS = ("seq", "actor", "from", "turn", "pair", "model", "behavior", "en
                 # 存量旧块缺字段＝None（零迁移；无锚发言走完整装配）。
                 "review_anchor")
 BLOCK_REQUIRED = ("seq", "actor", "turn")
-END_VALUES = ("model_done", "policy_stop", "human_stop", "error")
+END_VALUES = ("model_done", "policy_stop", "human_stop", "error", "waiting_dispatch")
 ACTOR_HUMAN = "human"
 ACTOR_ASSISTANT = "assistant"
 

@@ -50,6 +50,29 @@ def _read_jsonl(path):
     return out
 
 
+def test_rotation_keeps_accepting_access_records(monkeypatch, tmp_path):
+    from src.api import access_log
+
+    monkeypatch.setattr(access_log, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(access_log, "MAX_BYTES", 32)
+    path = tmp_path / "access_log.jsonl"
+    access_log.append_jsonl(path.name, {"p": "/old", "pad": "x" * 64})
+    access_log.append_jsonl(path.name, {"p": "/new"})
+    assert [rec["p"] for rec in _read_jsonl(path)] == ["/new"]
+    assert [rec["p"] for rec in _read_jsonl(tmp_path / "access_log.jsonl.1")] == ["/old"]
+
+
+def test_disk_write_failure_counts_as_dropped(monkeypatch, tmp_path):
+    from src.api import access_log
+
+    target = tmp_path / "file"
+    target.touch()
+    monkeypatch.setattr(access_log, "LOG_DIR", target)
+    before = access_log.dropped_logs()
+    access_log.append_jsonl("access_log.jsonl", {"p": "/probe"})
+    assert access_log.dropped_logs() == before + 1
+
+
 async def test_l1_access_log_records_every_api_request(sandbox, monkeypatch, tmp_path):
     """L1：每个 API 请求落一行（方法/路径/状态/耗时）。"""
     from src.api import access_log

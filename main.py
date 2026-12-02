@@ -184,7 +184,8 @@ startup_init()
 def _build_stamp() -> dict:
     import subprocess
     files = {}
-    for rel in ("main.py", "src/api/routes.py", "src/api/access_log.py"):
+    for rel in ("main.py", "src/api/routes.py", "src/api/access_log.py",
+                "src/infra/server_log.py", "src/api/settings_api.py"):
         p = BASE_DIR / rel
         try:
             files[rel] = os.path.getmtime(p)
@@ -218,6 +219,22 @@ async def _start_goal_recovery() -> None:
     async def _rearm() -> None:
         from src.goal import driver as goal_driver
         await goal_driver.rearm_active_goals()
+
+    _start_after_listen(_rearm)
+
+
+@app.on_event("startup")
+@on_main
+async def _recover_owner_dispatch_waits() -> None:
+    """非主 runner 只恢复本片试点等待；自动任务的旧恢复入口仍在主 runner。"""
+    from src.goal import wait_store
+
+    if not _procs.is_runner() or _procs.is_primary_runner() or not wait_store.enabled_works():
+        return
+
+    async def _rearm() -> None:
+        from src.goal import driver as goal_driver
+        await goal_driver.rearm_active_goals(waiting_only=True)
 
     _start_after_listen(_rearm)
 
@@ -320,6 +337,17 @@ async def _start_coordination_tick() -> None:
         coordination_watcher.install()
 
     _start_after_listen(_install)
+
+@app.on_event("startup")
+@on_main
+async def _start_deployment_recovery() -> None:
+    from src.storage import function_store
+
+    async def _install() -> None:
+        function_store.install_deployment_recovery()
+
+    _start_after_listen(_install)
+
 
 @app.on_event("startup")
 @on_main
@@ -800,6 +828,7 @@ if __name__ == "__main__":
         async def _runner_local_startup() -> None:
             await _start_goal_driver()
             await _start_idle_sweeper()
+            await _recover_owner_dispatch_waits()
 
         app.router.on_startup[:] = [_runner_local_startup]
     if _procs.runner_side():
@@ -831,7 +860,7 @@ if __name__ == "__main__":
                         if _procs.is_runner() else 5700))
         config = uvicorn.Config(
             app, host="127.0.0.1", port=_port, timeout_keep_alive=30,
-            loop="asyncio",
+            loop="asyncio", log_config=None,
         )
         server = _Server(config)
         _holder["server"] = server

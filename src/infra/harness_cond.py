@@ -73,7 +73,7 @@ def norm_op(raw: Any) -> str:
     return _OP_ALIAS.get(s, s)
 
 #: 节点关键字
-NODE_KEYS = ("all", "any", "not", "event", "count", "field", "after")
+NODE_KEYS = ("all", "any", "not", "event", "count", "field", "after", "activity")
 
 
 # ---------------------------------------------------------------- 取值
@@ -323,6 +323,13 @@ def eval_cond(cond: Any, ctx: dict[str, Any]) -> bool:
                        cond.get("value", 1))
     if "after" in cond:
         return eval_after(cond.get("after"), ctx)
+    if "activity" in cond:
+        from . import activity_checks
+
+        match = activity_checks.match(cond["activity"], ctx)
+        if match:
+            ctx.setdefault("matched_fields", {}).update(match)
+        return bool(match)
     if "field" in cond:
         actual = get_path(ctx, str(cond.get("field") or ""))
         return compare(actual, str(cond.get("cmp") or "eq"),
@@ -428,6 +435,10 @@ def validate_cond(cond: Any, *, path: str = "guard") -> list[str]:
                     errs.append(f"{path}.after.{k} 必须是对象")
                 else:
                     _validate_spec(s, f"{path}.after.{k}", errs)
+    if "activity" in cond:
+        from . import activity_checks
+
+        errs += activity_checks.validate(cond["activity"], f"{path}.activity")
     if "count" in cond:
         spec = cond.get("count")
         if not isinstance(spec, dict):

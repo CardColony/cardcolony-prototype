@@ -12,6 +12,9 @@ from . import event_hub, fact_store, policy_config, policy_set, policy_tools
 
 MODE = "inspect"
 TARGET = "coordination"
+CLOCK_EVENT = "project_inspection_due"
+CLOCK_STREAM = "_harness_clock"
+MIN_INTERVAL_SEC = 60
 _SUBJECT = {"card_stopped": "target", "worker_done": "from", "msg_report": "from",
             "msg_sync": "from", "coder_done": "from", "msg_directive": "from"}
 
@@ -24,6 +27,13 @@ def policies(work_id: str, assignment_id: str) -> list[dict[str, Any]]:
 
 def binding(then: dict) -> list:
     return [then.get("signature"), then.get("saved_at")]
+
+
+def interval_seconds(value: Any) -> int:
+    seconds = policy_set.parse_window(value) if isinstance(value, str) else None
+    if seconds is None or not isfinite(seconds) or seconds < MIN_INTERVAL_SEC or not seconds.is_integer():
+        raise ValueError("every 须为不少于 1m 的整秒间隔，例如 1h。")
+    return int(seconds)
 
 
 def bindings_current(work_id: str, assignment_id: str, bindings: dict) -> bool:
@@ -46,6 +56,8 @@ def tool_schema() -> dict[str, Any]:
         "命中只开弱模型巡检子会话。弱模型需要强模型时调用接手工具。"
         "目标完工用 card_goal_completed；普通对话结束 turn_end 会命中每次结束；"
         "实际停手用 card_halted、card_stopped 或 card_stopped_self；持续静默才用 card_idle 加 idle_for。"
+        "按时巡检用 project_inspection_due 加 every（例如 1h，每个整点检查一次）。"
+        "定时规则的 card_ids 是要查的卡，即使这些卡全无活动也会起一轮。"
         '例如预览 {"op":"preview","id":"s1-done","trigger":"worker_done",'
         '"card_ids":["card_011"],"check":"核对正式复跑回执和责任卡下一步",'
         '"wake_when":"确认正式路径存在跨域阻塞，责任卡已无法推进，需要统筹确定接手人或验收口径时接手"}。'
@@ -55,8 +67,9 @@ def tool_schema() -> dict[str, Any]:
         "trigger": {"type": "string", "enum": events,
                     "description": "哪一种事件有权发起这次巡检。read 可用它查看主体字段与含义。"},
         "idle_for": {"type": "string", "description": "仅配 card_idle 时必填，例如 12h。由已有静默扫描检出，同一段静默最多起一次。"},
+        "every": {"type": "string", "description": "仅配 project_inspection_due 时必填，例如 1h。保存后按固定时点巡检，不依赖卡活动。"},
         "card_ids": {"type": "array", "items": {"type": "string"},
-                     "description": "哪些卡的动作触发。汇报和完工回执按发件卡，卡片被停止按被停的卡。"},
+                     "description": "定时巡检要查哪些卡。其他规则填触发动作的卡，汇报和完工按发件卡，停止按被停的卡。"},
         "all_cards": {"type": "boolean", "description": "只有用户明确要全项目监听时才用 true 代替 card_ids。"},
         "check": {"type": "string", "description": "起轮后弱模型需要查什么；这句话不参与触发。"},
         "wake_when": {"type": "string", "description": "弱模型查到什么变化时，需要强模型作何裁定或处置。它只参与是否接手的判断。"},
@@ -98,8 +111,15 @@ def _compile(work_id: str, aid: str, args: dict, allowed: set[str]) -> dict:
     if not isinstance(watch, list) or any(not isinstance(v, str) or v not in catalog for v in watch):
         raise ValueError("observe 须为已登记的事件类型数组。")
     when = [{"field": "trigger_data.type", "value": trigger}]
-    subject = _SUBJECT.get(trigger, "card")
-    if ids:
+    subject = "policy_id" if trigger == CLOCK_EVENT else _SUBJECT.get(trigger, "card")
+    if trigger == CLOCK_EVENT:
+        interval_seconds(args.get("every"))
+        when.extend(({"field": "trigger_data.card", "value": CLOCK_STREAM},
+                     {"field": "trigger_data.policy_id", "value": pid},
+                     {"field": "trigger_data.assignment_id", "value": aid}))
+    elif "every" in args:
+        raise ValueError("every 只用于 project_inspection_due。")
+    elif ids:
         when.append({"field": f"trigger_data.{subject}", "cmp": "in", "value": sorted(set(ids))})
     if "when" in args:
         when.append(args["when"])
@@ -118,6 +138,8 @@ def _compile(work_id: str, aid: str, args: dict, allowed: set[str]) -> dict:
             "subject": subject, "card_ids": sorted(set(ids or ())), "wake_when": wake_when.strip()}
     if trigger == "card_idle":
         then.update(idle_for=args["idle_for"], dedup_fields=["card", "silent_since"])
+    if trigger == CLOCK_EVENT:
+        then.update(every=args["every"], dedup_fields=["assignment_id", "saved_at", "scheduled_at"])
     signature = hashlib.sha256(json.dumps({**raw, "then": then}, sort_keys=True).encode()).hexdigest()
     raw["then"] = {**then, "signature": signature}
     errors = policy_set.PolicySet().load([raw])
@@ -160,9 +182,13 @@ def handle(work_id: str, aid: str, args: dict, allowed: set[str]) -> dict[str, A
             spec = event_hub.load_catalog().get(event)
             if spec is None:
                 raise ValueError("该事件未登记。")
-            return {"op": op, "event": event, "catalog": spec, "subject": _SUBJECT.get(event, "card"),
-                    "may_start_inspection": bool(spec.get("triggerable")),
-                    **({"requires": "idle_for；同一段静默只起一次，沿用现有静默扫描。"} if event == "card_idle" else {})}
+            result = {"op": op, "event": event, "catalog": spec, "subject": _SUBJECT.get(event, "card"),
+                      "may_start_inspection": bool(spec.get("triggerable"))}
+            if event == "card_idle":
+                result["requires"] = "idle_for；同一段静默只起一次，沿用现有静默扫描。"
+            if event == CLOCK_EVENT:
+                result.update(subject="policy_id", requires="every；同一条规则每个固定时点只发一次。")
+            return result
         installed = policies(work_id, aid)
         if name := args.get("id"):
             installed = [raw for raw in installed if raw["id"].rsplit("/", 1)[-1] == name]

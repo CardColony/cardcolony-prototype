@@ -13,6 +13,16 @@ _store: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
 # 终止态：进程侧已收尾（红线的「活跃判定加固」要区分「还在跑」与「早就跑完了」）
 _TERMINAL_STAGES = frozenset({"done", "error", "idle"})
+_VISIBLE_PHASES = {
+    "assembling": "装配上下文",
+    "model_queued": "等待模型席位",
+    "model_sending": "连接并发送模型请求",
+    "model_wait": "已发送，等待模型首帧",
+    "model_streaming": "正在接收模型输出",
+    "tool_running": "执行工具",
+    "external_queued": "等待外部执行体",
+    "external_running": "外部执行体在途",
+}
 
 
 def set_stage(work_id: str, card_id: str, stage: str, detail: str = "") -> None:
@@ -37,6 +47,12 @@ def set_stage(work_id: str, card_id: str, stage: str, detail: str = "") -> None:
     # heartbeat 只刷时间戳不改 active ⇒ 不广播（否则逐字流每帧都广播＝刷屏）。
     if active != was_active:
         _broadcast_running(work_id, card_id, stage, detail, active)
+
+
+def update_phase(work_id: str, card_id: str, stage: str) -> None:
+    cur = _store.get((work_id, card_id))
+    if cur and cur.get("active"):
+        set_stage(work_id, card_id, stage, _VISIBLE_PHASES[stage])
 
 
 def _broadcast_running(work_id: str, card_id: str, stage: str, detail: str,

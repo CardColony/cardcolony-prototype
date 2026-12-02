@@ -1,0 +1,14 @@
+=== RUN   TestExternalReviewRestartReissuesCompletedMessage
+=== RUN   TestExternalReviewRestartReissuesCompletedMessage/first
+    z_codex_s5_restart_audit_test.go:63: S2 requests=1
+    z_codex_s5_restart_audit_test.go:65: action_id="ae201fe7a1a1ec3b25d3c0b9" result="delivered"
+=== RUN   TestExternalReviewRestartReissuesCompletedMessage/restart
+    z_codex_s5_restart_audit_test.go:63: S2 requests=1
+    z_codex_s5_restart_audit_test.go:65: action_id="ae201fe7a1a1ec3b25d3c0b9" result="delivered"
+    z_codex_s5_restart_audit_test.go:73: restart should issue zero S2 requests for an already delivered input; matches previous action_id=true
+--- FAIL: TestExternalReviewRestartReissuesCompletedMessage (1.38s)
+    --- PASS: TestExternalReviewRestartReissuesCompletedMessage/first (1.02s)
+    --- FAIL: TestExternalReviewRestartReissuesCompletedMessage/restart (0.02s)
+FAIL
+FAIL	cardcolony/components/harness	2.817s
+FAIL

@@ -55,7 +55,9 @@ async def test_system_regions_cached_across_hops(typed_registry, work):
     assert r2["prior_messages"] != r1["prior_messages"], "续跳 prior 未按新参数产出"
     # tail 通道＝request_tail 直通（once 通道受判断协议区闸控——思维链关时
     # 恒空，是既有语义；这里只核 tail 直通）。
-    assert r2["turn_tail"] == tail2 and r1["turn_tail"] == tail1
+    assert r2["turn_tail"][-len(tail2):] == tail2
+    assert r1["turn_tail"][-len(tail1):] == tail1
+    assert r1["turn_tail"][:-len(tail1)] == r2["turn_tail"][:-len(tail2)]
     assert st1["hits"] == st0["hits"] + 1, "续跳未命中 system 缓存"
 
 
@@ -224,8 +226,7 @@ async def test_gateway_segments_with_known_latency(typed_registry, work,
 
     def fake_build(self, *a, **kw):
         time.sleep(delays["build"])
-        return {"model": "fake", "messages": [{"role": "user",
-                "content": "x" * 4096}], "stream": True}
+        return real_build(self, *a, **kw)
 
     monkeypatch.setattr(gw.ModelGateway, "_build_options", fake_build)
     monkeypatch.setattr(gw, "_guarded_stream",
@@ -296,7 +297,8 @@ async def test_build_context_segments_non_negative(typed_registry, work,
 
     # 只校验本次调用**新写**的行（文件里有旧代码版本的残留行——旧版
     # 差值算法单位混乱曾产出负数，正是返工要修的病）
-    _n_before = sum(1 for _ in open(_obs._logfile(), encoding="utf-8"))
+    log_path = _obs._logfile()
+    _n_before = len(log_path.read_text(encoding="utf-8").splitlines()) if log_path.exists() else 0
 
     async def fake_call_main(system_prompt, user_prompt, prior_messages=None,
                              tools=None, **kw):
@@ -305,7 +307,7 @@ async def test_build_context_segments_non_negative(typed_registry, work,
     monkeypatch.setattr(model_service, "call_main", fake_call_main)
     monkeypatch.setenv("MOCK_LLM", "1")
     wid, cid = work["work_id"], "card_001"
-    res = await routes._run_message(wid, cid, "分段计时验证")
+    res = await routes._run_message(wid, cid, "分段计时验证", source_kind="human")
     assert res.get("error") is None, res
     import json as _json
     rows = []
@@ -346,6 +348,7 @@ async def test_stream_call_segments_with_known_latency(typed_registry, work,
     async def fake_stream(options, **kw):
         # 适配器真实编码点采样回传帧（ms 已知 = 8.5ms）
         yield SerializeTimingChunk(ms=8.5, payload_bytes=4096)
+        options.on_dispatch({"api_base": "http://fixture", "transport": "http"})
         await _aio.sleep(0.10)
         yield ReasoningDelta(index=0, text="思考")
         yield TextDelta(index=0, text="正文开始")
@@ -354,7 +357,6 @@ async def test_stream_call_segments_with_known_latency(typed_registry, work,
                                           reasoning_tokens=0))
         yield FinishChunk(reason=StopReason())
 
-    monkeypatch.setattr(gw, "_guarded_stream", lambda sem, it: it)
     gw_inst = gw.ModelGateway.__new__(gw.ModelGateway)
     gw_inst.config = {"models": {"fake": {
         "vendor": "openai-compat", "endpoint_protocol": "declared_text",
@@ -362,7 +364,8 @@ async def test_stream_call_segments_with_known_latency(typed_registry, work,
         "system": {}}
     from src.model_gateway.gateway import RuntimeStats
     gw_inst.stats = RuntimeStats()
-    gw_inst._sem_for = lambda name: _aio.Semaphore(4)
+    sem = _aio.Semaphore(0)
+    gw_inst._sem_for = lambda name: sem
     gw_inst._runtime = type("R", (), {"stream": staticmethod(fake_stream)})()
     gw_inst._endpoint_protocol = lambda name: "declared_text"
     gw_inst._retry_params = lambda name: (1, 0.0)
@@ -380,11 +383,32 @@ async def test_stream_call_segments_with_known_latency(typed_registry, work,
     gw_inst._ds_norm = lambda x, y: x
 
     seen_types = []
-    async for ev in gw_inst.stream_call(
-            "fake", "sys", "user", work_id=work["work_id"], card_id="card_001",
-            caller="test:stream_call"):
-        if isinstance(ev, dict):
-            seen_types.append(ev.get("chunk_type") or "final")
+    phases = []
+    queued = _aio.Event()
+
+    def phase_changed(phase):
+        phases.append(phase)
+        if phase == "model_queued":
+            queued.set()
+
+    async def consume():
+        async for ev in gw_inst.stream_call(
+                "fake", "sys", "user", work_id=work["work_id"], card_id="card_001",
+                caller="test:stream_call", on_model_phase=phase_changed):
+            if isinstance(ev, dict):
+                seen_types.append(ev.get("chunk_type") or "final")
+
+    task = _aio.create_task(consume())
+    try:
+        await _aio.wait_for(queued.wait(), 2)
+        assert phases == ["model_queued"] and seen_types == []
+        sem.release()
+        await _aio.wait_for(task, 3)
+    finally:
+        if not task.done():
+            task.cancel()
+            await _aio.gather(task, return_exceptions=True)
+    assert phases == ["model_queued", "model_sending", "model_wait", "model_streaming"]
     # timing 帧不透传（消费侧看不到 serialize-timing 事件位）
     assert "serialize-timing" not in seen_types, "内部观测帧泄漏给消费者"
     import json as _json
@@ -405,6 +429,8 @@ async def test_stream_call_segments_with_known_latency(typed_registry, work,
     assert row["json_dumps_ms"] is not None, "json_dumps_ms 空"
     assert row["first_chunk_ms"] is not None, "first_chunk_ms 空"
     assert row["first_content_ms"] is not None, "first_content_ms 空"
+    assert row["sent_to_first_frame_ms"] >= 80
+    assert row["seat_wait_ms"] >= 0
     # 已知延迟验证：json_dumps==8.5（适配器回传值）；first_content≈100ms 首帧
     assert 6.0 <= row["json_dumps_ms"] <= 12.0, row["json_dumps_ms"]
     assert 80 <= row["first_content_ms"] <= 300, row["first_content_ms"]

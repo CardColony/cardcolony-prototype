@@ -109,7 +109,8 @@ def log_model_call(*, trace_id: str = "", caller: str = "",
             "first_chunk_ms": _r(first_chunk_ms),
             "first_content_ms": _r(first_content_ms),
             "finish_reason": str(finish_reason or ""), "text_len": text_len,
-            "tool_calls": tool_calls, "error": str(error or "")})
+            "tool_calls": tool_calls, "error": str(error or ""),
+            **_model_phase_timings(trace_id)})
 
 
 def log_condense_trigger(*, work_id: str, card_id: str, block_tokens: int = 0,
@@ -256,6 +257,44 @@ def content_chunk_ms(trace_id: str) -> float | None:
         return (rec["first_content"] - base) * 1000.0
 
 
+_PHASE_CLOCKS = {
+    "model_queued": "queued_at",
+    "model_sending": "acquired_at",
+    "model_wait": "sent_at",
+    "model_streaming": "received_at",
+}
+
+
+def call_phase(trace_id: str, phase: str, *, endpoint_group: str) -> None:
+    import time
+    with _lock:
+        rec = _INFLIGHT.get(str(trace_id))
+        if rec is None:
+            return
+        now = time.time()
+        rec["endpoint_group"] = endpoint_group
+        rec["phase"] = phase
+        rec["phase_since"] = now
+        rec.setdefault(_PHASE_CLOCKS[phase], now)
+
+
+def _phase_intervals(rec: dict[str, Any]) -> dict[str, Any]:
+    out = {"endpoint_group": rec["endpoint_group"]} if "endpoint_group" in rec else {}
+    for label, start, end in (
+        ("seat_wait_ms", "queued_at", "acquired_at"),
+        ("transport_send_ms", "acquired_at", "sent_at"),
+        ("sent_to_first_frame_ms", "sent_at", "received_at"),
+    ):
+        if start in rec and end in rec:
+            out[label] = round(max(0.0, rec[end] - rec[start]) * 1000, 1)
+    return out
+
+
+def _model_phase_timings(trace_id: str) -> dict[str, Any]:
+    with _lock:
+        return _phase_intervals(_INFLIGHT.get(str(trace_id), {}))
+
+
 def reset_attempt_timings(trace_id: str) -> None:
     """〔2026-11-20 返工·按尝试归账〕新 attempt 开始：清首事件/首正文读数，
     并把 **attempt 起点**记为后续首帧/首正文读数的基准。
@@ -272,6 +311,8 @@ def reset_attempt_timings(trace_id: str) -> None:
             rec["first_content"] = None
             rec["attempt_started"] = _t.time()
             rec["last_chunk"] = _t.time()
+            for field in ("phase", "phase_since", *_PHASE_CLOCKS.values()):
+                rec.pop(field, None)
 
 
 def first_chunk_ms(trace_id: str) -> float | None:
@@ -304,5 +345,27 @@ def inflight() -> list[dict[str, Any]]:
             r = dict(rec)
             r["age"] = round(now - rec["started"], 1)
             r["no_chunk_for"] = round(now - rec["last_chunk"], 1)
+            r.update(_phase_intervals(rec))
+            if "phase_since" in rec:
+                r["phase_age"] = round(max(0.0, now - rec["phase_since"]), 1)
             out.append(r)
     return sorted(out, key=lambda r: r["started"])
+
+
+def group_inflight(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    groups: dict[str, dict[str, Any]] = {}
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        group = str(call.get("endpoint_group") or "")
+        if not group:
+            continue
+        row = groups.setdefault(group, {
+            "endpoint_group": group, "count": 0, "seats": set(), "phases": {},
+        })
+        row["count"] += 1
+        if seat := str(call.get("seat") or ""):
+            row["seats"].add(seat)
+        phase = str(call.get("phase") or "unknown")
+        row["phases"][phase] = row["phases"].get(phase, 0) + 1
+    return [{**row, "seats": sorted(row["seats"])} for row in groups.values()]

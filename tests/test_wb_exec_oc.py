@@ -433,6 +433,39 @@ async def test_opencode_real_result_passes(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_opencode_tool_part_requires_matching_session(monkeypatch):
+    cfg = wb_config.load()
+    monkeypatch.setattr(bridge, "_build_task_text",
+                        lambda *a, **k: _async_val("干活"))
+    emitted = []
+    monkeypatch.setattr(bridge, "_emit",
+                        lambda state, kind, data: emitted.append((kind, data)))
+
+    def tool_part(part_session, tool, status, **properties):
+        return {"type": "message.part.updated", "properties": {
+            **properties,
+            "part": {"sessionID": part_session, "type": "tool", "tool": tool,
+                     "state": {"status": status}},
+        }}
+
+    events = [
+        tool_part("ses_other", "write", "running"),
+        tool_part("ses_other", "write", "completed", sessionID="ses_fake1"),
+        tool_part("", "bash", "running"),
+        tool_part("ses_fake1", "edit", "running"),
+        tool_part("", "edit", "completed", sessionID="ses_fake1"),
+        _idle_event(),
+    ]
+    ex, _reg = await _run_oc(events, [], cfg)
+
+    assert [(kind, data["tool"]) for kind, data in emitted
+            if kind in ("tool_call", "tool_result")] == [
+        ("tool_call", "edit"), ("tool_result", "edit"),
+    ]
+    assert ex.tool_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_opencode_stream_timeout_raises_into_fallback_not_through(
         monkeypatch):
     """★ 2026-11-06 修：事件流超时 ⇒ **必须转成 WbAcpError 走失败分流**。

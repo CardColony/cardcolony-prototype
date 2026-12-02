@@ -353,6 +353,18 @@
         "payload": []
       }
     },
+    "project_inspection_due": {
+      "label": "项目定时巡检到点",
+      "group": "回合",
+      "source": "coordination_watcher",
+      "channel": "work",
+      "triggerable": true,
+      "fields": {
+        "part": ["policy_id", "assignment_id", "scheduled_at", "saved_at"],
+        "optional": [],
+        "payload": []
+      }
+    },
     "card_idle": {
       "label": "卡静默超时检出",
       "group": "回合",
@@ -744,6 +756,7 @@
           "msg_id",
           "reply_to",
           "kind",
+          "task_outcome",
           "target_rev"
         ],
         "payload": [
@@ -1049,6 +1062,18 @@
           "old",
           "new"
         ]
+      }
+    },
+    "shadow_note_length": {
+      "label": "影子笔记字数",
+      "group": "状态",
+      "source": "shadow_store",
+      "channel": "card",
+      "triggerable": true,
+      "fields": {
+        "part": ["new_len"],
+        "optional": [],
+        "payload": []
       }
     },
     "stage_opened": {
@@ -1748,6 +1773,31 @@
         "payload": []
       }
     },
+    "goal_wait_dispatch": {
+      "label": "子卡目标派工",
+      "group": "goal",
+      "source": "goal/wait_store",
+      "channel": "card",
+      "triggerable": false,
+      "fields": {
+        "part": ["from", "to", "msg_id", "dispatch_goal_id", "target_rev",
+                 "child_goal_id", "child_goal_revision"],
+        "optional": [],
+        "payload": []
+      }
+    },
+    "goal_wait_child_stalled": {
+      "label": "派工停滞",
+      "group": "goal",
+      "source": "goal/wait_store",
+      "channel": "card",
+      "triggerable": false,
+      "fields": {
+        "part": ["from", "dispatch_task_id", "task_outcome", "reason"],
+        "optional": [],
+        "payload": []
+      }
+    },
     "worker_done": {
       "label": "worker 卡回执",
       "group": "消息",
@@ -1925,6 +1975,18 @@
         "payload": []
       }
     },
+    "execution_dispatched": {
+      "label": "执行派工已受理",
+      "group": "消息",
+      "source": "message_runner",
+      "channel": "card",
+      "triggerable": false,
+      "fields": {
+        "part": ["target", "dispatch_ref"],
+        "optional": ["task_id", "started_at"],
+        "payload": []
+      }
+    },
     "hop_accounting": {
       "label": "每跳请求对账（端点/候选/派发/执行）",
       "group": "回合",
@@ -1947,6 +2009,10 @@
           "candidates",
           "admitted",
           "refused",
+          "executor_attempts",
+          "executed_tools",
+          "status_reads",
+          "aborted",
           "anomaly",
           "failed",
           "error"

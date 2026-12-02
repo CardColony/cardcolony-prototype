@@ -39,8 +39,7 @@ _stop_requests: set[tuple[str, str]] = set()
 #: [强制停止 2026-10-24 · 用户令「我需要的停止是强制性的」] 停止标记
 #: (key=(work_id, card_id) → {reason, by, ts})。置位后该卡**拒绝一切内部唤醒**
 #: (goal 续轮/收件箱调起/观点回合),只有两条路解除:用户直接发话、resume_child。
-#: 与 goal pause 的分工:pause 治「自动续轮」(持久,事件日志权威);本标记治
-#: 「被信件/汇聚再次叫醒」(进程内,goal pause 已持久兜底自动路径)。
+#: stop_auto 关闭续轮开关。本标记还拦住信件和其他内部唤醒。
 _HALTED: dict[tuple[str, str], dict[str, Any]] = {}
 
 #: [halt 事件化 2026-11-01 · 裁定《机制判断归harness》第一刀]
@@ -99,21 +98,18 @@ def _rebuild_halted(work_id: str) -> None:
             if last is None or last.get("type") != "card_halted":
                 continue
             d = last.get("data") or {}
-            _HALTED[(work_id, cid)] = {
+            _HALTED.setdefault((work_id, cid), {
                 "reason": str(d.get("reason") or ""),
                 "by": str(d.get("by") or ""),
                 "ts": str(d.get("ts") or last.get("ts") or ""),
-            }
+            })
     except Exception as exc:  # noqa: BLE001 重建失败不阻断（标记集可能不全）
         logger.warning("[control] 停止标记重建失败 work=%s: %s", work_id, exc)
 
 
 def halt(work_id: str, card_id: str, reason: str = "", by: str = "") -> dict[str, Any]:
-    """强制停止:置标记 + 落 card_halted 事件 + 杀当轮(request_stop 的全部
-    机制:流内信号赛跑保字/流外直接取消协程)。goal pause 由调用方按需叠加
-    (control.stop_auto)。"""
+    """记录停止意图并取消本卡当轮，调用方可用 stop_auto 关闭续轮。"""
     from datetime import datetime, timezone, timedelta
-    _rebuild_halted(work_id)
     _HALTED[(work_id, card_id)] = {
         "reason": str(reason or ""),
         "by": str(by or ""),
@@ -134,6 +130,12 @@ def halt(work_id: str, card_id: str, reason: str = "", by: str = "") -> dict[str
         res = dict(res)
         res["stopped"] = True
         res["sessions_stopped"] = stopped_extra
+    from ..goal import wait_store
+
+    if wait_store.enabled(work_id):
+        from ..goal import driver
+
+        driver.notify_parent_idle(work_id, card_id, waiting_only=True)
     return res
 
 
@@ -153,8 +155,10 @@ def unhalt(work_id: str, card_id: str, by: str = "", via: str = "") -> bool:
 
 def is_halted(work_id: str, card_id: str) -> Optional[dict[str, Any]]:
     """该卡是否处于强制停止态(返回标记详情;None=未停)。"""
-    _rebuild_halted(work_id)
-    return _HALTED.get((work_id, card_id))
+    key = (work_id, card_id)
+    if key not in _HALTED:
+        _rebuild_halted(work_id)
+    return _HALTED.get(key)
 
 #: 停止信号的**可等待**形态（key=(work_id, card_id)）。
 #:
@@ -318,15 +322,15 @@ def has_stop_signal(work_id: str, card_id: str) -> bool:
 # 停止扩为**三件**（缺一即失效）
 #
 #   ① 停当前这一轮   —— 现有 ``request_stop``（consume-once 置位，步边界消费）
-#   ② 关自动继续     —— ``goal_state → paused``；否则驱动器立刻又起一轮，等于没停
+#   ② 关自动继续     —— 关闭 ``auto_mode``
 #   ③ 级联停自动子卡 —— 否则你按了停，子卡还在后台转
 #   （附带）释放执行锁 —— 否则串行队列后面全部饿死（方案 §8）
 #
 # 三件由 ``routes.post_work_stop`` 一次调齐：``request_stop`` ＋ ``stop_auto``。
 # ===========================================================================
 
-def _auto_subtree(work_id: str, card_id: str) -> list[str]:
-    """本卡子树内**全部 auto 卡**的 card_id（含自身）。走已加载的卡 meta，零逐卡连接。"""
+def _auto_subtree(work_id: str, card_id: str) -> list[tuple[str, dict[str, Any]]]:
+    """本卡子树内**全部 auto 卡**及其元数据（含自身），供停止一次读取。"""
     from ..storage import card_store
 
     try:
@@ -337,7 +341,7 @@ def _auto_subtree(work_id: str, card_id: str) -> list[str]:
     children: dict[str, list[str]] = {}
     for cid, m in metas.items():
         children.setdefault(str(m.get("parent") or ""), []).append(cid)
-    out: list[str] = []
+    out = []
     stack = [card_id]
     seen: set[str] = set()
     while stack:
@@ -347,107 +351,45 @@ def _auto_subtree(work_id: str, card_id: str) -> list[str]:
         seen.add(cur)
         m = metas.get(cur)
         if cur == card_id or (m is not None and bool(m.get("auto_mode"))):
-            out.append(cur)
+            out.append((cur, m or {}))
         stack.extend(children.get(cur, []))
     return out
 
 
 async def stop_auto(work_id: str, card_id: str) -> dict[str, Any]:
-    """停止：**暂停目标** ＋ 清「等子卡」意图 ＋ 释放执行锁。**幂等**（无目标 ⇒ 全 no-op）。
-
-    - ② 本卡目标 ``active → paused``（**经 goal 服务**，权威在事件日志）；
-    - ③ 子树内自动卡一并停（级联）；
-    - 释放该 work 的执行锁（串行模式下队列不饿死）。
-
-    [停止不看模式 2026-10-29 · 用户令「停止为什么要分自动还是手动」]
-    改前循环第一行是 ``if not auto_mode: continue`` —— **手动卡按下停止时，它的
-    目标根本不会被暂停**。实测 work_027/card_061（auto_mode=0）连按三次停止，
-    goal 域**零 pause 事件**，``goal_state`` 仍是 active，界面一直显示「推进中」，
-    用户感受就是「不论如何也停不下来」。
-    ⇒ ``auto_mode`` 只该决定「要不要自动续轮」，**不该决定「能不能被停」**。
-      停止是用户的强制动作，对自动卡与手动卡一视同仁。
-
-    [停止失效修复 2026-10-24 · 用户实测「开了自动模式就停不下来」]
-    改前这里直接 ``update_card({"goal_state": "paused"})``——写的是**投影列**，
-    而权威是事件日志 fold 出来的 ``goal.phase``。运行中的进程缓存仍是 active，
-    ``goal.driver.drive`` 照旧续轮，下一轮 ``_project`` 又把 ``goal_state`` 写回
-    active ⇒ **点了停止也停不下来**（实测 work_001/card_001：停一次立刻又起一轮，
-    571 字符的续轮 prompt 一模一样，连停 5 次停不住）。
-
-    现在走 ``goal.service.pause()``：写 goal/change 事件 + 重投影，**跨重启有效**，
-    且不会被下一次投影覆盖。
-    """
+    """关闭本卡和自动子卡的续轮开关，清理旧等待标记并释放执行锁。"""
     from ..storage import card_store
     from . import serial_gate
 
-    paused: list[str] = []
+    disabled: list[str] = []
     cleared_await: list[str] = []
-    goal_error: list[str] = []
-    for cid in _auto_subtree(work_id, card_id):
-        m = card_store._meta_of(work_id, cid) or {}
-        was_active = str(m.get("goal_state") or "") == "active"
-        # ② 目标暂停走 **goal 服务的正规命令**（写事件 + 重投影），不是写投影列。
-        # ★ 判据取 **goal 域自己的 phase**，不看 auto_mode，也不只看投影列
-        #   （投影可能落后于事件日志：卡停在 paused 但权威仍是 active 的情形，
-        #    正是「停不下来」的一半成因）。
-        paused_here = False
-        try:
-            from ..goal import service as goal_service
-            gs = goal_service.get_service()
-            goal = await gs.get(work_id, cid)
-            if goal is not None and goal.phase == "active":
-                await gs.pause(work_id, cid, goal.ref())
-                paused.append(cid)
-                paused_here = True
-        except Exception as exc:  # noqa: BLE001 停不动不抛（停止路径必须走完）
-            goal_error.append(f"{cid}:{exc}")
-            logger.warning("[control] 目标暂停失败 work=%s card=%s: %s",
-                           work_id, cid, exc)
-        if not paused_here and was_active:
-            # 没有 goal 事件（纯 legacy 卡）⇒ 退回写投影列，保持旧行为可用
-            try:
-                await card_store.update_card(
-                    work_id, cid, {"goal_state": "paused"},
-                    "[自动模式] 停止：关自动继续")
-                paused.append(cid)
-            except Exception as exc:  # noqa: BLE001
-                goal_error.append(f"{cid}:{exc}")
-                logger.warning("[control] 关自动继续失败 work=%s card=%s: %s",
-                               work_id, cid, exc)
-        raw_await = m.get("goal_await_children")
-        try:
-            has_await = int(raw_await or 0) != 0
-        except (TypeError, ValueError):
-            has_await = bool(raw_await)
-        if not was_active and not has_await:
-            continue        # 既不用置 paused、也没等待意图 ⇒ 逐字维持原 no-op
-        # [6702 移植 · 红线] 用户按停优先：``goal_await_children`` 是模型自己声明的
-        # 「我在等子卡」意图，用户一按停就作废——之后子卡再完工也绝不唤醒本卡。
-        # ★ 不能只清「被本次置 paused 的卡」：按停时可能已有一张 paused 且标志位=1
-        #   的卡（模型先 pause 等子卡，用户随后按停），沿用原跳过分支它的等待意图
-        #   就永远留着，子卡一完工便复活——那才是真红线破口。
-        fields: dict[str, Any] = {}
-        note = ""
-        if has_await:
+    errors: list[str] = []
+    for cid, meta in await asyncio.to_thread(_auto_subtree, work_id, card_id):
+        fields = {}
+        if meta.get("auto_mode"):
+            fields["auto_mode"] = 0
+        if meta.get("goal_await_children") not in (None, "", 0, "0"):
             fields["goal_await_children"] = 0
-            note = "取消「等子卡」等待意图（用户按停优先）"
         if not fields:
             continue
         try:
-            await card_store.update_card(work_id, cid, fields, note)
-            if has_await:
-                cleared_await.append(cid)      # 成功后才记（失败不谎报已清）
-        except Exception as exc:  # noqa: BLE001 停不动不抛（停止路径必须走完）
-            logger.warning("[control] 关自动继续失败 work=%s card=%s: %s",
-                           work_id, cid, exc)
+            result = await card_store.update_card(work_id, cid, fields, "停止自动执行")
+            if result.get("error"):
+                raise RuntimeError(result["error"])
+            if "auto_mode" in fields:
+                disabled.append(cid)
+            if "goal_await_children" in fields:
+                cleared_await.append(cid)
+        except Exception as exc:  # 一张卡失败后继续处理其余子卡
+            errors.append(f"{cid}:{exc}")
+            logger.warning("[control] 关闭自动执行失败 work=%s card=%s: %s", work_id, cid, exc)
+
     released = serial_gate.release_work(work_id)
-    if paused or cleared_await or released or goal_error:
-        session_ops.ops_log("auto_stop", work_id, card_id,
-                            {"paused": paused, "lock_released": released,
-                             "cleared_await": cleared_await,
-                             "goal_errors": goal_error})
-    logger.info("[control] 自动模式停止 work=%s card=%s paused=%s released=%s cleared_await=%s",
-                work_id, card_id, paused, released, cleared_await)
-    # ★ 返回形状**逐字不变**（``{"paused", "lock_released"}`` 是既有调用方与
-    #   测试的契约）。目标暂停的失败只进 ops 留痕，不往返回值里加键。
-    return {"paused": paused, "lock_released": released}
+    if disabled or cleared_await or released or errors:
+        await asyncio.to_thread(
+            session_ops.ops_log, "auto_stop", work_id, card_id,
+            {"auto_disabled": disabled, "lock_released": released,
+             "cleared_await": cleared_await, "errors": errors},
+        )
+    # paused 为旧回包字段，表示本次关闭了自动执行的卡。
+    return {"paused": disabled, "lock_released": released}

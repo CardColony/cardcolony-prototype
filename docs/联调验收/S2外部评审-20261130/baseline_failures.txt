@@ -1,0 +1,11 @@
+=== RUN   TestInjectScopeDeriveNegativeFakeTable
+    inject_scope_derive_internal_test.go:94: parse scratch fake table: actiontable: action_table_malformed: enums (all seven enum vocabularies must be non-empty)
+--- FAIL: TestInjectScopeDeriveNegativeFakeTable (0.00s)
+FAIL
+FAIL	cardcolony/components/core/executionbase	0.789s
+=== RUN   TestT9NumericRunIDCompatible
+    adapter_test.go:795: Replay: code=replay_all_skipped loc=map[agent:ag-909 read:1 record_types:map[runid_probe_event:1] skipped:1] — numeric run_id must not be rejected
+--- FAIL: TestT9NumericRunIDCompatible (0.49s)
+FAIL
+FAIL	cardcolony/components/core/executionbase/s1journal	1.289s
+FAIL

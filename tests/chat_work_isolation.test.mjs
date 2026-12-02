@@ -166,6 +166,7 @@ async function waitFor(cond, timeoutMs = 30000, step = 200) {
 /* ══════════════ 取两份卡的正文当「指纹」 ══════════════ */
 const aFull = await api(`/api/works/${WORK_A}/cards/${CARD_A}`);
 const bFull = await api(`/api/works/${WORK_B}/cards/${CARD_B}`);
+const bEvents = (await api(`/api/works/${WORK_B}/cards/${CARD_B}/timeline?tail=400&session=${CARD_B}&view=brief`)).items;
 const aMark = String((aFull.body && (aFull.body.mission || aFull.body.requirements || aFull.body.status_block)) || "").trim().slice(0, 40);
 const bMark = String((bFull.body && (bFull.body.mission || bFull.body.requirements || bFull.body.status_block)) || "").trim().slice(0, 40);
 console.log(`A=${WORK_A}/${CARD_A} 指纹="${aMark}"\nB=${WORK_B}/${CARD_B} 指纹="${bMark}"`);
@@ -246,9 +247,14 @@ blockedWrites.length = 0;
 await ev("document.querySelector('.flow-input-primary')?.click()");
 check("W2b", "元数据失败期间不发消息", failed.sendDisabled === true && !blockedWrites.length);
 if (metaError) await retry();
-const metaRecovered = await waitFor(`!(${errorVisible}) && (${readReady})
+// 纯卡事件的会话没有正文气泡，装载出的事件行也是有效恢复。
+const bViewReady = bEvents.some(e => e.type === "user_message" || e.type === "assistant_text")
+  ? readReady
+  : `document.querySelectorAll("#chatArea .flow-view-column > *").length > ${bEvents.length ? 3 : 0}`;
+const metaRecovered = await waitFor(`!(${errorVisible}) && (${bViewReady})
+  && document.querySelector(".flow-input-ta")?.disabled === false
   && window.__probeOpenedCard === ${JSON.stringify(CARD_B)}`, 8000);
-check("W2c", "原地重试恢复目标卡与正文", metaRecovered && (await targetState()).wid === WORK_B);
+check("W2c", "原地重试恢复目标会话和输入区", metaRecovered && (await targetState()).wid === WORK_B);
 
 await send("Page.navigate", { url: `${BASE}/work/${WORK_A}/card/${CARD_A}` });
 const originalReady = await waitFor(`window.__probeOpenedCard === ${JSON.stringify(CARD_A)} && (${readReady})`, 15000);

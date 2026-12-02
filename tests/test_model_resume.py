@@ -98,6 +98,25 @@ async def test_exhausted_attempts_raise(monkeypatch, runner):
     assert calls["n"] == mr._RESUME_MAX_ATTEMPTS, "按次数放弃，不按时间"
 
 
+async def test_opencode_usage_limit_never_replays_the_same_hop(monkeypatch, runner):
+    from src.model_gateway.gateway import OPENCODE_USAGE_LIMIT
+
+    mr, emitted = runner
+    calls = []
+    error = ModelError(ErrorCode.QUOTA, "OpenCode 账号用量已达上限")
+    error.reason = OPENCODE_USAGE_LIMIT
+
+    async def fake(**kwargs):
+        calls.append(kwargs)
+        raise error
+
+    monkeypatch.setattr(mr.model_service, "call_main", fake)
+    with pytest.raises(ModelError) as exc:
+        await mr._call_model_resumable(_State(), system_prompt="s", user_prompt="u")
+    assert exc.value is error and len(calls) == 1
+    assert not any(kind == "model_resume" for kind, _ in emitted)
+
+
 async def test_non_model_error_not_swallowed(monkeypatch, runner):
     """非模型错误（编程错误等）直接上抛，不当成断连重发。"""
     mr, _ = runner

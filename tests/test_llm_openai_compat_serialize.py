@@ -103,6 +103,27 @@ def test_request_is_always_streaming_with_usage():
     assert body["model"] == "m"
 
 
+@pytest.mark.parametrize("seat", [
+    "deepseek-v41-flash", "ds-v41-flash-oc2", "ds-v41-flash-oc3", "ds-v41-flash-oc4",
+])
+def test_opencode_deepseek_seats_share_thinking_and_tool_echo(seat):
+    from pathlib import Path
+    import yaml
+
+    path = Path(__file__).resolve().parents[1] / "config" / "models.yaml"
+    model = yaml.safe_load(path.read_text(encoding="utf-8"))["models"][seat]
+    first = create_assistant_message(
+        (ReasoningBlock(text="核对"), ToolCallBlock(id="c1", name="read_card", arguments="{}")),
+        provider="openai", model=model["model"])
+    body = serialize_request(_opts((first,)), RequestDefaults(
+        vendor=model["provider"], thinking=model["thinking"],
+        default_effort=model["default_effort"], reasoning_fill=model["reasoning_echo_fill"]))
+    assert model["echo_reasoning"] is True
+    assert body["thinking"] == {"type": "enabled"}
+    assert body["reasoning_effort"] == "high"
+    assert body["messages"][0]["reasoning_content"] == "核对"
+
+
 def test_optional_fields_are_omitted_not_null():
     body = serialize_request(_opts((create_user_message((TextBlock(text="hi"),)),)))
     for key in ("temperature", "max_tokens", "stop", "tools", "thinking", "reasoning_effort"):

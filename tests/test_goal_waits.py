@@ -635,7 +635,7 @@ async def test_worker_dispatch_and_real_completion_resume_once(work, monkeypatch
     from tests import async_settle
 
     wid, parent, _, _ = await _mk_chain(work)
-    goal = await _goal(wid, parent)
+    await _goal(wid, parent)
     real_run = _routes._run_message
     configured = asyncio.Event()
     completed = asyncio.Event()
@@ -659,6 +659,10 @@ async def test_worker_dispatch_and_real_completion_resume_once(work, monkeypatch
 
     async def model(**kwargs):
         requests.append(kwargs)
+        if len(requests) == 1:
+            return ({"content": "", "tool_calls": [{"name": "wait", "arguments": {
+                "child_card": created["card_id"], "task": created["task_id"]}}]},
+                    "fake-model")
         return ({"content": "已看到 worker 的回执。", "tool_calls": []}, "fake-model")
 
     monkeypatch.setattr(_routes, "_run_message", run)
@@ -668,20 +672,216 @@ async def test_worker_dispatch_and_real_completion_resume_once(work, monkeypatch
         wid, parent, {"title": "执行卡", "task": "核对一个产物"},
         card_store.iter_card_metas(wid))
     assert created["started"] and created["task_id"]
-    wait_store.declare(wid, parent, goal_id=goal.id, revision=goal.revision,
-                       task_id=created["task_id"], from_card=created["card_id"],
-                       expect="worker_done")
+    result = await real_run(wid, parent, "等待执行结果", None, source_kind="human")
+    assert result["end_reason"] == "waiting_dispatch", result
+    assert created["task_id"] in result["reply"]
     await goal_driver.drive(wid, parent)
-    assert not requests
+    assert len(requests) == 1
     configured.set()
     await asyncio.wait_for(completed.wait(), timeout=5)
-    await async_settle.wait_until(lambda: bool(requests), what="worker 回执恢复父卡")
+    await async_settle.wait_until(lambda: len(requests) == 2, what="worker 回执恢复父卡")
     state = goal_driver.state_of(wid, parent)
     await async_settle.wait_until(lambda: state.attempt is None, what="父卡续轮结束")
     if state.run is not None:
         await state.run
-    assert len(requests) == 1
+    assert len(requests) == 2
+    assert "子卡已交付，请验收" in requests[-1]["user_prompt"]
     assert _waits(wid, parent)[0]["satisfied"]["resumed"]
+
+
+@pytest.mark.parametrize("outcome", ["completed", "blocked"])
+async def test_dispatch_wait_through_report_up(work, monkeypatch, outcome):
+    from src.api import model_service, serial_gate
+    from tests import async_settle
+
+    wid, parent, child, _ = await _mk_chain(work)
+    await _goal(wid, parent)
+    task = await _dispatch(wid, parent, child)
+    other = await _dispatch(wid, parent, child, "同子卡的另一笔任务")
+    calls = []
+
+    async def model(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return ({"content": "", "tool_calls": [{"name": "wait", "arguments": {
+                "child_card": child, "task": task, "reason": "等最后验收材料"}}]}, "fake-model")
+        return ({"content": "已处理回执。", "tool_calls": []}, "fake-model")
+
+    monkeypatch.setattr(model_service, "call_main", model)
+    monkeypatch.setattr(serial_gate, "exec_mode", lambda: serial_gate.MODE_SERIAL)
+    monkeypatch.delenv("ECO_NO_AUTO_DELIVER", raising=False)
+    result = await _routes._run_message(wid, parent, "派工已登记，等结果", None, source_kind="human")
+    assert result["end_reason"] == "waiting_dispatch", result
+    assert not session_facade.turn_holder(wid, parent)
+    status = await _routes.get_work_progress(wid, parent, session=parent)
+    assert status["stage"] == "waiting" and status["waits"][0]["task"] == task
+    assert serial_gate.holder_of(wid) == ""
+
+    cards = _cards(wid, parent, child)
+    for args in ({"task": other, "task_outcome": outcome}, {"task": task}):
+        progress = await card_tools._h_report_up(wid, child, {**args, "content": "阶段进展"}, cards)
+        assert progress["pending"] and len(calls) == 1
+
+    terminal = await card_tools._h_report_up(
+        wid, child, {"task": task, "task_outcome": outcome, "content": "终态证据"}, cards)
+    assert terminal["delivered"]
+    await async_settle.wait_until(
+        lambda: (_waits(wid, parent)[0].get("satisfied") or {}).get("resumed"),
+        what="正卡进入唯一续轮")
+    await async_settle.wait_until(
+        lambda: not session_facade.turn_holder(wid, parent), what="正卡收口")
+    same = await card_tools._h_report_up(
+        wid, child, {"task": task, "task_outcome": outcome, "content": "重复回执"}, cards)
+    assert same["pending"]
+    assert len(calls) == 2
+    assert terminal["delivered"][0]["msg_id"] in calls[-1]["user_prompt"]
+    assert _waits(wid, parent)[0]["satisfied"]["outcome"] == outcome
+
+
+async def test_dispatch_wait_timeout_recovers_on_owner_after_restart(work, monkeypatch, spawned):
+    import time
+    from src.infra import procs
+    from tests import async_settle
+
+    wid, parent, child, _ = await _mk_chain(work)
+    goal = await _goal(wid, parent)
+    task = await _dispatch(wid, parent, child)
+    dispatch, = wait_store.resolve_dispatch(
+        wid, parent, child, task=task, goal_id=goal.id, revision=goal.revision)
+    wait_store.declare(wid, parent, goal_id=goal.id, revision=goal.revision,
+                       task_id=task, from_card=child, dispatch=dispatch,
+                       deadline_at=time.time() + 1.0)
+    await get_service().disarm(wid, parent)
+    goal_driver._states.clear()
+    monkeypatch.setattr(procs, "is_runner", lambda: True)
+    monkeypatch.setattr(procs, "owner_index_of", lambda wid, cid: 1)
+    monkeypatch.setattr(procs, "runner_index", lambda: 0)
+    assert await goal_driver.rearm_active_goals(waiting_only=True) == 0
+    assert not spawned
+    monkeypatch.setattr(procs, "runner_index", lambda: 1)
+    assert await goal_driver.rearm_active_goals(waiting_only=True) == 1
+    await async_settle.wait_until(lambda: bool(spawned), what="重启后定时事实恢复等待")
+    assert _waits(wid, parent)[0]["satisfied"]["outcome"] == "timeout"
+    await goal_driver.drive(wid, parent)
+    assert len(spawned) == 1
+
+
+async def test_dispatch_wait_uses_unique_dispatch_and_child_halt(work, monkeypatch, spawned):
+    from tests import async_settle
+
+    wid, parent, child, _ = await _mk_chain(work)
+    await _goal(wid, parent)
+    task = await _dispatch(wid, parent, child)
+    cards = _cards(wid, parent, child)
+    denied = await card_tools.execute_tool(wid, parent, "wait", {"child_card": child}, cards)
+    assert denied["error"]["code"] == "denied"
+    waiting = await card_tools.execute_tool(
+        wid, parent, "wait", {"child_card": child}, cards, allow_dispatch_wait=True)
+    assert waiting["data"]["task"] == task
+    await _dispatch(wid, parent, child, "另一笔")
+    ambiguous = await card_tools.execute_tool(
+        wid, parent, "wait", {"child_card": child}, cards, allow_dispatch_wait=True)
+    assert ambiguous["error"]["code"] == "validation"
+    await goal_driver.drive(wid, parent)
+    assert not spawned
+    control.halt(wid, child, by="user", reason="等外部授权")
+    await async_settle.wait_until(lambda: bool(spawned), what="子卡停滞恢复正卡")
+    assert _waits(wid, parent)[0]["satisfied"]["outcome"] == "stalled"
+    assert _waits(wid, parent)[0]["satisfied"]["reason"] == "等外部授权"
+    control.halt(wid, child, by="user", reason="重复停止")
+    await goal_driver.drive(wid, parent)
+    assert len(spawned) == 1
+
+
+async def test_dispatch_wait_direct_failure_is_bound_to_original_message(work, monkeypatch):
+    from src.api import model_service
+    from tests import async_settle
+
+    wid, parent, child, _ = await _mk_chain(work)
+    await _goal(wid, parent)
+    fail_child = asyncio.Event()
+    parent_calls = []
+
+    async def model(**kwargs):
+        if kwargs["card_id"] == child:
+            await fail_child.wait()
+            raise RuntimeError("隔离测试：执行失败")
+        parent_calls.append(kwargs)
+        if len(parent_calls) == 1:
+            return ({"content": "", "tool_calls": [{"name": "wait", "arguments": {
+                "child_card": child, "task": sent["msg_id"]}}]}, "fake-model")
+        return ({"content": "已看到停滞原因。", "tool_calls": []}, "fake-model")
+
+    monkeypatch.setattr(model_service, "call_main", model)
+    monkeypatch.delenv("ECO_NO_AUTO_DELIVER", raising=False)
+    sent = await card_tools._h_scene_direct(
+        wid, parent, {"card_id": child, "instruction": "核对事实", "acceptance": "给出证据"},
+        _cards(wid, parent, child))
+    assert sent["delivered"] and sent["msg_id"], sent
+    result = await _routes._run_message(wid, parent, "等待执行结果", None, source_kind="human")
+    assert result["end_reason"] == "waiting_dispatch"
+    assert len(parent_calls) == 1
+    fail_child.set()
+    await async_settle.wait_until(lambda: len(parent_calls) == 2, what="失败唤醒正卡")
+    await async_settle.wait_until(
+        lambda: not session_facade.turn_holder(wid, parent), what="正卡收口")
+    assert _waits(wid, parent)[0]["satisfied"]["outcome"] == "failed"
+    assert "派工执行回合失败" in parent_calls[-1]["user_prompt"]
+
+
+@pytest.mark.parametrize("change, expected", [("complete", "completed"), ("edit", "stalled")])
+async def test_wait_tracks_exact_child_goal_version(work, spawned, change, expected):
+    from src.goal import authority
+    from src.goal.tools import h_create_goal
+    from tests import async_settle
+
+    wid, parent, child, _ = await _mk_chain(work)
+    await _goal(wid, parent)
+    token = authority.set_turn_source({"kind": "user"})
+    cards = _cards(wid, parent, child)
+    try:
+        dispatch = await h_create_goal(wid, parent, {"target": child, "objective": "核对事实"}, cards)
+    finally:
+        authority.reset_turn_source(token)
+    task = dispatch["data"]["task_id"]
+    waiting = await card_tools.execute_tool(
+        wid, parent, "wait", {"child_card": child, "task": task}, cards, allow_dispatch_wait=True)
+    assert waiting["ok"], waiting
+    await goal_driver.drive(wid, parent)
+    assert not spawned
+    service = get_service()
+    goal = await service.get(wid, child)
+    service.on_changed(goal_driver._on_goal_changed)
+    try:
+        if change == "complete":
+            await service.complete(wid, child, goal.ref())
+        else:
+            await service.edit(wid, child, goal.ref(), EditGoalRequest(objective="另一份工作"))
+        await async_settle.wait_until(
+            lambda: any(c["card"] == parent for c in spawned), what="子卡目标变化恢复正卡")
+        assert _waits(wid, parent)[0]["satisfied"]["outcome"] == expected
+        assert sum(c["card"] == parent for c in spawned) == 1
+    finally:
+        service._listeners.callbacks.remove(goal_driver._on_goal_changed)
+
+
+async def test_dispatch_wait_never_restarts_a_stopped_parent(work, monkeypatch, spawned):
+    wid, parent, child, _ = await _mk_chain(work)
+    await _goal(wid, parent)
+    task = await _dispatch(wid, parent, child)
+    cards = _cards(wid, parent, child)
+    # 有效回执在登记前到达，等待仍可按原派工恢复。
+    await _receipt(wid, parent, child, task, extra={"task_outcome": "completed"})
+    waiting = await card_tools.execute_tool(
+        wid, parent, "wait", {"child_card": child, "task": task}, cards, allow_dispatch_wait=True)
+    assert waiting["ok"], waiting
+    control.halt(wid, parent, by="user", reason="用户停止")
+    await goal_driver.drive(wid, parent)
+    assert not spawned
+    control.unhalt(wid, parent, by="user", via="test")
+    await goal_driver.drive(wid, parent)
+    await goal_driver.drive(wid, parent)
+    assert len(spawned) == 1
 
 
 async def test_stale_goal_wait_ignored(work, spawned):

@@ -1,0 +1,159 @@
+package harness_test
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"cardcolony/components/core/recordkernel"
+	"cardcolony/components/harness"
+	"cardcolony/components/harness/s1port"
+)
+
+// The audit substitute authenticates only this fixture's one approval. The module,
+// evaluator, registry query implementation and store are production components.
+func externalReviewEngine(t *testing.T, opts ...harness.ModuleOption) *harness.Module {
+	t.Helper()
+	cfg, err := harness.SelfcheckConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookup := func(ref harness.ApprovalAuditRef) harness.AuditResolution {
+		if ref.AuditRef != "audit-review" {
+			return harness.AuditRefusal(harness.AuditStatusReadFailed)
+		}
+		return harness.AuditOK("user", "audit-review")
+	}
+	opts = append(opts, harness.WithModuleConfig(cfg), harness.WithAuditLookup(lookup))
+	role := harness.RoleSpec{ModuleID: "s5_harness", Kind: harness.HarnessKind}
+	h, closeEngine, err := harness.NewModuleWithPorts(role, nil, nil, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeEngine)
+	return h.(*harness.Module)
+}
+
+func externalReviewEvent(work, typ string, n uint64) harness.EventEnvelope {
+	return harness.EventEnvelope{EventID: fmt.Sprintf("%s/%s/%d", work, typ, n), Type: typ,
+		Work: work, Card: "c1", Session: "s1", LocalSeq: &n, Stream: "main",
+		Data: map[string]any{"stage": "ready"}, ContractVersion: harness.ModuleContractVersion}
+}
+
+func externalReviewDefinition(name string, cond harness.ConditionNode) harness.DerivationDefinition {
+	return harness.DerivationDefinition{DefinitionID: "review." + name, Name: name,
+		Scope: harness.ScopeCard, Subject: "card.self", When: &cond, ContractVersion: harness.ModuleContractVersion,
+		SourceRefs: []harness.SourceRefSelector{{Kind: harness.SourceRefLocal, Stream: "main",
+			Session: "s1", Method: harness.SelWhenFirstHitLocal}}}
+}
+
+func externalReviewLoad(t *testing.T, m *harness.Module, defs ...harness.DerivationDefinition) {
+	t.Helper()
+	p := harness.PolicyDefinition{PolicyID: "p.review", Active: true, Scope: harness.PolicyScope{Kind: harness.ScopeCard},
+		Watch: []string{"idle"}, When: &harness.ConditionNode{Event: &harness.EventSpec{Type: "idle"}},
+		Then:            harness.ActionSpec{Action: harness.ActionMessage, Target: "card.parent"},
+		ContractVersion: harness.ModuleContractVersion, Derivations: defs}
+	if err := m.Load([]harness.PolicyDefinition{p}, []harness.ApprovalRecord{
+		{PolicyID: p.PolicyID, Digest: harness.PolicyDigest(&p), Verb: harness.ApprovalInstall, AuditNo: "audit-review"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type externalReviewQueryCounter struct {
+	recordkernel.RegistryStore
+	queries int
+}
+
+func (c *externalReviewQueryCounter) Query(req recordkernel.QueryRequest) (*recordkernel.QueryResult, error) {
+	c.queries++
+	return c.RegistryStore.Query(req)
+}
+
+// R07/T3. Probe queries are excluded. No loaded policies, no links, one endpoint.
+func TestExternalReviewRelationHotQueries(t *testing.T) {
+	root := t.TempDir()
+	st, err := recordkernel.Open(recordkernel.Config{StoreRoot: root, SegmentTargetBytes: 1 << 20,
+		MaxOpenSegments: 4, MaxBatchBytes: 4 << 20, DiskWatermarkBytes: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = st.Close()
+		_ = filepath.Walk(root, func(p string, info os.FileInfo, e error) error {
+			if e == nil && !info.IsDir() {
+				return os.Chmod(p, 0666)
+			}
+			return e
+		})
+	})
+	counter := &externalReviewQueryCounter{RegistryStore: st}
+	links := &s1port.LinkSource{Store: counter, WorkID: "w"}
+	if err := links.Probe(); err != nil {
+		t.Fatal(err)
+	}
+	m := externalReviewEngine(t, harness.WithLinkSource(links))
+	before := counter.queries
+	for i := 1; i <= 3; i++ {
+		m.ProcessEvent(externalReviewEvent("w", "irrelevant", uint64(i)))
+	}
+	if got := counter.queries - before; got != 0 {
+		t.Errorf("R07/T3: startup queries=%d; hot S1 queries for three unrelated events=%d, want 0", before, got)
+	}
+}
+
+// R22. Verify both works independently own a valid fact before invalidating
+// only w1. Multiple-work fan-out is an S5 module test, not an S9 deployment claim.
+func TestExternalReviewDerivedInvalidation(t *testing.T) {
+	m := externalReviewEngine(t)
+	x := externalReviewDefinition("x", harness.ConditionNode{After: &harness.AfterSpec{
+		Anchor: harness.EventSpec{Type: "xa"}, Expect: harness.EventSpec{Type: "xb"}}})
+	z := externalReviewDefinition("z", harness.ConditionNode{All: []harness.ConditionNode{
+		{Event: &harness.EventSpec{Type: "ze"}}, {Field: "derived.x", Cmp: "eq", Value: "c1"}}})
+	externalReviewLoad(t, m, x, z)
+	d := m.Pipe().Derived
+	for _, w := range []string{"w1", "w2"} {
+		m.ProcessEvent(externalReviewEvent(w, "xa", 1))
+		m.ProcessEvent(externalReviewEvent(w, "ze", 2))
+		f := d.FactOf("z", harness.ScopeCard, w, "c1")
+		if f == nil || !f.Valid {
+			t.Fatalf("setup: %s fact %+v", w, f)
+		}
+	}
+	old := d.EvalCount("z")
+	m.ProcessEvent(externalReviewEvent("w1", "xb", 3))
+	f1, f2 := d.FactOf("z", harness.ScopeCard, "w1", "c1"), d.FactOf("z", harness.ScopeCard, "w2", "c1")
+	if f1.Valid || !f2.Valid {
+		t.Fatalf("w1=%v w2=%v; expected only w1 invalid", f1.Valid, f2.Valid)
+	}
+	t.Logf("w1.valid=%v, w2.valid=%v, shared bucket [card:c1,xa] after two works=%d", f1.Valid, f2.Valid, m.Pipe().IndexLen("card:c1", "xa"))
+	if got := d.EvalCount("z") - old; got != 1 {
+		t.Errorf("R22: z evaluated %d times for one changed work instance, want 1", got)
+	}
+	if d.InvalidatedBy("x", "w1", "c1") == nil {
+		t.Fatal("direct x invalidation lost its source coordinate")
+	}
+	if d.InvalidatedBy("z", "w1", "c1") == nil {
+		t.Error("R22: cascade invalidated z without its source coordinate")
+	}
+}
+
+// R06/R22. A known-good equality with the same value is the positive control
+// for a legal RE2 expression inside a derivation. Both definitions share an event.
+func TestExternalReviewDerivedRegex(t *testing.T) {
+	m := externalReviewEngine(t)
+	cond := func(cmp, value string) harness.ConditionNode {
+		return harness.ConditionNode{All: []harness.ConditionNode{
+			{Event: &harness.EventSpec{Type: "stage"}}, {Field: "event.data.stage", Cmp: cmp, Value: value}}}
+	}
+	externalReviewLoad(t, m, externalReviewDefinition("equal", cond("eq", "ready")), externalReviewDefinition("regex", cond("matches", "^ready$")))
+	m.ProcessEvent(externalReviewEvent("w", "stage", 1))
+	d := m.Pipe().Derived
+	if f := d.FactOf("equal", harness.ScopeCard, "w", "c1"); f == nil || !f.Valid {
+		t.Fatal("equality positive control did not produce a valid fact")
+	}
+	if f := d.FactOf("regex", harness.ScopeCard, "w", "c1"); f == nil || !f.Valid {
+		t.Errorf("R06/R22: valid RE2 ^ready$ matched input ready, but produced no valid derived fact: %+v", f)
+	}
+}

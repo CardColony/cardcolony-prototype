@@ -14,10 +14,56 @@
 """
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
+
 import pytest
 
 from src.api import card_tools
 from src.storage import card_archive, card_store
+
+
+def test_worker_archives_project_as_tail_status_only(monkeypatch):
+    from src.api import context_regions
+    from src.storage import card_db, coder_archive
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE cards (work_id TEXT, card_id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO cards VALUES ('work_001', 'card_live')")
+        monkeypatch.setattr(card_db, "read_sync", lambda _work, read, _default: read(conn))
+        assert card_archive.list_worker_child_ids("work_001", "card_parent") == []
+        card_archive._ensure(conn)
+        coder_archive._ensure(conn)
+        conn.executemany(
+            "INSERT INTO card_archive (work_id, card_id, parent, card_type, mission, status_block)"
+            " VALUES ('work_001', ?, ?, ?, '归档任务正文', '归档现状正文')",
+            [("card_new", "card_parent", "worker"), ("card_live", "card_parent", "worker"),
+             ("card_other_type", "card_parent", "sub_project"),
+             ("card_other_parent", "card_other", "worker")],
+        )
+        conn.executemany(
+            "INSERT INTO coder_archive (work_id, card_id, parent, task)"
+            " VALUES ('work_001', ?, 'card_parent', '旧档任务正文')",
+            [("card_old",), ("card_new",)],
+        )
+        archived = card_archive.list_worker_child_ids("work_001", "card_parent")
+
+    assert archived == ["card_new", "card_old"]
+    ctx = context_regions.RegionCtx(
+        direct_child_status=[{"card_id": "card_live", "title": "仍在树上的卡",
+                              "card_type": "worker", "activity": "运行中",
+                              "mission": "实时任务正文", "status_block": "旧派工现状"}],
+        archived_worker_children=archived,
+    )
+    request = context_regions.compose_model_context(ctx, profile="main")
+    status = "**已归档派工卡（2 张）**：card_new、card_old"
+    assert status not in request["system_prompt"]
+    tail = "\n".join(m["content"] for m in request["turn_tail"])
+    assert tail.count(status) == 1
+    assert "card_live · 仍在树上的卡\n**活性**：运行中" in tail
+    assert all(text not in tail for text in (
+        "实时任务正文", "旧派工现状", "归档任务正文", "归档现状正文", "旧档任务正文"))
 
 
 async def _mk_child(wid: str, title: str, parent: str) -> str:

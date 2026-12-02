@@ -1,0 +1,66 @@
+package s2port_test
+
+import (
+	"cardcolony/components/core/executionbase"
+	"cardcolony/components/harness"
+	"cardcolony/components/s2port"
+	"testing"
+)
+
+func TestAuditAcceptedIsNotTaken(t *testing.T) {
+	inbox, g := openGatedInbox(t, executionbase.NewDevJournal())
+	sink := &testSink{}
+	j, e := inbox.NewInjector(executionbase.InjectConfig{Sink: sink, Bound: fixtureBounds()})
+	if e != nil {
+		t.Fatal(e)
+	}
+	w, e := inbox.NewWaker(executionbase.WakeConfig{Pending: fixtureBounds()})
+	if e != nil {
+		t.Fatal(e)
+	}
+	ad := s2port.New(s2port.Config{Inbox: inbox, Waker: w, Injector: j, Gate: g.Gate, SessionOf: fixedSession()})
+	req := &harness.ActionRequest{ActionID: "input-1", Params: map[string]any{"text": "turn-only"}}
+	idle := ad.DeliverInject("a1", req)
+	if idle.Result != harness.ResultRejected {
+		t.Fatal(idle)
+	}
+	p, e := inbox.TryAcquireRun("sess-1")
+	if e != nil {
+		t.Fatal(e)
+	}
+	rec := ad.DeliverInject("a1", req)
+	if rec.Result != harness.ResultDelivered || len(j.BoundInjects()) != 1 || j.Stats().Delivered != 0 {
+		t.Fatalf("setup unexpected %+v %+v", rec, j.Stats())
+	}
+	t.Logf("idle=%s/%s active_receipt=%s before_take accepted=%d delivered=%d bound=%d", idle.Result, idle.Reason, rec.Result, j.Stats().Accepted, j.Stats().Delivered, len(j.BoundInjects()))
+	if e := p.End(executionbase.RunTermEnded, ""); e != nil {
+		t.Fatal(e)
+	}
+	t.Logf("ended_without_take: outward_receipt=%s underlying_delivered=%d undelivered=%d sink=%d", rec.Result, j.Stats().Delivered, j.Stats().Undelivered, len(sink.got))
+	if j.Stats().Undelivered != 1 || len(sink.got) != 1 {
+		t.Fatal(j.Stats())
+	}
+}
+func TestAuditContinuePersistsPayload(t *testing.T) {
+	j := executionbase.NewDevJournal()
+	inbox, g := openGatedInbox(t, j)
+	w, e := inbox.NewWaker(executionbase.WakeConfig{Pending: fixtureBounds()})
+	if e != nil {
+		t.Fatal(e)
+	}
+	ad := s2port.New(s2port.Config{Inbox: inbox, Waker: w, Gate: g.Gate, SessionOf: fixedSession()})
+	req := &harness.ActionRequest{ActionID: "continue-1", Params: map[string]any{"text": "please do B"}}
+	rec := ad.DeliverContinue("a1", req)
+	facts, e := j.Replay("a1")
+	if e != nil {
+		t.Fatal(e)
+	}
+	var kinds []executionbase.FactKind
+	for _, f := range facts {
+		kinds = append(kinds, f.Kind)
+	}
+	t.Logf("continue_result=%s inbox_entries=%d durable_fact_kinds=%v", rec.Result, len(inbox.LiveEntries("sess-1")), kinds)
+	if rec.Result != harness.ResultDelivered {
+		t.Fatal(rec)
+	}
+}

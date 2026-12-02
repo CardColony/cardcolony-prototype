@@ -1,0 +1,35 @@
+package main
+
+import (
+	"cardcolony/components/core/recordkernel"
+	"cardcolony/components/harness"
+	"testing"
+)
+
+func TestAuditMessageCanEnterRunPath(t *testing.T) {
+	k, _, si, b, g, agent, cleanup := acc1DeliveryFixture(t, true)
+	defer cleanup()
+	session := si.runSessions(agent)[0]
+	// Isolate the already-bound single-session branch. Missing tool lines
+	// cause a real failed run before any provider call would be possible.
+	g.tools = &productionToolSets{}
+	g.boundSessionID = session
+	g.boundOK = true
+	countDialogue := func() int {
+		t.Helper()
+		res, err := k.Query(recordkernel.QueryRequest{ContractVer: 1, Face: recordkernel.FaceC, RecordType: "message", WorkID: rundriveWorkID, Limit: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(res.Records)
+	}
+	beforeMessages := countDialogue()
+	before := acc1RunEventCount(t, k)
+	rec := b.DeliverMessage(agent, &harness.ActionRequest{Action: harness.ActionMessage, ActionID: "deliver-only", CausedBy: "external-1", Params: map[string]any{"text": "inbox only"}})
+	after := acc1RunEventCount(t, k)
+	t.Logf("method=message result=%s run_event_before=%d after=%d readout=%+v", rec.Result, before, after, g.snapshot())
+	t.Logf("message dialogue(C/message) before=%d after=%d", beforeMessages, countDialogue())
+	if rec.Result != harness.ResultDelivered {
+		t.Fatal(rec)
+	}
+}

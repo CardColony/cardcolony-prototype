@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -60,6 +61,7 @@ _SSE_MARKERS = ("/stream", "/tokens", "/events")
 _LOG_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="access-log")
 _LOG_SLOTS = threading.BoundedSemaphore(2048)
 _dropped_logs = 0
+_DROP_LOCK = threading.Lock()
 
 #: 进程内写锁（跨线程 append 交错会写坏行——实测 596 行里坏过 1 行）。
 _WRITE_LOCK = threading.Lock()
@@ -98,23 +100,29 @@ def append_jsonl(name: str, rec: dict[str, Any]) -> None:
             with open(path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:  # noqa: BLE001 日志失败绝不影响主流程
-        pass
+        _note_dropped_log()
 
 
 def dropped_logs() -> int:
     return _dropped_logs
 
 
+def _note_dropped_log() -> None:
+    global _dropped_logs
+    with _DROP_LOCK:
+        _dropped_logs += 1
+
+
 def enqueue_log(name: str, rec: dict[str, Any]) -> None:
     """有界提交诊断日志，磁盘阻塞时不拖住业务响应。"""
-    global _dropped_logs
     if not _LOG_SLOTS.acquire(blocking=False):
-        _dropped_logs += 1
+        _note_dropped_log()
         return
     try:
         future = _LOG_EXECUTOR.submit(append_jsonl, name, rec)
     except RuntimeError:
         _LOG_SLOTS.release()
+        _note_dropped_log()
         return
     future.add_done_callback(lambda _: _LOG_SLOTS.release())
 

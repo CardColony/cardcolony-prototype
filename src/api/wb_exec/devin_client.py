@@ -33,13 +33,16 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from ..think_strip import strip_inline_think
+from . import devin_live
 
 logger = logging.getLogger("api.wb_exec.devin")
 
@@ -144,8 +147,7 @@ class DevinRunner:
         ⇒ **边跑边**把 ``assistant`` / ``tool`` 消息映射成
         工具调用/工具结果/正文/思考事件 ⇒ 卡面实时有回应。
 
-        ★ **怎么认"自己的那条会话"**：用**分段标记**（``【推演agent 任务卡 …】``）
-        在 ``role=user`` 消息里定位 ⇒ **同 work 目录里别的会话（用户的）不会被算进来**。
+        每个 CLI 尝试有独立的实时标记。共享读者只在启动前水位之后认领会话。
 
         **不抛异常**：失败也返回结构化结果（上层据此换候选/如实报错）。
         """
@@ -155,9 +157,19 @@ class DevinRunner:
         prompt_file = os.path.join(tmpdir, "prompt.md")
         export_file = os.path.join(tmpdir, "session.json")
         try:
+            live_marker = ""
+            watermark = None
+            db = Path(_sessions_db_path()).absolute()
+            if marker and on_event:
+                # One marker per CLI attempt, even when a card reuses its task marker.
+                live_marker = f"[devin-live:{uuid.uuid4().hex}]"
+                prompt = f"{live_marker}\n{prompt}"
             with open(prompt_file, "w", encoding="utf-8") as fh:
                 fh.write(str(prompt))
             argv = self.build_argv(prompt_file, export_file, model)
+            if live_marker:
+                # The child can write its user row before create_subprocess_exec returns.
+                watermark = await asyncio.to_thread(devin_live.capture_watermark, db)
             logger.info("[devin] 起进程 model=%s cloud=%s cwd=%s",
                         model or self.model, self.cloud, work_dir)
             proc = await asyncio.create_subprocess_exec(
@@ -210,8 +222,9 @@ class DevinRunner:
                             >= _POST_TEXT_IDLE_S:
                         return
 
-            poller = (asyncio.create_task(_poll_live_events(marker, _tracked))
-                      if (marker and on_event) else None)
+            poller = (asyncio.create_task(
+                devin_live.listen(db, watermark, live_marker, _tracked))
+                if live_marker else None)
             # ★ **日志尾随**（永远可用的实时源）：``-p`` 不落库、stdout 收工才吐
             #   ⇒ 只剩 CLI 自己的日志里有逐次工具调用 ⇒ 按 pid 精确认领。
             tailer = (asyncio.create_task(_tail_devin_log(proc.pid, _tracked))
@@ -243,9 +256,11 @@ class DevinRunner:
                 else:
                     hung = "timeout"
             finally:
-                for _tg in (poller, tailer, idle_w, timeout_w, exit_w):
-                    if _tg is not None:
-                        _tg.cancel()
+                background = [t for t in (poller, tailer, idle_w, timeout_w, exit_w)
+                              if t is not None]
+                for task in background:
+                    task.cancel()
+                await asyncio.gather(*background, return_exceptions=True)
             if hung in ("post-text-idle", "timeout"):
                 try:
                     proc.kill()
@@ -281,7 +296,8 @@ class DevinRunner:
                           f"\n[wb_exec] 收尾挂住({hung})，按已捕正文强制收口"
                           ).strip()
             rc = proc.returncode
-            parsed = parse_atif(export_file) if os.path.exists(export_file) else {}
+            parsed = (await asyncio.to_thread(parse_atif, export_file)
+                      if os.path.exists(export_file) else {})
             # post-text-idle 时正文常只活在实时流里（stdout 被堵/ATIF 没写）⇒
             # 实时捕到的末条正文当保底，别让「收口拿不到」变成「判失败重做」。
             text = strip_inline_think(
@@ -346,11 +362,11 @@ def parse_atif(path: str) -> dict[str, Any]:
         if not isinstance(st, dict):
             continue
         # 工具结果先按 source_call_id 归拢（observation 在同一步的 tool_calls 之后）
-        results: dict[str, str] = {}
+        results: dict[str, dict] = {}
         obs = st.get("observation") or {}
         for r in (obs.get("results") or []):
             if isinstance(r, dict):
-                results[str(r.get("source_call_id") or "")] = str(r.get("content") or "")
+                results[str(r.get("source_call_id") or "")] = r
         for tc in (st.get("tool_calls") or []):
             if not isinstance(tc, dict):
                 continue
@@ -358,11 +374,14 @@ def parse_atif(path: str) -> dict[str, Any]:
             if not name:
                 continue
             cid = str(tc.get("tool_call_id") or tc.get("id") or "")
+            result = results.get(cid, {})
             tools.append({
+                "id": cid, "timestamp": st.get("timestamp"),
+                "result_timestamp": result.get("timestamp") or st.get("timestamp"),
                 "name": name,
                 "status": "completed" if cid in results else "running",
                 "input": tc.get("arguments") or tc.get("input") or {},
-                "output": results.get(cid, ""),
+                "output": str(result.get("content") or ""),
             })
         msg = str(st.get("message") or "").strip()
         if msg and str(st.get("source") or "") == "agent":
@@ -384,98 +403,6 @@ def parse_atif(path: str) -> dict[str, Any]:
 def _sessions_db_path() -> str:
     """Devin CLI 的会话库（**只读**打开）。"""
     return str(Path(os.environ.get("APPDATA", "")) / "devin" / "cli" / "sessions.db")
-
-
-async def _poll_live_events(marker: str,
-                            on_event: Callable[[str, dict], None],
-                            interval: float = 1.5) -> int:
-    """**轮询 Devin 会话库 ⇒ 边跑边出事件**（卡面实时有回应）。
-
-    ★ **只处理"我们自己那条会话"**：``role=user`` 消息里带**分段标记**的那条
-    ⇒ 同目录（甚至同 work）的别的会话不会被算进来。
-
-    ⇒ 返回发了多少条事件（诊断用）。
-    """
-    import sqlite3
-
-    db = _sessions_db_path()
-    if not os.path.exists(db):
-        return 0
-    con = None
-    last_row = 0
-    locked_sid = ""
-    emitted = 0
-    try:
-        while True:
-            try:
-                if con is None:
-                    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5.0)
-                cur = con.cursor()
-                # ★ **增量**：只取新追加的行（row_id 是主键 ⇒ 极便宜）
-                rows = cur.execute(
-                    "SELECT row_id, session_id, chat_message FROM message_nodes "
-                    "WHERE row_id > ? ORDER BY row_id LIMIT 500",
-                    (last_row,)).fetchall()
-                for row_id, sid, raw in rows:
-                    last_row = max(last_row, int(row_id))
-                    try:
-                        msg = json.loads(raw or "{}")
-                    except Exception:  # noqa: BLE001
-                        continue
-                    if not isinstance(msg, dict):
-                        continue
-                    role = str(msg.get("role") or "")
-                    content = str(msg.get("content") or "")
-                    if role == "user":
-                        # ★ **靠分段标记认领自己的会话**
-                        if marker and marker in content:
-                            locked_sid = str(sid)
-                            logger.info("[devin] 认领会话 %s（实时事件已接上）", sid)
-                        continue
-                    if not locked_sid or str(sid) != locked_sid:
-                        continue
-                    if role == "assistant":
-                        th = msg.get("thinking") or {}
-                        if isinstance(th, dict) and th.get("thinking"):
-                            _fire(on_event, "thinking",
-                                  {"text": str(th["thinking"])})
-                        if content.strip():
-                            _fire(on_event, "text",
-                                  {"text": strip_inline_think(content)})
-                        for tc in (msg.get("tool_calls") or []):
-                            if not isinstance(tc, dict):
-                                continue
-                            _fire(on_event, "tool_call", {
-                                "id": str(tc.get("id") or ""),
-                                "name": str(tc.get("name") or ""),
-                                "input": tc.get("arguments") or {},
-                            })
-                            emitted += 1
-                    elif role == "tool":
-                        _fire(on_event, "tool_result", {
-                            "id": str(msg.get("tool_call_id") or ""),
-                            "name": "",
-                            "ok": True,
-                            "summary": content,
-                        })
-                        emitted += 1
-            except Exception as exc:  # noqa: BLE001 轮询失败不许拖垮执行
-                logger.debug("[devin] 实时轮询异常：%s", exc)
-                try:
-                    if con is not None:
-                        con.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                con = None
-            await asyncio.sleep(interval)
-    except asyncio.CancelledError:
-        return emitted
-    finally:
-        try:
-            if con is not None:
-                con.close()
-        except Exception:  # noqa: BLE001
-            pass
 
 
 def _fire(on_event: Optional[Callable[[str, dict], None]],
@@ -524,14 +451,12 @@ async def _tail_devin_log(pid: int,
       ⇒ **绝不碰用户 Devin Desktop 的日志**。
     ★ 日志格式变了就**跳过**（解析失败不影响主流程）。
     """
-    import re
-    import time
-
     log_dir = Path(os.environ.get("APPDATA", "")) / "devin" / "cli" / "logs"
+    since = time.time() - 3
     # ① 等 ACP 子进程出生（`-p` 起来后很快就有）
     target_pid = 0
     for _ in range(25):
-        target_pid = _find_acp_child(pid)
+        target_pid = await asyncio.to_thread(_find_acp_child, pid)
         if target_pid:
             break
         await asyncio.sleep(0.4)
@@ -540,113 +465,101 @@ async def _tail_devin_log(pid: int,
     # ② 找它的日志文件（文件名带 pid ⇒ 精确认领）
     path = None
     for _ in range(20):
-        try:
-            cands = sorted(log_dir.glob(f"devin_*_{target_pid}.log"),
-                           key=lambda q: q.stat().st_mtime, reverse=True)
-        except Exception:  # noqa: BLE001
-            cands = []
-        if cands:
-            path = cands[0]
+        path = await asyncio.to_thread(_latest_devin_log, log_dir, target_pid, since)
+        if path is not None:
             break
         await asyncio.sleep(0.3)
     if path is None:
         logger.info("[devin] 没找到 pid=%s 的日志 ⇒ 不做实时心跳", target_pid)
         return 0
 
-    # ③ 各类工具的行（**按出现顺序**，谁先来先发）
-    pat_exec = re.compile(r'toolbox::tools::exec: shell=NonInteractive \{ '
-                          r'shell: (\w+), command: "(.*?)", login:')
-    pat_read = re.compile(r"toolbox::tools::read: Reading file: (.+?)\s*$")
-    pat_write = re.compile(r"toolbox::tools::write: Writing to file: (.+?)\s*$")
-    pat_edit = re.compile(r"toolbox::tools::edit: Editing file: (.+?)\s*$")
-    pat_grep = re.compile(r"toolbox::tools::grep: Searching for pattern: "
-                          r"'(.*?)' in: (.+?)\s*$")
-    pat_tool = re.compile(r"Permission decision for tool ([A-Za-z0-9_.-]+)")
-
     emitted = 0
-    pending: tuple[str, float] = ("", 0.0)
-
-    def _flush_pending(now: float) -> None:
-        """裸工具名等 1.5 秒还没等到具体行 ⇒ 也发出去（别丢事件）。"""
-        nonlocal pending, emitted
-        name, ts = pending
-        if not name:
-            return
-        if now - ts < 1.5:
-            return
-        pending = ("", 0.0)
-        _fire(on_event, "tool_call",
-              {"id": "", "name": name, "input": {}, "live": "log"})
-        emitted += 1
-
+    # 这个文件已经按本次子进程 PID 认领。从头读可保住最早的工具行。
+    offset = 0
+    pending = ("", 0.0)
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            # ★ **从头读**（不是从末尾）：工具调用往往发生在**前几秒**，
-            #   从末尾 seek 会全部错过 ⇒ 卡面又变成空白。
-            #   文件名带 pid ⇒ 一定是本次进程的日志 ⇒ 不会重放别人的。
-            fh.seek(0)
-            while True:
-                line = fh.readline()
-                if not line:
-                    _flush_pending(time.time())
-                    await asyncio.sleep(interval)
-                    continue
-                now = time.time()
-                m = pat_exec.search(line)
-                if m:
-                    pending = ("", 0.0)
-                    _fire(on_event, "tool_call", {
-                        "id": "", "name": "exec", "live": "log",
-                        "input": {"shell": m.group(1), "command": m.group(2)},
-                    })
-                    emitted += 1
-                    continue
-                m = pat_read.search(line)
-                if m:
-                    pending = ("", 0.0)
-                    _fire(on_event, "tool_call", {
-                        "id": "", "name": "read", "live": "log",
-                        "input": {"path": m.group(1)},
-                    })
-                    emitted += 1
-                    continue
-                m = pat_write.search(line)
-                if m:
-                    pending = ("", 0.0)
-                    _fire(on_event, "tool_call", {
-                        "id": "", "name": "write", "live": "log",
-                        "input": {"path": m.group(1)},
-                    })
-                    emitted += 1
-                    continue
-                m = pat_edit.search(line)
-                if m:
-                    pending = ("", 0.0)
-                    _fire(on_event, "tool_call", {
-                        "id": "", "name": "edit", "live": "log",
-                        "input": {"path": m.group(1)},
-                    })
-                    emitted += 1
-                    continue
-                m = pat_grep.search(line)
-                if m:
-                    pending = ("", 0.0)
-                    _fire(on_event, "tool_call", {
-                        "id": "", "name": "grep", "live": "log",
-                        "input": {"pattern": m.group(1), "path": m.group(2)},
-                    })
-                    emitted += 1
-                    continue
-                m = pat_tool.search(line)
-                if m:
-                    # 裸工具名 ⇒ **先攒着**（具体行通常在几十毫秒后）
-                    if not pending[0]:
-                        pending = (m.group(1), now)
-                    _flush_pending(now)
+        while True:
+            offset, pending, events, more = await asyncio.to_thread(
+                _read_devin_log, path, offset, pending)
+            for payload in events:
+                payload["session_id"] = f"pid:{target_pid}"
+                _fire(on_event, "tool_call", payload)
+            emitted += len(events)
+            if not more:
+                await asyncio.sleep(interval)
     except asyncio.CancelledError:
         return emitted
     except Exception as exc:  # noqa: BLE001 日志读不了 ⇒ 不影响执行
         logger.debug("[devin] 日志尾随异常：%s", exc)
         return emitted
+
+
+def _latest_devin_log(log_dir: Path, pid: int, since: float) -> Path | None:
+    try:
+        candidates = [(path.stat().st_mtime, path) for path in log_dir.glob(f"devin_*_{pid}.log")]
+        latest = max(candidates, default=None)
+        # Windows can reuse the PID of an earlier invocation.
+        return latest[1] if latest is not None and latest[0] >= since else None
+    except OSError:
+        return None
+
+
+_LOG_CALLS = (
+    ("exec", re.compile(r'toolbox::tools::exec: shell=NonInteractive \{ '
+                        r'shell: (\w+), command: "(.*?)", login:'), ("shell", "command")),
+    ("read", re.compile(r"toolbox::tools::read: Reading file: (.+?)\s*$"), ("path",)),
+    ("write", re.compile(r"toolbox::tools::write: Writing to file: (.+?)\s*$"), ("path",)),
+    ("edit", re.compile(r"toolbox::tools::edit: Editing file: (.+?)\s*$"), ("path",)),
+    ("grep", re.compile(r"toolbox::tools::grep: Searching for pattern: "
+                        r"'(.*?)' in: (.+?)\s*$"), ("pattern", "path")),
+)
+_LOG_PERMISSION = re.compile(r"Permission decision for tool ([A-Za-z0-9_.-]+)")
+
+
+def _read_devin_log(path: Path, offset: int, pending: tuple[str, float]
+                    ) -> tuple[int, tuple[str, float], list[dict], bool]:
+    """Read and parse a bounded batch off the runner loop."""
+    events: list[dict] = []
+
+    def emit(name: str, inputs: dict, trace: str = "", stamp: str = "") -> None:
+        payload = {"id": "", "name": name, "input": inputs, "live": "log"}
+        if trace:
+            payload["trace_id"] = trace
+        if re.match(r"\d{4}-\d{2}-\d{2}T", stamp):
+            payload["timestamp"] = stamp
+        events.append(payload)
+
+    def flush_pending() -> None:
+        nonlocal pending
+        if pending[0] and time.monotonic() - pending[1] >= 1.5:
+            emit(pending[0], {})
+            pending = ("", 0.0)
+
+    end = offset
+    with path.open("rb") as fh:
+        fh.seek(offset)
+        for _ in range(128):
+            raw = fh.readline()
+            if not raw.endswith(b"\n"):
+                flush_pending()
+                return end, pending, events, False
+            end += len(raw)
+            line = raw.decode("utf-8", errors="replace")
+            for name, pattern, fields in _LOG_CALLS:
+                match = pattern.search(line)
+                if match:
+                    stamp = line.partition(" ")[0].removeprefix("[")
+                    emit(name, dict(zip(fields, match.groups())), str(end), stamp)
+                    pending = ("", 0.0)
+                    break
+            else:
+                match = _LOG_PERMISSION.search(line)
+                if match:
+                    if not pending[0]:
+                        pending = (match.group(1), time.monotonic())
+                    flush_pending()
+            if end - offset >= 256 * 1024:
+                break
+    return end, pending, events, True
 
 

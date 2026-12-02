@@ -1,0 +1,47 @@
+package harness
+
+import "testing"
+
+func TestExternalReviewRelationEndpoints(t *testing.T) {
+	const endpoint = "card.B"
+	line := CardLink{Kind: RelationKindCommunication, From: "card.A", To: endpoint}
+	for _, tc := range []struct{
+		name string
+		set func(*EventEnvelope)
+		want int
+	}{
+		{"card_control", func(e *EventEnvelope){e.Card = endpoint}, 1},
+		{"from_only", func(e *EventEnvelope){e.From = endpoint}, 1},
+		{"to_only", func(e *EventEnvelope){e.To = endpoint}, 1},
+		{"relation_from_only", func(e *EventEnvelope){e.RelationFrom = endpoint}, 0},
+	}{
+		t.Run(tc.name, func(t *testing.T){
+			mod := r07Module(t, stubLinkSource{links: map[string][]CardLink{endpoint: {line}}})
+			event := ev("e1", "ev.relay", "w1").g(1)
+			tc.set(&event)
+			mod.ProcessEvent(event)
+			scopes := r07TriggeredScopes(mod)
+			t.Logf("triggered_scopes=%v expected_count=%d", scopes, tc.want)
+			if len(scopes) != tc.want {
+				t.Errorf("R07 relation scope must use the ordinary event endpoints")
+			}
+		})
+	}
+}
+
+func TestExternalReviewInfluenceLine(t *testing.T) {
+	const endpoint = "card.B"
+	links := stubLinkSource{links: map[string][]CardLink{endpoint: {
+		{Kind: "dependency", From: "card.A", To: endpoint},
+		{Kind: "influence", From: "card.A", To: endpoint},
+	}}}
+	mod := r07Module(t, links)
+	event := ev("e1", "ev.relay", "w1").g(1)
+	event.Card = endpoint
+	result := mod.ProcessEvent(event)
+	scopes := r07TriggeredScopes(mod)
+	t.Logf("registered_relation_types=dependency,influence scopes=%v diagnostics=%v", scopes, result.Notes)
+	if len(scopes) != 2 {
+		t.Errorf("both distinct relation types from contracts/relation/line_types.json should build a board")
+	}
+}

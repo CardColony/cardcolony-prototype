@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -47,7 +48,7 @@ from ..thinkchain import seats_enabled as thinkchain_seats_enabled  # [规划驱
 from ..thinkchain.model_pick import pick_model as _pick_model  # 步类型路由消费点（_pick_step_model 调用）
 from ..thinkchain import model_pick
 from ..toolcard import driver as toolcard_driver
-from ..infra import intervention_store
+from ..infra import activity_checks, intervention_store
 from ..model_gateway.llm_siwc import RESPONSES_REPLAY_KEY
 from . import (
     card_msg,
@@ -109,6 +110,7 @@ class RunState:
     history_len: int = 0
     slot: Any = None                     # tool_fold.ToolTurnSlot（请求局部对象）
     tools: list[dict[str, Any]] = field(default_factory=list)
+    requirements_gate_closed: bool | None = None
     tool_events: list[dict[str, Any]] = field(default_factory=list)
     # [E-探针制] 工具结果全文累积（口径④）：供三席后置注入，不折叠不截断
     tool_full_texts: list[str] = field(default_factory=list)
@@ -190,6 +192,7 @@ class RunState:
     # [A8/R3-T124] 回合结束原因（落盘 end 字段）：""＝正常（门面缺省 model_done）；
     # human_stop＝人工停止；policy_stop＝「判不了交人」轮末闭合。
     end_reason: str = ""
+    dispatch_wait: dict[str, Any] | None = None
     # [模型过程数据 2026-10-12] step_start 幂等键（"{板内位置}:{步 id}"）——
     # 当前步在本回合首次被观测时发一次 step_start，其后同步不重发（只做数据）。
     step_started_key: str = ""
@@ -502,6 +505,12 @@ def build_context(state: RunState) -> None:
         cards=_cards_for_tools,
         op=state.op,   # [更新现状按钮改造] op 回合才追加专用工具（其余回合逐字不变）
     )
+    actor_meta = _cards_for_tools.get(_actor_id) or {}
+    if (_ctx_id == state.card_id and not (state.act_as or state.persona or state.op)
+            and state.tool_allow is None and (state.profile or "main") == "main"
+            and state.source_kind not in ("review_step", "align_turn")
+            and actor_meta.get("card_type") in card_tools._REQUIREMENTS_GATED_CARD_TYPES):
+        state.requirements_gate_closed = card_tools._requirements_gate_closed(actor_meta)
     from . import task_basis
     if (not state.op and not state.act_as
             and state.tool_allow is None and _sid(state) == state.card_id):
@@ -594,6 +603,41 @@ def build_context(state: RunState) -> None:
                                        readonly_tools=card_tools.READONLY_TOOLS)
     # history_len 是注册表统一投影出来的历史条数快照；轮槽之后会就地追加。
     state.history_len = len(state.prior_for_gateway)
+
+
+def _refresh_tool_continuation(state: RunState) -> list[dict[str, Any]]:
+    current = context_assembler.refresh_tail_facts(
+        state.context_ctx, state.work_id, state.card_id)
+    if current is None or state.requirements_gate_closed is None:
+        return []
+    closed = card_tools._requirements_gate_closed(current)
+    if closed == state.requirements_gate_closed:
+        return []
+
+    gated = card_tools._REQUIREMENTS_GATED_TOOLS
+    if closed:
+        changed = [t["name"] for t in state.tools if t.get("name") in gated]
+        state.tools = [t for t in state.tools if t.get("name") not in gated]
+        text = "本卡需求状态已变更，本次工具表已收回"
+    else:
+        # 解闸时重走能力、卡型和流程过滤，只采纳此次因正稿生效而可用的工具。
+        cards = card_tools._collect_card_meta(state.work_id)
+        meta = cards.get(state.card_id)
+        if meta is None or card_tools._requirements_gate_closed(meta):
+            return []
+        available = card_tools.build_tool_schemas(
+            card_id=state.card_id, work_id=state.work_id, cards=cards)
+        existing = {t.get("name") for t in state.tools}
+        added = [t for t in available
+                 if t.get("name") in gated and t["name"] not in existing]
+        state.tools.extend(added)
+        changed = [t["name"] for t in added]
+        text = "本卡需求正稿已生效，本次工具表新增"
+    state.requirements_gate_closed = closed
+    if not changed:
+        return []
+    return [{"role": "assistant",
+             "content": f"〔本卡工具可用性变更〕{text} {'、'.join(changed)}。"}]
 
 
 def _scope_hint_for(state: RunState) -> dict[str, Any]:
@@ -1116,16 +1160,36 @@ async def _call_model_resumable(state: "RunState | None" = None, **kwargs: Any):
     等 gateway 能透出 Retry-After 时，再按端点给的时长等，仍不是拍数。
     """
     from ..infra.errors import ModelError
+    from ..model_gateway.gateway import OPENCODE_USAGE_LIMIT
+    from ..model_gateway.hop_budget import HopBudget, HopBudgetExhausted
 
     _wid = getattr(state, "work_id", "") or ""
     _cid = getattr(state, "card_id", "") or ""
     _rnd = getattr(state, "rounds", 0) or 0
+    pair_id = str(getattr(state, "pair_id", "") or "")
+    budget = kwargs.get("hop_budget")
+    model_name = str(kwargs.get("model_name") or "")
+    if (budget is None and os.environ.get("COST_HOP_RETRY_BUDGET") == "1"
+            and _wid and _cid and _rnd and pair_id and model_name):
+        gw = kwargs.get("gateway") or model_service.get_gateway()
+        if gw.supports_hop_budget(model_name, kwargs.get("fallbacks")):
+            from ..infra import intervention_store
+            budget = HopBudget(
+                limit=model_service.hop_attempt_limit(model_name),
+                identity={"work_id": _wid, "card_id": _cid, "session_id": _sid(state),
+                          "pair_id": pair_id, "logical_hop": _rnd},
+                reserve_attempt=intervention_store.store().reserve_hop_attempt,
+            )
+            kwargs["hop_budget"] = budget
     last: Optional[BaseException] = None
     if state is not None:
         from ..goal import driver, shadow_eval
         source = getattr(state, "source", None) or {}
         driver.accept_model_request(_wid, _cid, source)
         kwargs["on_transport"] = lambda facts: _remember_hop_transport(state, facts)
+        if _wid and _cid:
+            kwargs["on_model_phase"] = lambda phase: progress.update_phase(
+                _wid, _sid(state), phase)
         if (_wid and _cid and not (getattr(state, "act_as", "") or getattr(state, "persona", ""))
                 and getattr(state, "ctx_card", "") in (None, "", _cid)
                 and getattr(state, "source_kind", "") not in ("review_step", "align_turn")):
@@ -1153,6 +1217,18 @@ async def _call_model_resumable(state: "RunState | None" = None, **kwargs: Any):
     # attempt N 的 _material_guard，旧层再查该单元解析到自身
     # ⇒ 无限递归（503 重试即炸回合，实测复现）。
     _orig_before_send = kwargs.get("before_send")
+
+    async def _material_guard() -> None:
+        if _orig_before_send is not None:
+            await _orig_before_send()
+        if state is not None:
+            why = await card_tools.turn_material_stale_reason(
+                _wid, (source or {}).get("material"))
+            if why:
+                raise card_tools.MaterialStale(
+                    why, pair_id=getattr(state, "pair_id", "") or "")
+
+    kwargs["before_send"] = _material_guard
     for attempt in range(1, _RESUME_MAX_ATTEMPTS + 1):
         try:
             if state is not None:
@@ -1176,18 +1252,9 @@ async def _call_model_resumable(state: "RunState | None" = None, **kwargs: Any):
             # 真实出站前复核——材料在网关重试边界过期 ⇒ MaterialStale
             # 在 try 之外传播，不吞进重试、不当作模型错误，由席位回合
             # 按控制回执收口。
-            async def _material_guard(_prior=_orig_before_send) -> None:
-                if _prior is not None:
-                    await _prior()
-                if state is None:
-                    return
-                _gwhy = await card_tools.turn_material_stale_reason(
-                    _wid, (source or {}).get("material"))
-                if _gwhy:
-                    raise card_tools.MaterialStale(
-                        _gwhy, pair_id=getattr(state, "pair_id", "") or "")
-            kwargs["before_send"] = _material_guard
             response = await model_service.call_main(**kwargs)
+            if budget is not None:
+                response[0]["hop_budget"] = budget.report()
             if pending_task and task_store.mark_injected(
                     _wid, pending_task["task_id"], _cid, pending_task["req_fp"]):
                 session_ops.ops_log("task_basis_admitted", _wid, _cid,
@@ -1196,6 +1263,14 @@ async def _call_model_resumable(state: "RunState | None" = None, **kwargs: Any):
                                      "pair_id": state.pair_id})
             return response
         except ModelError as exc:
+            reason = getattr(exc, "reason", "")
+            if reason == OPENCODE_USAGE_LIMIT:
+                raise
+            if budget is not None:
+                if getattr(exc, "emitted", False) or reason in HopBudget.NO_RESEND_REASONS:
+                    raise
+                if budget.remaining() <= 0:
+                    raise HopBudgetExhausted(budget) from exc
             last = exc
             if attempt >= _RESUME_MAX_ATTEMPTS:
                 break
@@ -1211,6 +1286,8 @@ async def _call_model_resumable(state: "RunState | None" = None, **kwargs: Any):
                 })
             except Exception:  # noqa: BLE001 事件发不出去不影响续跑
                 pass
+            if budget is not None and (retry_after_ms := getattr(exc, "retry_after_ms", None)):
+                await asyncio.sleep(max(0.0, retry_after_ms / 1000))
     assert last is not None
     logger.error("[resume] 中断重发耗尽（%d 次）card=%s round=%d 原因=%s",
                  _RESUME_MAX_ATTEMPTS, _cid, _rnd, str(last))
@@ -1382,6 +1459,21 @@ async def step(state: RunState) -> StepOutcome:
             _hint_msgs.append(
                 {"role": "system",
                  "content": tool_receipt.report_wake_hint(state.endpoint_protocol)})
+        if (state.context_ctx is not None and state.context_ctx.card_id == state.card_id
+                and (state.profile or "main") == "main"
+                and not (state.act_as or state.persona or state.op)
+                and state.tool_allow is None
+                and state.source_kind not in ("review_step", "align_turn")
+                and any((tool.get("function") or tool).get("name") == "edit_note"
+                        for tool in state.tools)):
+            from ..infra import policy_runner
+
+            note_len = len(state.context_ctx.cur_shadow.get("note") or "")
+            if note_len:
+                note_hint = policy_runner.take_shadow_note_hint(
+                    state.work_id, state.card_id, note_len, state.pair_id)
+                if note_hint:
+                    state.turn_tail.append({"role": "assistant", "content": note_hint})
         # [迭代三 S5] 首轮接线：按当前步 type 查表取模型（无活板回落 default）
         _t_ser0 = _perf_counter()
         request = compose_model_request(
@@ -1391,6 +1483,8 @@ async def step(state: RunState) -> StepOutcome:
             turn_tail=state.turn_tail, turn_once=state.judgment_tail,
             turn_hint=_hint_msgs,
         )
+        # 首跳尾部的本卡快照随后进入轮槽，继续留在本轮工具调用之前。
+        state.turn_tail[:0] = request.get("current_card_facts", [])
         # [venue] 层内兜底按**身份锚**查模型层——座位与兜底同源（席位自己的层）。
         _actor = str(state.act_as or "") or state.card_id
         # [模型中断续跑 2026-10-23] 经续跑包装：断连在同一位置重发，不判死整轮
@@ -1423,22 +1517,22 @@ async def step(state: RunState) -> StepOutcome:
         state.turn_reasoning = result.get("reasoning_content") or ""
     else:
         # 工具续跳轮不重复咨询观点模型
-        progress.set_stage(state.work_id, _sid(state), "tools",
-                           f"第 {state.rounds - 1} 轮工具续跳")
+        progress.set_stage(state.work_id, _sid(state), "assembling", "刷新续跳材料")
         # [T11] 装配时折叠：折叠关原样返回本列表（逐字同旧）；
         # 折叠开对窗口外旧轮次压成【结论】＋【依据】（不改条数与配对）
         _t_ser0 = _perf_counter()
         # [批二·按任务缩量 2026-11-20 · 任务书 §二.3] **刷新当轮事实**：本回合里
         # 子卡跑了一步／建了新卡 ⇒ 清单与子卡现状（tail 通道，每跳重渲染）必须
         # 看到当前版本，不能停在回合开始那一份快照。system 通道不动（稳定前缀）。
+        tool_face_hint: list[dict[str, Any]] = []
         if state.context_ctx is not None:
             try:
                 # [事件循环冻结 2026-11-25] refresh_tail_facts 每跳同步跑
                 # SQLite（清单+子卡现状+对象卡正文）——直跑会堵 runner
                 # 事件循环 ⇒ 进线程（内部零 asyncio、ctx 单写者）。
-                await asyncio.to_thread(
-                    context_assembler.refresh_tail_facts,
-                    state.context_ctx, state.work_id, state.card_id)
+                from . import turn_io
+                tool_face_hint = await turn_io.context(
+                    state, "context_io:refresh", _refresh_tool_continuation, state)
             except Exception:  # noqa: BLE001 刷新失败＝沿用旧版本，不阻断回合
                 pass
         wire_messages = await state.slot.wire_messages()
@@ -1451,6 +1545,7 @@ async def step(state: RunState) -> StepOutcome:
             state, profile=state.profile or "main",
             prior_messages=wire_messages,
             prior_key="tool_turn", user_content=state.user_prompt,
+            turn_tail=tool_face_hint,
         )
         _seat = _pick_step_model(state)
         state.model_requested = _seat
@@ -1837,6 +1932,7 @@ async def step(state: RunState) -> StepOutcome:
     _pr = text_tool_rescue.detect_pseudo_receipt(raw_assistant_content)
     if _pr:
         hop_anomaly = hop_anomaly or "pseudo_receipt"
+        state.hop_accounting["anomaly"] = hop_anomaly
         event_stream.emit(state.work_id, _sid(state), "pseudo_receipt",
                           {"pair_id": state.pair_id,
                            "round": state.rounds,
@@ -2108,6 +2204,7 @@ async def step(state: RunState) -> StepOutcome:
     # 循环后与块 A（assistant+tool_calls）一次性落盘（§0.1 疑问3：原子落盘，
     # 杜绝"A 已落、B 未落"的中间态——N1 红线：不得出现孤立 tool 块）。
     _round_tool_blocks: list[dict[str, Any]] = []
+    dispatch_wait: dict[str, Any] | None = None
 
     try:
         for i, tc in enumerate(tool_calls):
@@ -2181,6 +2278,22 @@ async def step(state: RunState) -> StepOutcome:
                 _did = (state.source or {}).get("deployment_id")
                 if _did is not None:
                     args = {**args, "_deployment_id": int(_did)}
+            wait_permission = {}
+            if name == "wait" and any(key in args for key in
+                                      ("child_card", "task", "timeout_seconds")):
+                wait_permission["allow_dispatch_wait"] = (
+                    i == len(tool_calls) - 1
+                    and origin in ("native", "declared_text")
+                    and _sid(state) == state.card_id
+                    and not (state.act_as or state.persona or state.op)
+                    and state.ctx_card in (None, "", state.card_id)
+                    and state.source_kind not in ("review_step", "align_turn")
+                    and any(t.get("name") == "wait" and
+                            "child_card" in t.get("parameters", {}).get("properties", {})
+                            for t in state.tools)
+                )
+            progress.set_stage(state.work_id, _sid(state), "tool_running", name)
+            dispatch_started = time.time() if name in activity_checks.DISPATCH_TOOLS else None
             tool_result = await card_tools.execute_tool(
                 state.work_id, str(state.act_as or "") or state.card_id,
                 name, args, cards_meta,
@@ -2190,10 +2303,13 @@ async def step(state: RunState) -> StepOutcome:
                 # [venue] 席位回合里工具眼中的"当前卡"＝席位（approve 的
                 # 投票人就是它）。
                 perm_gate=True,
+                **wait_permission,
                 **({"task_contract": state.task_contract} if state.task_contract else {}))
             # [T-0010 §1.5] 成败读信封 ok 字段（改前是「结果里没有 error 键即算成功」）
             ok = tool_result.get("ok") is True
             _data = tool_result.get("data") or {}
+            if ok and name == "wait" and _data.get("mode") == "dispatch":
+                dispatch_wait = _data
             _ev: dict[str, Any] = {"tool": name, "card_id": target_id, "ok": ok,
                                    # [调用来源 2026-11-19] 执行记录带来源——
                                    # 回执闸与四组对照按它区分「真调」与「代执行」。
@@ -2246,6 +2362,18 @@ async def step(state: RunState) -> StepOutcome:
                                             "msg_id": str(_r.get("msg_id") or ""),
                                             "state": "pending"})
                 _ev["send"] = {"recipients": _recips}
+            if ok and not state.act_as and _sid(state) == state.card_id:
+                if name == "read_card" and ("现状" in _data or _data.get("block") == "现状"):
+                    _ev["status_read"] = str(_data.get("card_id") or "")
+                elif dispatch_started is not None:
+                    dispatched_card = activity_checks.dispatch_target(name, _data, cards_meta)
+                    if dispatched_card:
+                        task_id = str(_data.get("msg_id") or _data.get("task_id") or "")
+                        event_stream.emit(state.work_id, state.card_id, "execution_dispatched", {
+                            "target": dispatched_card, "task_id": task_id,
+                            "dispatch_ref": task_id or f"{state.pair_id}:{state.rounds}:{i}",
+                            "started_at": dispatch_started,
+                        })
             state.tool_events.append(_ev)
             # [思维链真实落地 2026-10-11] 板子事件 emit（对话流可见拆解上板/步进/收口）：
             # create_plan 成功→plan_created；step_complete 成功→step_advanced
@@ -2410,6 +2538,10 @@ async def step(state: RunState) -> StepOutcome:
         return StepOutcome("deliver", "human_stop")
     if verdict == control.DEFER_HUMAN:
         return StepOutcome("deliver", "policy_stop")
+    if dispatch_wait and not steer.pending_steer(state.work_id, state.card_id):
+        state.end_reason = "waiting_dispatch"
+        state.dispatch_wait = dispatch_wait
+        return StepOutcome("deliver", "waiting_dispatch")
     return StepOutcome("continue", "tools_executed")
 
 
@@ -2692,7 +2824,17 @@ def compose_delivery(state: RunState) -> str:
     # 作为研判或草稿展示，正文写「三条已发」改变不了界面状态；零调用研判
     # 正常交付（系统结果＝「本轮未执行工具」）。流式/最终回复/刷新后历史
     # 同一来源：结构化 state.system_result 落会话块 receipt 字段（finish）。
-    if (tool_receipt.is_report_wake(state)
+    wait = getattr(state, "dispatch_wait", None)
+    if wait:
+        conditions = "完工、停滞或到期" if wait["deadline_at"] is not None else "完工或停滞"
+        state.system_result = {
+            "status": "waiting",
+            "text": f"正在等待 {wait['child_card']} 的派工 {wait['task']}。"
+                    f"{conditions}后继续。",
+            "items": [wait],
+        }
+        delivered += tool_receipt.result_line(state.system_result)
+    elif (tool_receipt.is_report_wake(state)
             or str(getattr(state, "source_kind", "") or "") == "directive"
             or state.receipt.get("reports")
             or str(getattr(state, "op", "") or "")):
@@ -2952,14 +3094,16 @@ async def save_interrupted_reply(state: "RunState",
 
     routes 异常路径调用：落盘失败不阻断后续 handle_error/hop_accounting。
     """
-    text = str(partial or "").strip()
-    if not text:
+    text = str(partial or "")
+    if not text.strip():
         return
     try:
         from ..storage import session_facade
         await session_facade.append(
             state.work_id, _sid(state),
-            {"content": text, "actor": "assistant"})
+            {"content": text, "actor": "assistant", "end": "error",
+             "pair_id": state.pair_id, "quarantine": "model_interrupted",
+             "ctx_content": "〔系统〕模型连接中断，本轮交付未完成。"})
     except Exception:  # noqa: BLE001 残片落盘失败不阻断收口
         pass
 
@@ -3360,7 +3504,8 @@ async def deliver_now(work_id: str, card_id: str, *,
             if msg_type in _ws.RECEIPT_TYPES:
                 _dec = await _ws.receipt_gate(work_id, card_id, receipt={
                     "type": msg_type, "from": (source or {}).get("from"),
-                    "dispatch_task_id": (source or {}).get("dispatch_task_id")})
+                    "dispatch_task_id": (source or {}).get("dispatch_task_id"),
+                    "task_outcome": (source or {}).get("task_outcome")})
                 if _dec == "driver":
                     from ..goal import driver as _gd
                     _gd.request_drive(work_id, card_id)

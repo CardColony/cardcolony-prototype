@@ -481,13 +481,17 @@ class PolicySet:
 
     def _satisfied(self, p: Policy, work_id: str,
                    key: tuple[str, ...], st: State,
-                   *, trigger: Optional[dict[str, Any]] = None) -> bool:
+                   *, trigger: Optional[dict[str, Any]] = None,
+                   matched: Optional[dict[str, Any]] = None) -> bool:
         if p.when is None:
             return False
         from . import harness_cond
         try:
-            return bool(harness_cond.eval_cond(
-                p.when, self._ctx(p, work_id, key, st, trigger=trigger)))
+            ctx = self._ctx(p, work_id, key, st, trigger=trigger)
+            ok = bool(harness_cond.eval_cond(p.when, ctx))
+            if ok and matched is not None:
+                matched.update(ctx.get("matched_fields") or {})
+            return ok
         except Exception as exc:  # noqa: BLE001 判不了 ⇒ 不触发（宁可少发）
             logger.warning("[policy_set] 条件求值异常 %s: %s", p.id, exc)
             return False
@@ -500,7 +504,8 @@ class PolicySet:
         return isinstance(stamp, (int, float)) and int(stamp * 1000) >= int(p.then["saved_at"] * 1000)
 
     # ------------------------------------------------------------ 派发
-    def dispatch(self, work_id: str, fact: dict[str, Any]) -> list[dict[str, Any]]:
+    def dispatch(self, work_id: str, fact: dict[str, Any], *,
+                 policy_id: str = "") -> list[dict[str, Any]]:
         """一条事实进来：喂给关心它的值班员，谁凑够了就返回谁（并撕本子）。"""
         ev_type = str(fact.get("type") or "")
         if not ev_type:
@@ -510,6 +515,8 @@ class PolicySet:
 
         pids = set(self._wildcard)
         pids |= self._by_watch.get(ev_type, set())
+        if policy_id:
+            pids.intersection_update({policy_id})
         if not pids:
             return []
 
@@ -527,7 +534,8 @@ class PolicySet:
             for key in self._scope_keys(p, work_id, fact):
                 st = self._state(work_id, p, key, now)
                 st.add(fact, win, now)
-                if self._satisfied(p, work_id, key, st, trigger=fact):
+                matched = {}
+                if self._satisfied(p, work_id, key, st, trigger=fact, matched=matched):
                     self._fired += 1
                     fired.append({
                         "policy": p.id,
@@ -535,7 +543,7 @@ class PolicySet:
                         "desc": p.desc,
                         "then": dict(p.then),
                         "counters": dict(st.counters),
-                        "ctx": self._brief_ctx(p, work_id, key, trigger=fact),
+                        "ctx": self._brief_ctx(p, work_id, key, trigger={**fact, **matched}),
                         # [干预台账] 触发事实身份＝fire_key 的原料：
                         # 重启重演同一触发 ⇒ 同一 fire_key ⇒ 动作去重。
                         "basis": {"card": str(fact.get("card") or ""),

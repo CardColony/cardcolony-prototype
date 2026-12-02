@@ -329,8 +329,8 @@ async def test_open_review_rejects_keeper_seat(sandbox, monkeypatch):
 
 async def test_deliverable_exit_and_sweep_persist(sandbox, monkeypatch):
     """deliverable 判据（两源模型）：exit_spec=cardwrite[:<块>]/msg——
-    职能在**场卡面上**落了产出事实即办完；sweep 把惰性判完的**持久关账**
-    （status=done+closed_at+closed 事件）。"""
+    职能在**场卡面上**落了产出事实即办完，旧调用方仍可用 sweep
+    核对持久状态（status=done+closed_at+closed 事件）。"""
     wid, cards, fids = await _seeded_work(monkeypatch, "交活判完")
     qa = fids["qa"]
     cid = await _mk_target(wid)
@@ -359,14 +359,11 @@ async def test_deliverable_exit_and_sweep_persist(sandbox, monkeypatch):
             wid, cid, {"status_block": "QA 验收留字：D1 过 D2 不过"},
             "QA 验收留字")
     await async_settle.wait_until(
-        lambda: any(str(r.get("type") or "") == "card_block_edited"
-                    and str((r.get("data") or {}).get("by") or "") == qa
-                    for r in (event_log.read(wid, cid) or [])),
-        what="QA 写场卡事件落盘")
+        lambda: function_store.get_deployment(wid, dep["id"])["status"] == "done",
+        what="QA 写场卡事件已持久关账")
     assert not function_store.active_for_function(wid, qa, "deploy")
 
-    # 持久关账：生产里 execute_tool 落完顺手扫场（见 card_tools），
-    # 这里直调同一个 sweep。
+    # 兼容调用方在产出落盘后可以主动核对持久状态。
     await function_store.sweep_deployments(wid)
     got = function_store.get_deployment(wid, dep["id"])
     assert got["status"] == "done" and got["closed_at"], got
@@ -388,22 +385,186 @@ async def test_deliverable_msg_spec(sandbox, monkeypatch):
     qa = fids["qa"]
     cid = await _mk_target(wid)
 
-    await function_store.create_deployment(
+    dep = await function_store.create_deployment(
         wid, qa, venue_kind="deploy", venue_ref=cid,
         mandate="验收这张卡", delegator="harness:staff_qa",
         exit_kind="deliverable", exit_spec="msg", status="active")
     assert function_store.active_for_function(wid, qa, "deploy")
 
-    from src.storage import session_facade, event_log
+    from src.storage import session_facade
     from tests import async_settle
     await session_facade.append_card_message(
         wid, cid, from_card=qa, text="验收：D1 过 D2 不过",
         msg_type="msg_sync")
     await async_settle.wait_until(
-        lambda: any(str(r.get("type") or "") == "msg_sync"
-                    for r in (event_log.read(wid, cid) or [])),
-        what="QA 回执事件落盘")
+        lambda: function_store.get_deployment(wid, dep["id"])["status"] == "done",
+        what="QA 回执事件已持久关账")
     assert not function_store.active_for_function(wid, qa, "deploy")
+
+
+async def test_read_tool_does_not_sweep_unrelated_deployments(sandbox, monkeypatch):
+    from src.storage import event_log
+
+    wid, _, fids = await _seeded_work(monkeypatch, "工具完成不扫差事")
+    root = work_store.work_card_id_of(wid)
+    target = await _mk_target(wid)
+    dep = await function_store.create_deployment(
+        wid, fids["qa"], venue_kind="deploy", venue_ref=target,
+        exit_kind="deliverable", exit_spec="report", status="active")
+    calls = []
+    journal_reads = []
+    read_events = event_log.read
+
+    async def capture_sweep(work_id):
+        calls.append(work_id)
+        return 0
+
+    def capture_read(work_id, card_id, *args, **kwargs):
+        if work_id == wid and card_id == target:
+            journal_reads.append(card_id)
+        return read_events(work_id, card_id, *args, **kwargs)
+
+    monkeypatch.setattr(function_store, "sweep_deployments", capture_sweep)
+    monkeypatch.setattr(event_log, "read", capture_read)
+    result = await card_tools.execute_tool(
+        wid, root, "read_card", {"card_id": root, "block": "现状"},
+        card_store.iter_card_metas(wid))
+
+    assert result["ok"], result
+    assert calls == []
+    assert journal_reads == []
+    assert function_store.get_deployment(wid, dep["id"])["status"] == "active"
+
+
+async def test_cardwrite_event_closes_only_matching_active_deployment(sandbox, monkeypatch):
+    from src.storage import event_log
+    from tests.async_settle import settle, snapshot
+
+    wid, _, fids = await _seeded_work(monkeypatch, "卡面落字触发差事关账")
+    qa = fids["qa"]
+    target = await _mk_target(wid)
+    other = await _mk_target(wid)
+    deps = {}
+    for name, actor, card, spec in (
+        ("match", qa, target, "cardwrite:status_block"),
+        ("wrong_actor", fids["pm"], target, "cardwrite:status_block"),
+        ("wrong_block", qa, target, "cardwrite:requirements_draft"),
+        ("wrong_card", qa, other, "cardwrite:status_block"),
+        ("withdrawn", qa, target, "cardwrite:status_block"),
+    ):
+        dep = await function_store.create_deployment(
+            wid, actor, venue_kind="deploy", venue_ref=card, mandate=name,
+            exit_kind="deliverable", exit_spec=spec, status="active")
+        deps[name] = dep["id"]
+    await function_store.close_deployment(wid, deps["withdrawn"], status="withdrawn")
+    await settle()
+
+    # 普通卡面写口产生正式事件。重复写到同一块也只能关账一次。
+    before = snapshot()
+    with card_store.actor_ctx(qa):
+        await card_store.update_card(wid, target, {"status_block": "验收回执"}, "验收")
+        await card_store.update_card(wid, target, {"status_block": "验收回执补充"}, "补充")
+    await settle(since=before)
+
+    got = {name: function_store.get_deployment(wid, did) for name, did in deps.items()}
+    assert got["match"]["status"] == "done"
+    assert got["match"]["closed_at"]
+    assert got["withdrawn"]["status"] == "withdrawn"
+    for name in ("wrong_actor", "wrong_block", "wrong_card"):
+        assert got[name]["status"] == "active"
+    closed = [r["data"]["deployment"] for r in event_log.read(wid, qa)
+              if r.get("type") == "deployment_closed"]
+    assert closed.count(deps["match"]) == 1
+    assert closed.count(deps["withdrawn"]) == 1
+
+
+async def test_report_event_requires_report_and_eligible_recipient(sandbox, monkeypatch):
+    from src.storage import session_facade
+    from tests.async_settle import settle
+
+    wid, _, fids = await _seeded_work(monkeypatch, "汇报落信触发差事关账")
+    qa = fids["qa"]
+    root = work_store.work_card_id_of(wid)
+    venue = await _mk_target(wid)
+    unrelated = await _mk_target(wid)
+    dep = await function_store.create_deployment(
+        wid, qa, venue_kind="deploy", venue_ref=venue, delegator=root,
+        exit_kind="deliverable", exit_spec="report", status="active")
+    answer = await function_store.create_deployment(
+        wid, qa, venue_kind="deploy", venue_ref=root,
+        exit_kind="answer", status="active")
+
+    await session_facade.append_card_message(
+        wid, root, from_card=qa, text="只同步", msg_type="msg_sync")
+    await session_facade.append_card_message(
+        wid, unrelated, from_card=qa, text="无关卡的汇报", msg_type="msg_report")
+    await settle()
+    assert function_store.get_deployment(wid, dep["id"])["status"] == "active"
+    assert function_store.get_deployment(wid, answer["id"])["status"] == "done"
+
+    await session_facade.append_card_message(
+        wid, root, from_card=qa, text="向派遣方提交验收回执", msg_type="msg_report")
+    await settle()
+    assert function_store.get_deployment(wid, dep["id"])["status"] == "done"
+
+
+async def test_deployment_recovery_replays_durable_deliveries_idempotently(sandbox, monkeypatch):
+    import asyncio
+    import json
+    from datetime import datetime
+
+    from src.storage import event_log
+    from tests.async_settle import settle
+
+    wid, _, fids = await _seeded_work(monkeypatch, "重启后补收差事回执")
+    qa = fids["qa"]
+    target = await _mk_target(wid)
+
+    async def deploy(mandate):
+        return await function_store.create_deployment(
+            wid, qa, venue_kind="deploy", venue_ref=target, mandate=mandate,
+            exit_kind="deliverable", exit_spec="cardwrite:status_block", status="active")
+
+    async def append_without_notify():
+        # 模拟事件已经落盘，进程尚未来得及触发消费就退出。
+        record, written = await asyncio.to_thread(event_log._write_record, wid, target, {
+            "type": "card_block_edited", "ts": datetime.now().astimezone().isoformat(),
+            "data": {"by": qa, "block": "status_block", "new": "验收回执"},
+        })
+        assert written and record
+        return record
+
+    first = await deploy("首笔")
+    first_record = await append_without_notify()
+    assert function_store.get_deployment(wid, first["id"])["status"] == "active"
+
+    await function_store.recover_deployment_deliveries(wid)
+    assert function_store.get_deployment(wid, first["id"])["status"] == "done"
+
+    second = await deploy("后来新派")
+    await function_store.recover_deployment_deliveries(wid)
+    assert function_store.get_deployment(wid, second["id"])["status"] == "active"
+    await settle()
+
+    # 文件尾的半行留给下轮。记录号可重复，补读仍须按物理行续上。
+    repeated_seq = {**first_record, "ts": datetime.now().astimezone().isoformat()}
+    event_path = event_log.event_path(wid, target)
+    with event_path.open("ab") as file:
+        file.write(json.dumps(repeated_seq).encode("utf-8"))
+    await function_store.recover_deployment_deliveries(wid)
+    assert function_store.get_deployment(wid, second["id"])["status"] == "active"
+
+    with event_path.open("ab") as file:
+        file.write(b"\n")
+    await function_store.recover_deployment_deliveries(wid)
+    await function_store.recover_deployment_deliveries(wid)
+    assert function_store.get_deployment(wid, second["id"])["status"] == "done"
+    await settle()
+
+    closed = [r["data"]["deployment"] for r in event_log.read(wid, qa)
+              if r.get("type") == "deployment_closed"]
+    assert closed.count(first["id"]) == 1
+    assert closed.count(second["id"]) == 1
 
 
 async def test_identity_for_resolved_flag(sandbox, monkeypatch):

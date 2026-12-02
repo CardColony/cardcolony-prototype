@@ -1,0 +1,78 @@
+=== RUN   TestExternalReviewTwoResolutionWindows
+    external_review_closure_test.go:20: input=t1 seq=1 triggers=1 resolves=0 receipts(total)=1
+    external_review_closure_test.go:20: input=r1 seq=2 triggers=0 resolves=1 receipts(total)=1
+    external_review_closure_test.go:20: input=t2 seq=3 triggers=1 resolves=0 receipts(total)=2
+    external_review_closure_test.go:20: input=r2 seq=4 triggers=0 resolves=0 receipts(total)=2
+    external_review_closure_test.go:30: r2 must resolve its own window exactly once
+--- FAIL: TestExternalReviewTwoResolutionWindows (0.00s)
+=== RUN   TestExternalReviewRelationDeliveryChain
+=== RUN   TestExternalReviewRelationDeliveryChain/management
+    external_review_closure_test.go:67: receipt for p.a: card="D" parent="C" from="" to=""
+    external_review_closure_test.go:67: receipt for p.b: card="D" parent="C" from="" to=""
+    external_review_closure_test.go:70: triggers A=1 B=1
+=== RUN   TestExternalReviewRelationDeliveryChain/communication
+    external_review_closure_test.go:67: receipt for p.a: card="" parent="" from="" to=""
+    external_review_closure_test.go:70: triggers A=1 B=0
+    external_review_closure_test.go:72: policy B should observe policy A's delivery on the same line
+=== RUN   TestExternalReviewRelationDeliveryChain/dependency
+    external_review_closure_test.go:67: receipt for p.a: card="" parent="" from="" to=""
+    external_review_closure_test.go:70: triggers A=1 B=0
+    external_review_closure_test.go:72: policy B should observe policy A's delivery on the same line
+--- FAIL: TestExternalReviewRelationDeliveryChain (0.00s)
+    --- PASS: TestExternalReviewRelationDeliveryChain/management (0.00s)
+    --- FAIL: TestExternalReviewRelationDeliveryChain/communication (0.00s)
+    --- FAIL: TestExternalReviewRelationDeliveryChain/dependency (0.00s)
+=== RUN   TestExternalReviewRelationEndpoints
+=== RUN   TestExternalReviewRelationEndpoints/card_control
+    external_review_route_test.go:24: triggered_scopes=[communication:card.A|card.B] expected_count=1
+=== RUN   TestExternalReviewRelationEndpoints/from_only
+    external_review_route_test.go:24: triggered_scopes=[] expected_count=1
+    external_review_route_test.go:26: R07 relation scope must use the ordinary event endpoints
+=== RUN   TestExternalReviewRelationEndpoints/to_only
+    external_review_route_test.go:24: triggered_scopes=[] expected_count=1
+    external_review_route_test.go:26: R07 relation scope must use the ordinary event endpoints
+=== RUN   TestExternalReviewRelationEndpoints/relation_from_only
+    external_review_route_test.go:24: triggered_scopes=[communication:card.A|card.B] expected_count=0
+    external_review_route_test.go:26: R07 relation scope must use the ordinary event endpoints
+--- FAIL: TestExternalReviewRelationEndpoints (0.00s)
+    --- PASS: TestExternalReviewRelationEndpoints/card_control (0.00s)
+    --- FAIL: TestExternalReviewRelationEndpoints/from_only (0.00s)
+    --- FAIL: TestExternalReviewRelationEndpoints/to_only (0.00s)
+    --- FAIL: TestExternalReviewRelationEndpoints/relation_from_only (0.00s)
+=== RUN   TestExternalReviewInfluenceLine
+    external_review_route_test.go:43: registered_relation_types=dependency,influence scopes=[dependency:card.A|card.B] diagnostics=[{harness.route.relation_kind_invalid p.r07   e1 map[card:card.B event_type:ev.relay kind_invalid:true kind_missing:false links_seen:true relation_from: relation_kind: relation_parent: relation_to: work:w1]}]
+    external_review_route_test.go:45: both distinct relation types from contracts/relation/line_types.json should build a board
+--- FAIL: TestExternalReviewInfluenceLine (0.00s)
+=== RUN   TestExternalReviewRelationHotQueries
+    external_review_engine_test.go:102: R07/T3: startup queries=2; hot S1 queries for three unrelated events=6, want 0
+--- FAIL: TestExternalReviewRelationHotQueries (0.43s)
+=== RUN   TestExternalReviewDerivedInvalidation
+    external_review_engine_test.go:130: w1.valid=false, w2.valid=true, shared bucket [card:c1,xa] after two works=2
+    external_review_engine_test.go:132: R22: z evaluated 2 times for one changed work instance, want 1
+    external_review_engine_test.go:138: R22: cascade invalidated z without its source coordinate
+--- FAIL: TestExternalReviewDerivedInvalidation (0.00s)
+=== RUN   TestExternalReviewDerivedRegex
+    external_review_engine_test.go:157: R06/R22: valid RE2 ^ready$ matched input ready, but produced no valid derived fact: <nil>
+--- FAIL: TestExternalReviewDerivedRegex (0.00s)
+=== RUN   TestExternalReviewRestartReissuesCompletedMessage
+=== RUN   TestExternalReviewRestartReissuesCompletedMessage/first
+    external_review_restart_test.go:63: S2 requests=1
+    external_review_restart_test.go:65: action_id="ae201fe7a1a1ec3b25d3c0b9" result="delivered"
+=== RUN   TestExternalReviewRestartReissuesCompletedMessage/restart
+    external_review_restart_test.go:63: S2 requests=1
+    external_review_restart_test.go:65: action_id="ae201fe7a1a1ec3b25d3c0b9" result="delivered"
+    external_review_restart_test.go:73: restart should issue zero S2 requests for an already delivered input; matches previous action_id=true
+--- FAIL: TestExternalReviewRestartReissuesCompletedMessage (0.49s)
+    --- PASS: TestExternalReviewRestartReissuesCompletedMessage/first (0.29s)
+    --- FAIL: TestExternalReviewRestartReissuesCompletedMessage/restart (0.02s)
+=== RUN   TestExternalReviewLinkIndex
+    external_review_source_test.go:39: events=10 relation_changes=0 post_setup_S1_queries=20 source_failures=0
+    external_review_source_test.go:41: R07 expects routing to read the work-local index after setup
+--- FAIL: TestExternalReviewLinkIndex (0.07s)
+=== RUN   TestExternalReviewRetention
+    external_review_source_test.go:72: S1_events=12 active_policies=0 index_bound=3 window=1 retained=12 offered=0
+    external_review_source_test.go:74: R16 expects the unreferenced bucket to observe the configured bound
+--- FAIL: TestExternalReviewRetention (0.97s)
+FAIL
+FAIL	cardcolony/components/harness	3.179s
+FAIL

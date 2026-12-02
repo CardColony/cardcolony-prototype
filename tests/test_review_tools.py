@@ -779,6 +779,82 @@ async def test_status_after_close_reports_passed(sandbox):
     assert st["verdict"]
 
 
+async def test_promote_exposes_dispatch_tools_on_same_turn(sandbox, monkeypatch):
+    """真实落票和转正之后，由同一个正卡回合调用真实派工 handler。"""
+    from outbound_probe import OutboundRecorder, frame_finish, frame_text, frame_tool, sse
+    from src.api import message_runner, routes
+    from src.storage import model_override, shadow_store
+
+    wid, cid, (reviewer,) = await _make_work_with_functions(1)
+    cards = card_store.iter_card_metas(wid)
+    opened = await card_tools._h_open_review(wid, cid, {"brief": "核对 R1"}, cards)
+    rid = opened["data"]["review_card_id"]
+    await _advance_to_main_round(wid, rid)
+    await _seated(wid, rid, reviewer)
+    assert (await card_tools._h_approve(wid, reviewer, {"review_card_id": rid}, cards))["ok"]
+    assert (await review_store.status(wid, rid))["all_passed"]
+    assert (await card_store.read_card(wid, cid))["meta"]["requirements_state"] == "in_review"
+    await shadow_store.write_note(wid, cid, "回合快照测试笔记")
+    model_override.put_row(wid, cid, {"model": "ds-v41-flash-eco-amr"}, src="manual")
+    monkeypatch.setenv("OPENDESIGN_API_KEY", "local-test-placeholder")
+    monkeypatch.setenv("CONTEXT_STABLE_CARD_PREFIX", "1")
+
+    spawned = []
+    run_message = routes._run_message
+
+    async def isolate_worker_run(work_id, card_id, *args, **kwargs):
+        assert work_id == wid and card_id != cid
+        spawned.append(card_id)
+
+    async def skip_notify(*args, **kwargs):
+        return {"accepted": False, "reason": "busy"}
+
+    monkeypatch.setattr(routes, "_run_message", isolate_worker_run)
+    monkeypatch.setattr(message_runner, "deliver_now", skip_notify)
+
+    def respond(index, _body):
+        if index == 0:
+            return sse(frame_tool("read", "read_card", {"card_id": cid, "block": "现状"}),
+                       frame_finish("tool_calls"))
+        if index == 1:
+            return sse(frame_tool("promote", "promote_draft", {"card_id": cid}),
+                       frame_finish("tool_calls"))
+        if index == 2:
+            return sse(frame_tool("dispatch", "create_worker_card",
+                                  {"title": "转正后的执行卡", "task": "核对 R1"}),
+                       frame_finish("tool_calls"))
+        return sse(frame_text("已派工。"), frame_finish("stop"))
+
+    recorder = OutboundRecorder(respond).install(monkeypatch)
+    await run_message(wid, cid, "正稿落盘后派工", None, source_kind="human")
+    requests = [entry["body"] for entry in recorder.requests]
+    assert len(requests) == 4
+    snapshots = [next(m for m in req["messages"]
+                      if str(m.get("content", "")).startswith("〔当前卡现状与影子〕"))
+                 for req in requests]
+    assert snapshots == [snapshots[0]] * 4
+    assert "回合快照测试笔记" in snapshots[0]["content"]
+
+    before, still_reviewing, promoted, dispatched = [req["tools"] for req in requests]
+    assert before == still_reviewing
+    assert promoted[:len(before)] == before
+    assert {t["function"]["name"] for t in promoted[len(before):]} == {
+        "create_card", "create_worker_card",
+    }
+    assert dispatched == promoted
+    for index, req in enumerate(requests):
+        notice = "〔本卡工具可用性变更〕"
+        assert sum(notice in str(m.get("content", "")) for m in req["messages"]) == (index == 2)
+    assert any(m["role"] == "tool" and '"requirements_state": "approved"' in m["content"]
+               for m in requests[2]["messages"])
+
+    assert len(spawned) == 1
+    worker = (await card_store.read_card(wid, spawned[0]))["meta"]
+    assert worker["card_type"] == "worker" and worker["parent"] == cid
+    assert any(m["role"] == "tool" and spawned[0] in m["content"]
+               and '"started": true' in m["content"] for m in requests[3]["messages"])
+
+
 async def test_status_after_close_reports_passed(sandbox):
     """收口后 batch 清空，status 仍要报 all_passed=True（实弹收口后读不出来）。"""
     wid, cid, fids = await _make_work_with_functions(1)
