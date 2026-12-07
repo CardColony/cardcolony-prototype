@@ -113,9 +113,11 @@ providers:
     note: MiniMax Code（mavis agent 网关·Anthropic Messages 协议·broker 租约鉴权·需本地 MiniMax Code 常驻）
   aliyun:
     protocol: openai
-    base_url: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+    # [2026-12-03 用户换国际版 key] sk-sp- 国际版 Token Plan 必须配新加坡端点；
+    # 国内 token-plan.cn-beijing 与新 key 不配套（实测 401 InvalidApiKey）。
+    base_url: https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1
     api_key_env: ALIYUN_TOKEN_PLAN_API_KEY
-    note: 阿里云 token-plan（OpenAI 兼容）
+    note: 阿里云 Token Plan 国际版（ap-southeast-1，OpenAI 兼容）
   opencode:
     protocol: openai
     base_url: https://opencode.ai/zen/go/v1
@@ -252,8 +254,11 @@ providers:
     cli:
       exe: 'C:\Users\user-machine\AppData\Local\codebuddy\bin\codebuddy.exe'
       config_dir: 'C:\Users\user-machine\.codebuddy'
+      env:
+        # 国内网关可直连。例外仅传给本路由的 CLI 子进程。
+        NO_PROXY: '127.0.0.1,localhost,::1,wb.tencentbuddy.com,copilot.tencent.com,www.codebuddy.cn'
     note: >-
-      WorkBuddy 国内版 CLI（模型级·本地登录态·非 OpenAI 端点·无工具调用·
+      WorkBuddy 国内版 CLI（模型级·本地登录态·正文工具协议·
       temperature/max_tokens 无 flag 不生效·reasoning_effort→--effort）。
   # [2026-11-10 用户令] 国际版先不接（环境在 WSL，要用时再开——cli.wsl 配法
   # 见 git 历史 / wb_exec.json executors[wb-intl].cli_wsl）。
@@ -332,13 +337,6 @@ models:
     reasoning_echo_fill: ''
     temperature: 1
     note: 阿里云 token plan · deepseek v4.1 flash 1017（第一层用）
-  ds-v4-flash-aliyun:
-    provider: aliyun
-    echo_reasoning: true
-    model: deepseek-v4-flash-0731
-    reasoning_echo_fill: ''
-    temperature: 1
-    note: 阿里云 token plan · deepseek v4 flash
   ark-code-latest:
     provider: volcengine-token-plan
     model: ark-code-latest
@@ -349,24 +347,43 @@ models:
     model: MiniMax-M3.1-Flash
     temperature: 1
     note: MiniMax M3.1 Flash（M3 已下架）
+  minimax-m4:
+    provider: minimax
+    model: MiniMax-M4
+    temperature: 1
+    # [2026-12-03 实测] M4 **强制 adaptive thinking**：thinking.type=disabled 直接 400
+    # （"requires adaptive thinking"），故本座不设 thinking 开关，走端点默认。
+    # 输出上限不设、取默认值（拆闸铁律）——不传 max_tokens 实测 200、正文 576 字、
+    # reasoning 3668 字、finish=stop，正常。
+    note: MiniMax M4（2026-12-03 新上线真调通过；强制 adaptive thinking，不可关思考；输出上限取默认值）
   kimi-k3:
     provider: kimi
     model: k3.1-pro
     temperature: null
     reasoning_echo_fill: real
+    required_tool_choice: true
     note: Kimi K3.1 Pro（coding plan 端点；2026-10-25 由 K3 替换）
   qwen-max:
     provider: aliyun
-    model: qwen4-max-preview
+    model: qwen4-max
     use: search
     temperature: 0.7
     thinking: 'on'
-    note: 思考席② qwen4-max-preview（阿里云 token-plan；2026-11-11 由 qwen3.8-max 换型号）。 以下为旧
-      qwen3.8-max 的实测结论，新型号未重测：thinking=off：qwen enable_thinking:false —— 思考模式下正文为空（实测）。思考本身走
-      delta.reasoning_content，由 stream_call 双路解包取回做 think 流；待 ALIYUN key 就位可实测后再考虑开
-      on（开 on 的风险＝正文空＝观点空）
+    note: 思考席② qwen4-max 正式版（2026-12-03 由 qwen4-max-preview 转正；国际 Token Plan
+      ap-southeast-1）。当日实测 enable_thinking=true 正文 'OK' + reasoning_content 75 字符，
+      旧「思考模式正文为空」结论在国内端点时代成立、国际端点不再复现。思考走
+      delta.reasoning_content，由 stream_call 双路解包取回做 think 流。
     retry:
       max_attempts: 2
+  qwen38-max:
+    provider: aliyun
+    model: qwen3.8-max
+    # Alibaba explicit cache is a route-level trial. Cache creation is billable.
+    prompt_cache_format: alibaba
+    temperature: 0.7
+    thinking: 'on'
+    note: 阿里云 Token Plan 国际版 · qwen3.8-max（2026-12-03 用户令新增；座椅名沿用 qwen38 家族命名）。
+      当日实测 chat 200、enable_thinking=true 正文 'OK' + reasoning_content 57 字符。
   anthropic-claude-haiku-55:
     provider: nous
     model: anthropic/claude-haiku-5.5
@@ -451,6 +468,13 @@ models:
     note: Command Code · Glyph Cluster 免费（context_length=256,000；2026-11-04 实调 200）。
       思考字段为 `reasoning`（非 reasoning_content），translate.py 已兼容。 ⚠ 重思考模型：两字回答实测烧 154
       个 reasoning token，工具/长链路上很贵（不扣额度但吃上下文）。
+  cmd-ds-v41-flash:
+    provider: commandcode
+    echo_reasoning: true
+    model: deepseek/deepseek-v4.1-flash
+    reasoning_echo_fill: ''
+    temperature: 1
+    note: Command Code · DeepSeek V4.1 Flash
   cmd-glm-53-flash:
     provider: commandcode
     echo_reasoning: true
@@ -482,6 +506,13 @@ models:
     note: '[第二份套餐] Command Code · Glyph Cluster 免费（context_length=256,000；2026-11-04
       实调 200）。 思考字段为 `reasoning`（非 reasoning_content），translate.py 已兼容。 ⚠ 重思考模型：两字回答实测烧
       154 个 reasoning token，工具/长链路上很贵（不扣额度但吃上下文）。'
+  cmd2-ds-v41-flash:
+    provider: commandcode2
+    echo_reasoning: true
+    model: deepseek/deepseek-v4.1-flash
+    reasoning_echo_fill: ''
+    temperature: 1
+    note: 第二份 Command Code · DeepSeek V4.1 Flash
   cmd2-glm-53-flash:
     provider: commandcode2
     echo_reasoning: true
@@ -569,6 +600,13 @@ models:
       max_attempts: 2
       backoff_seconds: 5
     note: WorkBuddy·cn·glm-5.3-flash（付费 x0.08·用户 11-10 点名·effort=max）
+  wb-minimax-m4-cn:
+    provider: workbuddy-cn
+    model: minimax-m4
+    retry:
+      max_attempts: 2
+      backoff_seconds: 5
+    note: WorkBuddy 国内版 · MiniMax M4（账号积分，思考档位取上游默认值）
   devin-swe2-max:
     provider: devin
     model: swe-2-max
@@ -681,6 +719,18 @@ models:
     model: gpt-6-luna
     reasoning_efforts: *id002
     default_effort: xhigh
+  cmd3-ds-v41-flash:
+    provider: commandcode3
+    echo_reasoning: true
+    model: deepseek/deepseek-v4.1-flash
+    reasoning_echo_fill: ''
+    temperature: 1
+    note: 第三份 Command Code · DeepSeek V4.1 Flash
+    text_protocols:
+    - invoke
+    - cjk_call
+    - function_calls
+    - quoted_tool_tag
   cmd3-glm-53-flash:
     provider: commandcode3
     echo_reasoning: true
@@ -712,6 +762,13 @@ models:
     - high
     - max
     default_effort: high
+  cmd4-ds-v41-flash:
+    provider: commandcode4
+    echo_reasoning: true
+    model: deepseek/deepseek-v4.1-flash
+    reasoning_echo_fill: ''
+    temperature: 1
+    note: 第四份 Command Code · DeepSeek V4.1 Flash
   cmd4-glm-53-flash:
     provider: commandcode4
     echo_reasoning: true

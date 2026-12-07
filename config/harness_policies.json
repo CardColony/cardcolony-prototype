@@ -1582,9 +1582,9 @@
   },
   {
    "id": "inspection/work_073/cc9-two-lines-hourly",
-   "desc": "你在独立核查 CardColony 重构的两条线。先用 coord_read_card 和 coord_read_events 分别查 007、009 的当前目标、正文现状和最近交付、运行或验收事件。遇到疑点再查对应责任卡和原始回执。若没有上一轮结论，按最近一次有实质变化的正式回执建立基线。007 是底座负责人。对照当前需求和验收判据，检查正式装配、跨模块投递到实际运行及原始读回是否推进。若某个入口阻断，写清最早断点、责任卡和下一条能验证修复的结果。分开写组件通过与正式联调通过。009 是卡片系统负责人。对照当前阶段和六个模块的正式实现，检查在做模块的联调、真实样本及该阶段要求的并发、隔离、压测或长稳证据。区分测试替身与正式装配，CLI 启动成功只算启动。两线各写一段，给出本轮新增实证、未验证项、最早卡点、责任卡和下一可验证结果，引用卡号和事件坐标、消息号或回执路径。指令已发、卡已启动、实现已交付、独立验收通过是四个不同阶段。证据不足就写未验证。",
+   "desc": "你是项目统筹，每小时按计划板主持一轮推进，不是催办。先按板把未完成事项分三组分别给结论，一条线的成果不能替另一条交差：①当期 Demo（it_29b3e98725／it_93b8e2a31e／it_ec1f5825dd／it_f6029ec575）；②完整产品并行（S1–S10 各模块事项、it_e217edfe24 审查、it_0ca8ee7d33 治理、it_51f022db6d 壳、it_84a226f256 与 it_f2c9f82e6d 卡侧）；③UI 与交互还原（产品壳是否按设计原件实现）。\n\n③的判据：设计原件唯一权威为 docs/handoff/（visual-spec.md 视觉规范含双主题令牌与色板语义与字体尺寸动效；pages-and-interactions.md 页面骨架、画布与对话两视图、交互总表、状态机；coordination-page.md 项目统筹页；HANDOFF-NOTES.md 对接注意与易错验收清单；assets/ 下 logo.svg、icons/ 16 枚、slices/ 36 张）。逐张壳卡（720／981／1231／1233／1235／1244／1246／1250／1252／1258／1260／1266／1268，对账表 1215）只认五样：引用的原件路径与 sha256；每条形态与交互判据对应的现码 file:line；实测读数（DOM、HTTP、截图、计算样式）；判定（一致／偏离／未取证）；偏离的处置归属与唯一修复卡。修复卡须有 model_calls>0 与改前改后读数；零调用或只改表格的修复记无效。以下一律判为未按稿实现并要求纠正：声称 UI 完成却不引用原件版本；删除或改写设计令牌（如 var(--cc-*) 改成裸值）未经用户签认；视觉验证不在设计指定基线上做且无用户明确豁免；设计有该页而既无路由也无施工卡；路由返回 200 但 body 只有空 root 却记为通过；导航项多于已实现路由却无具名归口。设计原件读不到时写未取证并向用户要读取方式，不得用卡片汇报代替原件。\n\n①②沿用原判据：逐项只认实物（原事项、实际执行者、最后一件实物：file:line 改动、改前红改后绿的原始退出码、可访问入口或真实用户结果）。已收件、已唤醒、已改卡面、已汇报都不算施工在继续。零模型调用或只有文书整理的卡面完工记无效，不得作上游依据。对无实物的项查清停手原因：具名真实依赖（写清依赖对象与可验恢复条件）还是责任悬空。\n\n冲突让位：只有同一执行者、同一代码写区、同一正式实例才让位，Demo 优先；UI 还原与完整产品其余部分照常并行，不得因等 Demo 停。\n\n派工：给一整段（这段目标、可依次完成的动作、可同时启动的项、最终复验方式与可停手条件），中间改码、测试、回报只是检查点，做完一项直接进入本指令范围内下一件，不等下次巡检。通过原模块任务或已有子卡落实，回合结束前核到有人接续或已起跑，以正式执行事件为准。\n\n收口逐项写：本小时新增实物、已起跑的执行卡、下一验收点、仍需谁解除的具名阻塞。任一事项既无实物又无具名依赖即视为无人负责，本轮就发令；不发令须写清为何不发。声称已派工只引用本轮正式工具返回并确认落地的回执。",
    "work": "work_073",
-   "active": true,
+   "active": false,
    "scope": {
     "kind": "work"
    },
@@ -1614,25 +1614,955 @@
    },
    "then": {
     "target": "card:coordination",
-    "message": "你在独立核查 CardColony 重构的两条线。先用 coord_read_card 和 coord_read_events 分别查 007、009 的当前目标、正文现状和最近交付、运行或验收事件。遇到疑点再查对应责任卡和原始回执。若没有上一轮结论，按最近一次有实质变化的正式回执建立基线。007 是底座负责人。对照当前需求和验收判据，检查正式装配、跨模块投递到实际运行及原始读回是否推进。若某个入口阻断，写清最早断点、责任卡和下一条能验证修复的结果。分开写组件通过与正式联调通过。009 是卡片系统负责人。对照当前阶段和六个模块的正式实现，检查在做模块的联调、真实样本及该阶段要求的并发、隔离、压测或长稳证据。区分测试替身与正式装配，CLI 启动成功只算启动。两线各写一段，给出本轮新增实证、未验证项、最早卡点、责任卡和下一可验证结果，引用卡号和事件坐标、消息号或回执路径。指令已发、卡已启动、实现已交付、独立验收通过是四个不同阶段。证据不足就写未验证。",
+    "message": "你是项目统筹，每小时按计划板主持一轮推进，不是催办。先按板把未完成事项分三组分别给结论，一条线的成果不能替另一条交差：①当期 Demo（it_29b3e98725／it_93b8e2a31e／it_ec1f5825dd／it_f6029ec575）；②完整产品并行（S1–S10 各模块事项、it_e217edfe24 审查、it_0ca8ee7d33 治理、it_51f022db6d 壳、it_84a226f256 与 it_f2c9f82e6d 卡侧）；③UI 与交互还原（产品壳是否按设计原件实现）。\n\n③的判据：设计原件唯一权威为 docs/handoff/（visual-spec.md 视觉规范含双主题令牌与色板语义与字体尺寸动效；pages-and-interactions.md 页面骨架、画布与对话两视图、交互总表、状态机；coordination-page.md 项目统筹页；HANDOFF-NOTES.md 对接注意与易错验收清单；assets/ 下 logo.svg、icons/ 16 枚、slices/ 36 张）。逐张壳卡（720／981／1231／1233／1235／1244／1246／1250／1252／1258／1260／1266／1268，对账表 1215）只认五样：引用的原件路径与 sha256；每条形态与交互判据对应的现码 file:line；实测读数（DOM、HTTP、截图、计算样式）；判定（一致／偏离／未取证）；偏离的处置归属与唯一修复卡。修复卡须有 model_calls>0 与改前改后读数；零调用或只改表格的修复记无效。以下一律判为未按稿实现并要求纠正：声称 UI 完成却不引用原件版本；删除或改写设计令牌（如 var(--cc-*) 改成裸值）未经用户签认；视觉验证不在设计指定基线上做且无用户明确豁免；设计有该页而既无路由也无施工卡；路由返回 200 但 body 只有空 root 却记为通过；导航项多于已实现路由却无具名归口。设计原件读不到时写未取证并向用户要读取方式，不得用卡片汇报代替原件。\n\n①②沿用原判据：逐项只认实物（原事项、实际执行者、最后一件实物：file:line 改动、改前红改后绿的原始退出码、可访问入口或真实用户结果）。已收件、已唤醒、已改卡面、已汇报都不算施工在继续。零模型调用或只有文书整理的卡面完工记无效，不得作上游依据。对无实物的项查清停手原因：具名真实依赖（写清依赖对象与可验恢复条件）还是责任悬空。\n\n冲突让位：只有同一执行者、同一代码写区、同一正式实例才让位，Demo 优先；UI 还原与完整产品其余部分照常并行，不得因等 Demo 停。\n\n派工：给一整段（这段目标、可依次完成的动作、可同时启动的项、最终复验方式与可停手条件），中间改码、测试、回报只是检查点，做完一项直接进入本指令范围内下一件，不等下次巡检。通过原模块任务或已有子卡落实，回合结束前核到有人接续或已起跑，以正式执行事件为准。\n\n收口逐项写：本小时新增实物、已起跑的执行卡、下一验收点、仍需谁解除的具名阻塞。任一事项既无实物又无具名依赖即视为无人负责，本轮就发令；不发令须写清为何不发。声称已派工只引用本轮正式工具返回并确认落地的回执。",
     "wake": true,
     "mode": "inspect",
     "assignment_id": "asg_277bd16b51a7",
     "trigger": "project_inspection_due",
     "subject": "policy_id",
     "card_ids": [
+     "card_001",
      "card_007",
-     "card_009"
+     "card_009",
+     "card_011",
+     "card_013",
+     "card_015",
+     "card_017",
+     "card_049",
+     "card_051",
+     "card_053",
+     "card_055",
+     "card_057",
+     "card_059",
+     "card_1215",
+     "card_1231",
+     "card_1233",
+     "card_1235",
+     "card_1244",
+     "card_1246",
+     "card_1250",
+     "card_1252",
+     "card_1258",
+     "card_1260",
+     "card_1266",
+     "card_1268",
+     "card_2969",
+     "card_2970",
+     "card_564",
+     "card_566",
+     "card_568",
+     "card_570",
+     "card_572",
+     "card_581",
+     "card_648",
+     "card_720",
+     "card_981"
     ],
-    "wake_when": "先查同一问题是否已有责任卡施工或统筹在处理。只有真实证据显示需求或关键方案偏离尚无人纠正，跨线或跨域依赖没有接手人，或相同故障反复阻断且现有处理没有进展，才调用 coord_wake_strong。说清新证据、已做处置以及强模型现在需要决定的一件事。整点、回合数、普通汇报和有负责人的正常等待不单独构成升级理由。",
+    "wake_when": "由在任强模型主持。事项既无新增实物又无具名依赖、完工缺证据或被上游误用、责任悬空、跨域冲突需裁定、UI 偏离设计原件却没有登记或没有唯一修复卡、设计令牌被删改未经用户签认、视觉验证基线被替换且无用户豁免、设计有页而无路由无施工卡、或需改变板面状态时介入；其余按已有实物与具名依赖续行。",
     "every": "1h",
     "dedup_fields": [
      "assignment_id",
      "saved_at",
      "scheduled_at"
     ],
-    "signature": "a3bb8b05b9c28db0c3197bac24366e0a9ca373278e783037f637b60c393ecc40",
-    "saved_at": 1796128113.957233
+    "coordinator_turn": true,
+    "signature": "fadb92fca119bd9eace94229303458580f56a99caf98d4c2a44ee5f80447a718",
+    "saved_at": 1796457330.9094243
+   }
+  },
+  {
+   "id": "inspection/work_073/cc10-module-idle",
+   "desc": "只核这张卡名下计划事项是否还有真实施工。沿原事项查：最后一件实物的时点（file:line 改动、原始退出码、可访问入口或真实用户结果）；静默期内板面是否仍写 doing；停手是具名真实依赖还是责任悬空；是否存在零模型调用回合仍被上游当进展。有实物且判据已达或具名依赖在案，维持并写清下一验收点；否则向该卡或其域负责人发一段可做到验收的连续执行安排（目标、可依次完成的动作、可并行项、最终复验方式），并核到真正起跑。",
+   "work": "work_073",
+   "active": false,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "card_idle"
+   ],
+   "window": "24h",
+   "when": {
+    "all": [
+     {
+      "field": "trigger_data.type",
+      "value": "card_idle"
+     },
+     {
+      "field": "trigger_data.card",
+      "cmp": "in",
+      "value": [
+       "card_001",
+       "card_007",
+       "card_009",
+       "card_011",
+       "card_013",
+       "card_015",
+       "card_017",
+       "card_049",
+       "card_051",
+       "card_053",
+       "card_055",
+       "card_057",
+       "card_059",
+       "card_1231",
+       "card_1235",
+       "card_564",
+       "card_566",
+       "card_568",
+       "card_570",
+       "card_572",
+       "card_581",
+       "card_648",
+       "card_981"
+      ]
+     },
+     {
+      "field": "trigger_data.silent_sec",
+      "cmp": "ge",
+      "value": 21600.0
+     },
+     {
+      "field": "trigger_data.silent_since",
+      "cmp": "gt",
+      "value": 0
+     }
+    ]
+   },
+   "then": {
+    "target": "card:coordination",
+    "message": "只核这张卡名下计划事项是否还有真实施工。沿原事项查：最后一件实物的时点（file:line 改动、原始退出码、可访问入口或真实用户结果）；静默期内板面是否仍写 doing；停手是具名真实依赖还是责任悬空；是否存在零模型调用回合仍被上游当进展。有实物且判据已达或具名依赖在案，维持并写清下一验收点；否则向该卡或其域负责人发一段可做到验收的连续执行安排（目标、可依次完成的动作、可并行项、最终复验方式），并核到真正起跑。",
+    "wake": true,
+    "mode": "inspect",
+    "assignment_id": "asg_277bd16b51a7",
+    "trigger": "card_idle",
+    "subject": "card",
+    "card_ids": [
+     "card_001",
+     "card_007",
+     "card_009",
+     "card_011",
+     "card_013",
+     "card_015",
+     "card_017",
+     "card_049",
+     "card_051",
+     "card_053",
+     "card_055",
+     "card_057",
+     "card_059",
+     "card_1231",
+     "card_1235",
+     "card_564",
+     "card_566",
+     "card_568",
+     "card_570",
+     "card_572",
+     "card_581",
+     "card_648",
+     "card_981"
+    ],
+    "wake_when": "板面仍写 doing 却静默期内无新增实物、停手原因不是具名真实依赖、只有卡面整理或零调用回合、或同一缺口反复由空壳卡收口时唤醒统筹作针对性介入；已有实物且判据已达、确属真实外部依赖等待、或子树正按已授权范围推进时不唤醒。",
+    "idle_for": "6h",
+    "dedup_fields": [
+     "card",
+     "silent_since"
+    ],
+    "signature": "41f1eda27d7f0e5fced8361bb88af2cd9dc862a1e72b901d6314fe1f8800cb51",
+    "saved_at": 1796457332.422249
+   }
+  },
+  {
+   "id": "inspection/work_073/cc10-module-completion",
+   "desc": "核这次完工是否可作上游依据：有无 file:line 改动、改前红改后绿的原始退出码、可复跑命令；该回合 model_calls 是否为 0、是否只整理卡面或表格；是否达该卡正稿对应判据；上游是否已引用它。证据不足即记无效完工，并要求上游不得据此推进；证据齐备则核是否可关闭计划事项或解锁下游。",
+   "work": "work_073",
+   "active": false,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "card_goal_completed"
+   ],
+   "window": "7d",
+   "when": {
+    "all": [
+     {
+      "field": "trigger_data.type",
+      "value": "card_goal_completed"
+     },
+     {
+      "field": "trigger_data.card",
+      "cmp": "in",
+      "value": [
+       "card_001",
+       "card_007",
+       "card_009",
+       "card_011",
+       "card_013",
+       "card_015",
+       "card_017",
+       "card_049",
+       "card_051",
+       "card_053",
+       "card_055",
+       "card_057",
+       "card_059",
+       "card_1231",
+       "card_1235",
+       "card_564",
+       "card_566",
+       "card_568",
+       "card_570",
+       "card_572",
+       "card_581",
+       "card_648",
+       "card_981"
+      ]
+     }
+    ]
+   },
+   "then": {
+    "target": "card:coordination",
+    "message": "核这次完工是否可作上游依据：有无 file:line 改动、改前红改后绿的原始退出码、可复跑命令；该回合 model_calls 是否为 0、是否只整理卡面或表格；是否达该卡正稿对应判据；上游是否已引用它。证据不足即记无效完工，并要求上游不得据此推进；证据齐备则核是否可关闭计划事项或解锁下游。",
+    "wake": true,
+    "mode": "inspect",
+    "assignment_id": "asg_277bd16b51a7",
+    "trigger": "card_goal_completed",
+    "subject": "card",
+    "card_ids": [
+     "card_001",
+     "card_007",
+     "card_009",
+     "card_011",
+     "card_013",
+     "card_015",
+     "card_017",
+     "card_049",
+     "card_051",
+     "card_053",
+     "card_055",
+     "card_057",
+     "card_059",
+     "card_1231",
+     "card_1235",
+     "card_564",
+     "card_566",
+     "card_568",
+     "card_570",
+     "card_572",
+     "card_581",
+     "card_648",
+     "card_981"
+    ],
+    "wake_when": "零调用或只有文书整理的完工被标 completed、完工缺权威证据、范围被扩大成整项通过、或上游已把无效产物当依据时唤醒；完工证据齐备且可关闭事项或解锁跨域交接时也唤醒。",
+    "signature": "59d441dca3967767e87b6dabe673c532ae7024441cece28dd3a9b8ca09d19822",
+    "saved_at": 1796457334.658155
+   }
+  },
+  {
+   "id": "inspection/work_073/cc10-module-stopped",
+   "desc": "核这张卡被停时名下未完成事项、停止原因（自身完成／暂停／执行体故障／额度）、是否有具名接替者与下一份可验产物；是否因此切断关键路径或让并行线无声消失。",
+   "work": "work_073",
+   "active": false,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "card_stopped"
+   ],
+   "window": "7d",
+   "when": {
+    "all": [
+     {
+      "field": "trigger_data.type",
+      "value": "card_stopped"
+     },
+     {
+      "field": "trigger_data.target",
+      "cmp": "in",
+      "value": [
+       "card_001",
+       "card_007",
+       "card_009",
+       "card_011",
+       "card_013",
+       "card_015",
+       "card_017",
+       "card_049",
+       "card_051",
+       "card_053",
+       "card_055",
+       "card_057",
+       "card_059",
+       "card_1231",
+       "card_1235",
+       "card_564",
+       "card_566",
+       "card_568",
+       "card_570",
+       "card_572",
+       "card_581",
+       "card_648",
+       "card_981"
+      ]
+     }
+    ]
+   },
+   "then": {
+    "target": "card:coordination",
+    "message": "核这张卡被停时名下未完成事项、停止原因（自身完成／暂停／执行体故障／额度）、是否有具名接替者与下一份可验产物；是否因此切断关键路径或让并行线无声消失。",
+    "wake": true,
+    "mode": "inspect",
+    "assignment_id": "asg_277bd16b51a7",
+    "trigger": "card_stopped",
+    "subject": "target",
+    "card_ids": [
+     "card_001",
+     "card_007",
+     "card_009",
+     "card_011",
+     "card_013",
+     "card_015",
+     "card_017",
+     "card_049",
+     "card_051",
+     "card_053",
+     "card_055",
+     "card_057",
+     "card_059",
+     "card_1231",
+     "card_1235",
+     "card_564",
+     "card_566",
+     "card_568",
+     "card_570",
+     "card_572",
+     "card_581",
+     "card_648",
+     "card_981"
+    ],
+    "wake_when": "持有未完成事项却无具名接替者、停止切断关键路径、或需用户解除停态时唤醒；已完成交接、接替人清楚且下一交付明确时不唤醒。",
+    "signature": "54ceafb521e7ded6eeef720ec75768aaeff2937616027b3c27144e668f67404b",
+    "saved_at": 1796457336.2654462
+   }
+  },
+  {
+   "id": "root_keep_007_handoff",
+   "desc": "当 card_007 名下的执行卡完工时，立即唤醒 card_007 核验并接续下一步，避免主卡收口后停线。",
+   "work": "work_073",
+   "active": true,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "worker_done"
+   ],
+   "window": "none",
+   "when": {
+    "field": {
+     "cmp": "eq",
+     "path": "parent",
+     "value": "card_007"
+    }
+   },
+   "then": {
+    "target": "card:007",
+    "message": "【自动接棒】你名下的执行卡已完工。请立即读取其回执与产物，按原验收判据核验；通过则推进下一步，不通过则同卡续派或具名报阻断。不得因主卡正常收口而让工作线停止。",
+    "wake": true,
+    "mode": "message"
+   }
+  },
+  {
+   "id": "root_keep_011_handoff",
+   "desc": "当 card_011 名下的执行卡完工时，立即唤醒 card_011 核验并接续下一步，避免主卡收口后停线。",
+   "work": "work_073",
+   "active": true,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "worker_done"
+   ],
+   "window": "none",
+   "when": {
+    "field": {
+     "cmp": "eq",
+     "path": "parent",
+     "value": "card_011"
+    }
+   },
+   "then": {
+    "target": "card:011",
+    "message": "【自动接棒】你名下的执行卡已完工。请立即读取其回执与产物，按原验收判据核验；通过则推进下一步，不通过则同卡续派或具名报阻断。不得因主卡正常收口而让工作线停止。",
+    "wake": true,
+    "mode": "message"
+   }
+  },
+  {
+   "id": "root_keep_981_handoff",
+   "desc": "当 card_981 名下的执行卡完工时，立即唤醒 card_981 核验并接续下一步，避免主卡收口后停线。",
+   "work": "work_073",
+   "active": true,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "worker_done"
+   ],
+   "window": "none",
+   "when": {
+    "field": {
+     "cmp": "eq",
+     "path": "parent",
+     "value": "card_981"
+    }
+   },
+   "then": {
+    "target": "card:981",
+    "message": "【自动接棒】你名下的执行卡已完工。请立即读取其回执与产物，按原验收判据核验；通过则推进下一步，不通过则同卡续派或具名报阻断。不得因主卡正常收口而让工作线停止。",
+    "wake": true,
+    "mode": "message"
+   }
+  },
+  {
+   "id": "root_keep_009_handoff",
+   "desc": "当 card_009 名下的执行卡完工时，立即唤醒 card_009 核验并接续下一步，避免主卡收口后停线。",
+   "work": "work_073",
+   "active": true,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "worker_done"
+   ],
+   "window": "none",
+   "when": {
+    "field": {
+     "cmp": "eq",
+     "path": "parent",
+     "value": "card_009"
+    }
+   },
+   "then": {
+    "target": "card:009",
+    "message": "【自动接棒】你名下的执行卡已完工。请立即读取其回执与产物，按原验收判据核验；通过则推进下一步，不通过则同卡续派或具名报阻断。不得因主卡正常收口而让工作线停止。",
+    "wake": true,
+    "mode": "message"
+   }
+  },
+  {
+   "id": "root_keep_720_handoff",
+   "desc": "card_720 名下执行卡完工时，立即唤醒 card_720 核验并接续下一步，避免换版线停摆。",
+   "work": "work_073",
+   "active": true,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "worker_done"
+   ],
+   "window": "none",
+   "when": {
+    "field": {
+     "cmp": "eq",
+     "path": "parent",
+     "value": "card_720"
+    }
+   },
+   "then": {
+    "target": "card:720",
+    "message": "【自动接棒】你名下的执行卡已完工。请立即读取其回执与产物，按原验收判据核验；通过则推进下一步，不通过则同卡续派或具名报阻断。不得因主卡正常收口而让工作线停止。",
+    "wake": true,
+    "mode": "message"
+   }
+  },
+  {
+   "id": "root_keep_648_swap_handoff",
+   "desc": "换版执行卡完工时，立即唤醒产品壳主卡 card_648 核验并组织 UI 复看，避免主卡收口后停线。",
+   "work": "work_073",
+   "active": true,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "worker_done"
+   ],
+   "window": "none",
+   "when": {
+    "field": {
+     "cmp": "eq",
+     "path": "parent",
+     "value": "card_720"
+    }
+   },
+   "then": {
+    "target": "card:648",
+    "message": "【自动接棒】换版执行卡已完工。请立即读取其回执与产物，按换版12项逐项亲核；通过则组织 UI 卡真实浏览器复看与四图重取，不通过则同卡续派。不得把已派工或在跑写成已换版。",
+    "wake": true,
+    "mode": "message"
+   }
+  },
+  {
+   "id": "inspection/work_073/cc11-stage1-web-hourly",
+   "desc": "只巡检用户当前第一小阶段，不做全树总览：网页建项目、建子卡、刷新持久化、页面按 docs/handoff/ 还原、所有数据真走后端。先核 card_2982 使命与根卡/648 最新现状，再核实际执行卡和原始证据。必须逐项回答：①当前可访问实例的地址、PID、health/ready、前端 embed_verify 是否对应当前源码；②浏览器是否真实完成 建项目→刷新读回同一 work_id→建第一张卡→树行/详情态建子卡→刷新父子仍在，附 URL、DOM、截图路径、HTTP 请求/响应原文；③建子卡是否仍被 SEG3/card_link_required 或同类真实缺陷阻断，card_3017 是否已独立核收且进入当前实例；④UI 是否按 docs/handoff/ 的 visual-spec.md、pages-and-interactions.md、HANDOFF-NOTES.md 与 assets/ 切片逐项对拍，只认 card_3001 或后续独立视觉验收的当前版本结论，旧版结论不得复用；⑤是否存在 mock、假返回、contract_only、本地状态冒充后端、200 空 root、未接线占位或零模型调用完工。已有工作按实际执行证据接续；需要补安排时只向原责任卡发一段连续执行令，明确当前产物、下一产物、复验方式与停手条件，不新建平行调查线。冲突只在同一执行者、同一代码写区或同一正式实例时让位，本小阶段第一优先。收口写清新增实物、已起跑执行卡、下一验收点、具名阻塞；未取得上述证据不得记阶段完成。",
+   "work": "work_073",
+   "active": false,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "project_inspection_due"
+   ],
+   "window": "none",
+   "when": {
+    "all": [
+     {
+      "field": "trigger_data.type",
+      "value": "project_inspection_due"
+     },
+     {
+      "field": "trigger_data.card",
+      "value": "_harness_clock"
+     },
+     {
+      "field": "trigger_data.policy_id",
+      "value": "inspection/work_073/cc11-stage1-web-hourly"
+     },
+     {
+      "field": "trigger_data.assignment_id",
+      "value": "asg_277bd16b51a7"
+     },
+     {
+      "all": [
+       {
+        "field": "trigger_data.type",
+        "value": "project_inspection_due"
+       },
+       {
+        "field": "trigger_data.card",
+        "value": "_harness_clock"
+       },
+       {
+        "field": "trigger_data.policy_id",
+        "value": "inspection/work_073/cc11-stage1-web-hourly"
+       },
+       {
+        "field": "trigger_data.assignment_id",
+        "value": "asg_277bd16b51a7"
+       }
+      ]
+     }
+    ]
+   },
+   "then": {
+    "target": "card:coordination",
+    "message": "只巡检用户当前第一小阶段，不做全树总览：网页建项目、建子卡、刷新持久化、页面按 docs/handoff/ 还原、所有数据真走后端。先核 card_2982 使命与根卡/648 最新现状，再核实际执行卡和原始证据。必须逐项回答：①当前可访问实例的地址、PID、health/ready、前端 embed_verify 是否对应当前源码；②浏览器是否真实完成 建项目→刷新读回同一 work_id→建第一张卡→树行/详情态建子卡→刷新父子仍在，附 URL、DOM、截图路径、HTTP 请求/响应原文；③建子卡是否仍被 SEG3/card_link_required 或同类真实缺陷阻断，card_3017 是否已独立核收且进入当前实例；④UI 是否按 docs/handoff/ 的 visual-spec.md、pages-and-interactions.md、HANDOFF-NOTES.md 与 assets/ 切片逐项对拍，只认 card_3001 或后续独立视觉验收的当前版本结论，旧版结论不得复用；⑤是否存在 mock、假返回、contract_only、本地状态冒充后端、200 空 root、未接线占位或零模型调用完工。已有工作按实际执行证据接续；需要补安排时只向原责任卡发一段连续执行令，明确当前产物、下一产物、复验方式与停手条件，不新建平行调查线。冲突只在同一执行者、同一代码写区或同一正式实例时让位，本小阶段第一优先。收口写清新增实物、已起跑执行卡、下一验收点、具名阻塞；未取得上述证据不得记阶段完成。",
+    "wake": true,
+    "mode": "inspect",
+    "assignment_id": "asg_277bd16b51a7",
+    "trigger": "project_inspection_due",
+    "subject": "policy_id",
+    "card_ids": [
+     "card_001",
+     "card_007",
+     "card_011",
+     "card_1231",
+     "card_1244",
+     "card_2982",
+     "card_3001",
+     "card_3017",
+     "card_3026",
+     "card_648",
+     "card_720"
+    ],
+    "wake_when": "由在任强模型每小时主持。出现以下变化即介入：常驻实例不可达或前端版本与源码不一致；浏览器建项目/刷新/建子卡任一段失败或退化为假数据；SEG3 修复未独立核收却被换版带入；UI 当前版本仍被独立验收判未对齐且无唯一修复卡；关键执行卡零模型调用、停止、出错后无人接续；同一真实缺陷重复出现且无新证据；需要跨域裁定写区、实例或验收口径。正常推进、真实外部依赖等待、仅重复旧证据时不重复派工。",
+    "every": "1h",
+    "dedup_fields": [
+     "assignment_id",
+     "saved_at",
+     "scheduled_at"
+    ],
+    "coordinator_turn": true,
+    "signature": "7ad9acc409b970434c4c40a5092bae15fdf1c74f27032ec75be57456b6607c0b",
+    "saved_at": 1796570175.7105572
+   }
+  },
+  {
+   "id": "root-auto-handoff-l6-first-screen",
+   "desc": "执行卡完工后自动唤醒产品壳主卡接棒，避免主卡正常收口后全线停摆",
+   "work": "work_073",
+   "active": true,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "worker_done"
+   ],
+   "window": "none",
+   "when": {
+    "any": [
+     {
+      "event": {
+       "types": [
+        "worker_done"
+       ],
+       "where": {
+        "card_id": "card_3032"
+       }
+      }
+     },
+     {
+      "event": {
+       "types": [
+        "worker_done"
+       ],
+       "where": {
+        "parent": "card_1231"
+       }
+      }
+     },
+     {
+      "event": {
+       "types": [
+        "worker_done"
+       ],
+       "where": {
+        "parent": "card_720"
+       }
+      }
+     }
+    ]
+   },
+   "then": {
+    "target": "card:648",
+    "message": "【自动接棒】子卡已完工。请立即核收其产物与原始读数；未达标则同卡续派，达标则组织下一项已批准工作，并更新本卡现状。不得停在“已派工／已收口”，不得新建同形态卡。",
+    "wake": true,
+    "mode": "message"
+   }
+  },
+  {
+   "id": "root-auto-handoff-base",
+   "desc": "底座执行卡完工后自动唤醒 card_007 接棒，避免主卡正常收口后停摆",
+   "work": "work_073",
+   "active": true,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "worker_done"
+   ],
+   "window": "none",
+   "when": {
+    "any": [
+     {
+      "event": {
+       "types": [
+        "worker_done"
+       ],
+       "where": {
+        "parent": "card_007"
+       }
+      }
+     },
+     {
+      "event": {
+       "types": [
+        "worker_done"
+       ],
+       "where": {
+        "parent": "card_011"
+       }
+      }
+     },
+     {
+      "event": {
+       "types": [
+        "worker_done"
+       ],
+       "where": {
+        "parent": "card_057"
+       }
+      }
+     }
+    ]
+   },
+   "then": {
+    "target": "card:007",
+    "message": "【自动接棒】子卡已完工。请立即核收其产物与原始读数；未达标则同卡续派，达标则组织下一项已批准工作，并更新本卡现状。不得停在“已派工／已收口”，不得新建同形态卡。",
+    "wake": true,
+    "mode": "message"
+   }
+  },
+  {
+   "id": "root-auto-handoff-cardsystem",
+   "desc": "卡片系统执行卡完工后自动唤醒 card_009 接棒，避免主卡正常收口后停摆",
+   "work": "work_073",
+   "active": true,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "worker_done"
+   ],
+   "window": "none",
+   "when": {
+    "any": [
+     {
+      "event": {
+       "types": [
+        "worker_done"
+       ],
+       "where": {
+        "parent": "card_009"
+       }
+      }
+     },
+     {
+      "event": {
+       "types": [
+        "worker_done"
+       ],
+       "where": {
+        "parent": "card_564"
+       }
+      }
+     },
+     {
+      "event": {
+       "types": [
+        "worker_done"
+       ],
+       "where": {
+        "parent": "card_572"
+       }
+      }
+     }
+    ]
+   },
+   "then": {
+    "target": "card:009",
+    "message": "【自动接棒】子卡已完工。请立即核收其产物与原始读数；未达标则同卡续派，达标则组织下一项已批准工作，并更新本卡现状。不得停在“已派工／已收口”，不得新建同形态卡。",
+    "wake": true,
+    "mode": "message"
+   }
+  },
+  {
+   "id": "inspection/work_073/cc12-stage12-web-hourly",
+   "desc": "停用旧整点规则，由 cc12-halfhour-stage 每半小时接管。",
+   "work": "work_073",
+   "active": false,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "project_inspection_due"
+   ],
+   "window": "none",
+   "when": {
+    "all": [
+     {
+      "field": "trigger_data.type",
+      "value": "project_inspection_due"
+     },
+     {
+      "field": "trigger_data.card",
+      "value": "_harness_clock"
+     },
+     {
+      "field": "trigger_data.policy_id",
+      "value": "inspection/work_073/cc12-stage12-web-hourly"
+     },
+     {
+      "field": "trigger_data.assignment_id",
+      "value": "asg_277bd16b51a7"
+     }
+    ]
+   },
+   "then": {
+    "target": "card:coordination",
+    "message": "停用旧整点规则，由 cc12-halfhour-stage 每半小时接管。",
+    "wake": true,
+    "mode": "inspect",
+    "assignment_id": "asg_277bd16b51a7",
+    "trigger": "project_inspection_due",
+    "subject": "policy_id",
+    "card_ids": [],
+    "wake_when": "停用，不再起轮。",
+    "every": "1h",
+    "dedup_fields": [
+     "assignment_id",
+     "saved_at",
+     "scheduled_at"
+    ],
+    "coordinator_turn": true,
+    "signature": "3d17b361ea4e50156fdfb4c8183e5d0dcf88ac9f3a1e0dae5970dbac0588c860",
+    "saved_at": 1796613548.7886736
+   }
+  },
+  {
+   "id": "inspection/work_073/cc12-hourly-stage",
+   "desc": "停用旧整点规则，由 cc12-halfhour-stage 每半小时接管。",
+   "work": "work_073",
+   "active": false,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "project_inspection_due"
+   ],
+   "window": "none",
+   "when": {
+    "all": [
+     {
+      "field": "trigger_data.type",
+      "value": "project_inspection_due"
+     },
+     {
+      "field": "trigger_data.card",
+      "value": "_harness_clock"
+     },
+     {
+      "field": "trigger_data.policy_id",
+      "value": "inspection/work_073/cc12-hourly-stage"
+     },
+     {
+      "field": "trigger_data.assignment_id",
+      "value": "asg_277bd16b51a7"
+     }
+    ]
+   },
+   "then": {
+    "target": "card:coordination",
+    "message": "停用旧整点规则，由 cc12-halfhour-stage 每半小时接管。",
+    "wake": true,
+    "mode": "inspect",
+    "assignment_id": "asg_277bd16b51a7",
+    "trigger": "project_inspection_due",
+    "subject": "policy_id",
+    "card_ids": [],
+    "wake_when": "停用，不再起轮。",
+    "every": "1h",
+    "dedup_fields": [
+     "assignment_id",
+     "saved_at",
+     "scheduled_at"
+    ],
+    "coordinator_turn": true,
+    "signature": "9ff3dcb675007bb4da5145358dfdfcbb4990cc88a8b157797814e5e17b976b2f",
+    "saved_at": 1796613547.8767052
+   }
+  },
+  {
+   "id": "p_3093_done_wakes_648",
+   "desc": "card_3093（S9 G 门三条差集修复，写域 cmd/cardcolony/**）收口时唤醒 card_648——它读不到该卡（无父子线、无关系线），此前要靠根卡人工转告才有唤醒源；此策略补上这个信号缺口，使重编前置⑤（card_3093 已收口或终态）可被机械感知。",
+   "work": "work_073",
+   "active": true,
+   "scope": {
+    "kind": "card"
+   },
+   "watch": [
+    "worker_done"
+   ],
+   "window": "none",
+   "when": {
+    "event": {
+     "types": [
+      "worker_done"
+     ],
+     "where": {
+      "card_id": "card_3093"
+     }
+    }
+   },
+   "then": {
+    "target": "card:card_648",
+    "message": "【机制信号·非人工指令】card_3093「{card_title}」已完工回执。它写域＝cmd/cardcolony/**（进 exe 的后端源码），属重编前置⑤的判定对象。请当轮实读其终态与写域文件 mtime 后自行按既有五前置判是否齐备；本消息不替你判、也不构成放行。",
+    "wake": true,
+    "mode": "message"
+   }
+  },
+  {
+   "id": "inspection/work_073/cc12-halfhour-stage",
+   "desc": "按当期两个小阶段逐项核实际增量，每项只认实物与原始读数，不认\"已派卡／已解冻／已唤醒／已汇报\"。\n\n【一、服务与版本】47680 是否可达（地址／PID／health 原文／当前 exe 字节数与 dist 文件名）；dist 是否与当前源码同批。版本不一致即判\"现役半改树\"，不得据旧 exe 出验收结论。\n\n【二、第一小阶段（左栏／默认视图／新建项目）六步实况】①点\"＋新项目\"出现创建入口 ②提交后左列出现该项目 ③刷新后仍读回同一 work_id 且显示项目名（不是 w-<32hex>）④点项目头的\"＋\"建卡成功 ⑤在卡上建子卡成功并挂在父卡下 ⑥刷新后父子仍在、管理线仍在。每步给 URL／DOM或截图／HTTP 原文；缺哪步写缺哪步并写具名阻断与唯一责任卡。禁以\"源码已改、门禁绿\"替代换版后的真实复看。\n\n【三、假数据红线】mock、假返回、contract_only、前端自生成 work_id、200 空 root、\"未接线\"占位、证据用假项目未清——命中任一即判不通过，并要求清理。\n\n【四、第二小阶段（卡上对话）五环】投递归属／单卡 run 装配／真实模型调用／工具结果同卡同轮回带／对话记录读回。每环只认：47680 上一次 model_calls>0 的真实 run 及其 session/run/tool_call/record 四类 ID；组件测试或 QA 通过不算跑通。只报清到第几环。\n\n【五、UI 只认当前版本独立视觉验收】对照 docs/handoff/ 的 visual-spec.md、pages-and-interactions.md 与 assets 切片，逐条给 file:line 与实测读数，判一致／偏离／未取证；旧版本结论不许复用。\n\n【每轮硬动作】至少推进一件：哪条线既无新增实物又无具名依赖（须写依赖谁、怎么算解除），当轮就当无人负责，直接向原责任卡发令并要求核到真起跑；不发令必须写清为什么不必发。区分空壳：model_calls=0 且 wb_exec_done 的 tool_calls>0 属有产出，两者皆零才是空壳。",
+   "work": "work_073",
+   "active": true,
+   "scope": {
+    "kind": "work"
+   },
+   "watch": [
+    "project_inspection_due"
+   ],
+   "window": "none",
+   "when": {
+    "all": [
+     {
+      "field": "trigger_data.type",
+      "value": "project_inspection_due"
+     },
+     {
+      "field": "trigger_data.card",
+      "value": "_harness_clock"
+     },
+     {
+      "field": "trigger_data.policy_id",
+      "value": "inspection/work_073/cc12-halfhour-stage"
+     },
+     {
+      "field": "trigger_data.assignment_id",
+      "value": "asg_277bd16b51a7"
+     }
+    ]
+   },
+   "then": {
+    "target": "card:coordination",
+    "message": "按当期两个小阶段逐项核实际增量，每项只认实物与原始读数，不认\"已派卡／已解冻／已唤醒／已汇报\"。\n\n【一、服务与版本】47680 是否可达（地址／PID／health 原文／当前 exe 字节数与 dist 文件名）；dist 是否与当前源码同批。版本不一致即判\"现役半改树\"，不得据旧 exe 出验收结论。\n\n【二、第一小阶段（左栏／默认视图／新建项目）六步实况】①点\"＋新项目\"出现创建入口 ②提交后左列出现该项目 ③刷新后仍读回同一 work_id 且显示项目名（不是 w-<32hex>）④点项目头的\"＋\"建卡成功 ⑤在卡上建子卡成功并挂在父卡下 ⑥刷新后父子仍在、管理线仍在。每步给 URL／DOM或截图／HTTP 原文；缺哪步写缺哪步并写具名阻断与唯一责任卡。禁以\"源码已改、门禁绿\"替代换版后的真实复看。\n\n【三、假数据红线】mock、假返回、contract_only、前端自生成 work_id、200 空 root、\"未接线\"占位、证据用假项目未清——命中任一即判不通过，并要求清理。\n\n【四、第二小阶段（卡上对话）五环】投递归属／单卡 run 装配／真实模型调用／工具结果同卡同轮回带／对话记录读回。每环只认：47680 上一次 model_calls>0 的真实 run 及其 session/run/tool_call/record 四类 ID；组件测试或 QA 通过不算跑通。只报清到第几环。\n\n【五、UI 只认当前版本独立视觉验收】对照 docs/handoff/ 的 visual-spec.md、pages-and-interactions.md 与 assets 切片，逐条给 file:line 与实测读数，判一致／偏离／未取证；旧版本结论不许复用。\n\n【每轮硬动作】至少推进一件：哪条线既无新增实物又无具名依赖（须写依赖谁、怎么算解除），当轮就当无人负责，直接向原责任卡发令并要求核到真起跑；不发令必须写清为什么不必发。区分空壳：model_calls=0 且 wb_exec_done 的 tool_calls>0 属有产出，两者皆零才是空壳。",
+    "wake": true,
+    "mode": "inspect",
+    "assignment_id": "asg_277bd16b51a7",
+    "trigger": "project_inspection_due",
+    "subject": "policy_id",
+    "card_ids": [],
+    "wake_when": "发现以下任一情况需要统筹裁定或跨域处置时接手：①现役实例版本落后于源码、必须受控重编换版的裁定与回滚口径；②第一小阶段某步被真实缺陷阻断且无具名责任卡，需要指人并划写区；③第二小阶段某环缺的是配置／凭据／注入而无人负责，需要定唯一写者；④某卡整回合只清现状块或只做文书、无产品产出，需要纠正并改派；⑤出现 mock／假数据／假项目未清／200 空 root 冒充通过；⑥同一文件面出现双写者。",
+    "every": "30m",
+    "dedup_fields": [
+     "assignment_id",
+     "saved_at",
+     "scheduled_at"
+    ],
+    "coordinator_turn": true,
+    "signature": "6e1977953e3c7e37adad49fdd43091766a6906b1d5eb7de3425c184a16fabe42",
+    "saved_at": 1796613514.565422
+   }
+  },
+  {
+   "id": "p_648_rebuilt_wakes_3097",
+   "desc": "swap10 重编卡 card_3098 完工后唤醒复看卡 card_3097 核两条前提（已停用：card_648 已停止、不会再有完工事件，改由根卡在 swap10 回执后续派复看卡）。",
+   "work": "work_073",
+   "active": false,
+   "scope": {
+    "kind": "card"
+   },
+   "watch": [
+    "card_stopped",
+    "card_stopped_self"
+   ],
+   "window": "none",
+   "when": {
+    "event": {
+     "types": [
+      "card_stopped",
+      "card_stopped_self"
+     ],
+     "where": {
+      "card_id": "card_648"
+     }
+    }
+   },
+   "then": {
+    "target": "card:card_3097",
+    "message": "【机制信号·非人工指令】card_648 已停止。去核两条前提：①47680 `/` 引用的 asset 名与盘上 dist 同批且 ≠ swap9 旧 asset；②三道门禁 exit 原始读数。任一不满足仍停手报告。",
+    "wake": true,
+    "mode": "message"
    }
   }
  ]

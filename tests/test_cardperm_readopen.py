@@ -379,10 +379,8 @@ def test_tool_card_toolface_matches_its_perms():
                               # 镜头里可见；tool 卡型没挂 align 能力 ⇒ 真实下发面
                               # 被能力层摘掉（本测试只跑 _filter_by_category）。
                               "create_align",
-                              # [2026-11-09/11 追加件期望补登] list_cards（画线看全图，
-                              # 挂 read）、wait（挂 read）——注册时间早于此断言
-                              # 上次翻新，此前漏进期望集之外。
-                              "list_cards", "wait",
+                              # list_cards 挂 read（画线看全图）。
+                              "list_cards",
                               "web_search", "fetch_web"}
     # [worker 卡 2026-10-15 · C2 裁定] search 回归词表＝**预留机关**（worker 行占位码；
     # 仍无独立 search 工具、搜索由 web_search/fetch_web 承担，暂无消费方——

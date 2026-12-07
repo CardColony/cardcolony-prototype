@@ -54,13 +54,6 @@ ENV_NO_AUTO = "ECO_NO_AUTO_REVIEW"
 #: 不私记台账（卡面是唯一权威事实源）。
 VENUE_GRANT: frozenset[str] = frozenset({"approve", "reject"})
 
-#: 只读但**席位绝不需要**的件——从场授面剔除。
-#: ``wait``：等下一席/等正卡交回是**场自己的事**（席位一个一个叫）；
-#: 席位要等的东西只有它离席后才会发生，它等＝占住整场空转
-#: （11-14 实案：fn_001 投完票原地 wait 烧 11 轮 20 分钟，等一个
-#: 被它自己占住的空位）。
-_SEAT_DENY: frozenset[str] = frozenset({"wait"})
-
 _RUNNING: set[str] = set()
 _STEP_RELEASED: dict[str, Future] = {}
 _STEP_LOCK = Lock()
@@ -1283,7 +1276,7 @@ async def _seat_turn(work_id: str, review_id: str, seat: str,
 
 
 def _seat_toolface() -> set[str]:
-    """场授面＝**全部只读件** ∪ {approve, reject} − _SEAT_DENY。
+    """场授面＝**全部只读件** ∪ {approve, reject}。
 
     「席位自己的能力上限」已由 `build_tool_schemas(act_as)` 收窄——这个集合
     只是场的**许可上限**：在场内，读+表态；写产物/通信/建卡一律不在场。
@@ -1293,7 +1286,7 @@ def _seat_toolface() -> set[str]:
 
     readonly = {n for n, d in card_tools.TOOL_REGISTRY.items()
                 if getattr(d, "readonly", False)}
-    return (set(readonly) - _SEAT_DENY) | set(VENUE_GRANT)
+    return readonly | VENUE_GRANT
 
 
 async def _seat_mandate(work_id: str, review_id: str, seat: str,

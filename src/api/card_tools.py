@@ -326,9 +326,6 @@ TOOL_SWITCH: dict[str, str] = {
     "plan_remove": policy.SWITCH_PLAN,
     "plan_modify": policy.SWITCH_PLAN,
     "step_complete": policy.SWITCH_PLAN,
-    # [等待工具 2026-11-10] wait 挂 read——零副作用的时间件（与 report 同口径：
-    # 完备性不变量要求映射，语义上「原地停」不读不写不落存储，挂最通用的开关）。
-    "wait": policy.SWITCH_READ,
 }
 
 # [T12-R3] 工具表基准版本化固化：工具集/schema 变更须递增版本号并对账基准指纹。
@@ -396,7 +393,9 @@ TOOL_SWITCH: dict[str, str] = {
 #   递增**：read_memory 增 cursor（锚点索引分页，20条/页，游标绑卡/筛选/
 #   索引版本）；memory_expand 增 section/revision，page 改字符偏移语义，
 #   回执带 coverage/fragments/missing/has_more/next_page。
-TOOL_TABLE_VERSION = "tools-tc-33"
+# tools-tc-34：read_card 的需求正稿目录、版本校验与分段续读。
+# tools-tc-35：移除 wait。
+TOOL_TABLE_VERSION = "tools-tc-35"
 
 
 # ============================================================
@@ -576,7 +575,8 @@ def _activity_ago(ts_text: str) -> str:
         return ""
 
 
-def _card_activity(work_id: str, card_id: str, meta: dict[str, Any]) -> str:
+def _card_activity(work_id: str, card_id: str, meta: dict[str, Any], *,
+                   relative_time: bool = True) -> str:
     """给上级看的一行活性：**在不在跑 · 最后一条信息的状态 · 已跑轮次**。
 
     [上级可见性 2026-10-19 · permexp] 用户裁定：上级看不见下属在干什么 ⇒ 只能看
@@ -669,7 +669,7 @@ def _card_activity(work_id: str, card_id: str, meta: dict[str, Any]) -> str:
         else:
             label = "未跑过回合" if not running else ""
         if label:
-            ago = _activity_ago(ts_text)
+            ago = _activity_ago(ts_text) if relative_time else ""
             parts.append(f"{label}（{ago}）" if ago else label)
     except Exception:  # noqa: BLE001 活性是增益信息，读不到不阻断 read_card
         pass
@@ -947,6 +947,92 @@ def _ranged_block_reply(target_id: str, title: str, label: str,
             "content": content}
 
 
+_REQUIREMENTS_PAGE_LINES = 80
+_REQUIREMENTS_PAGE_BYTES = 12 * 1024
+_REQUIREMENTS_OUTLINE_ROWS = 24
+
+
+def _requirements_read(target_id: str, title: str, text: str,
+                       arguments: dict[str, Any], *, block: str = "需求文档") -> dict[str, Any]:
+    """Read a requirements document with versioned line and character offsets."""
+    from .doc_locator import _heading_index, doc_fingerprint
+
+    version = doc_fingerprint(text)
+    if arguments.get("version") and arguments["version"] != version:
+        label = "需求正稿" if block == "需求文档" else block
+        return err("stale", f"{label}已换版，请重新读取目录或从第一页开始。")
+    rows = text.split("\n") if text else []
+    total = len(rows)
+    try:
+        start = int(arguments.get("para_start", 1))
+        end = int(arguments.get("para_end") or total)
+        offset = int(arguments.get("offset", 0))
+    except (TypeError, ValueError, OverflowError):
+        return err("validation", "para_start、para_end、offset 必须是整数。")
+    if start < 1 or start > max(total, 1):
+        return err("validation", f"para_start={start} 超出范围：该块共 {total} 行")
+    if offset < 0 or offset > (len(rows[start - 1]) if total else 0):
+        return err("validation", "offset 超出起始行，请使用上次回执给出的 next。")
+    if arguments.get("offset") and not arguments.get("version"):
+        return err("validation", "按 offset 续读须带上同页的 version。")
+    cursor = {"card_id": target_id, "block": block, "version": version}
+    result = {**cursor, "title": title, "total_lines": total}
+    if arguments.get("view") == "outline":
+        if offset:
+            return err("validation", "目录通过 para_start 翻页。")
+        heads = [(line, level, label) for line, level, label in _heading_index(rows)
+                 if line >= start][:_REQUIREMENTS_OUTLINE_ROWS + 1]
+        locations = [
+            {"line": line, "end_line": heads[i + 1][0] - 1 if i + 1 < len(heads) else total,
+             "level": level, "title": label[:120]}
+            for i, (line, level, label) in enumerate(heads[:_REQUIREMENTS_OUTLINE_ROWS])
+        ]
+        next_page = ({**cursor, "view": "outline", "para_start": heads[-1][0]}
+                     if len(heads) > _REQUIREMENTS_OUTLINE_ROWS else None)
+        return {**result, "locations": locations, "next": next_page,
+                "read": {**cursor, "para_start": start} if total else None}
+    if not total:
+        return {**result, "read_lines": "0-0", "next": None, "content": ""}
+    end = max(start, min(end, total))
+    budget = _REQUIREMENTS_PAGE_BYTES
+    chunks: list[str] = []
+    line, char = start, offset
+    last_line = start
+    while line <= min(end, start + _REQUIREMENTS_PAGE_LINES - 1):
+        piece = rows[line - 1][char:] + ("\n" if line < end else "")
+        size = (len(json.dumps(piece, ensure_ascii=False).encode("utf-8")) - 2
+                if len(piece) <= budget else budget + 1)
+        if size > budget:
+            if not chunks:
+                # A single huge line can be read in exact character fragments.
+                lo, hi = 1, min(len(piece), budget)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if len(json.dumps(piece[:mid], ensure_ascii=False).encode("utf-8")) - 2 <= budget:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                chunks.append(piece[:lo])
+                char += lo
+            break
+        chunks.append(piece)
+        budget -= size
+        last_line = line
+        line += 1
+        char = 0
+    next_page = ({**cursor, "para_start": line, "para_end": end,
+                  **({"offset": char} if char else {})} if line <= end else None)
+    return {**result, "read_lines": f"{start}-{last_line}", "offset": offset,
+            "next": next_page, "content": "".join(chunks)}
+
+
+def _requirements_preview(target_id: str, title: str, text: str) -> dict[str, Any]:
+    page = _requirements_read(target_id, title, text, {})
+    content = page.pop("content")
+    return {"需求文档": content,
+            **({"需求文档分页": page} if page["next"] is not None else {})}
+
+
 async def _h_read_card(work_id: str, current_id: str,
                        arguments: dict[str, Any],
                        cards: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -1021,6 +1107,13 @@ async def _h_read_card(work_id: str, current_id: str,
     # 按行区间只回一段。整块回在 8 万 token 文档上是「一次调用上 8 万 token
     # 的线」——编辑器报错已给行号，这里给按行取文的通道。
     want_block = str(arguments.get("block") or "").strip()
+    view = arguments.get("view")
+    versioned = bool(view or arguments.get("version") or arguments.get("offset"))
+    if view not in (None, "", "outline"):
+        return err("validation", "view 可选 outline（需求目录）。")
+    if (versioned and _BLOCK_READ_ALIASES.get(want_block)
+            not in ("requirements", "requirements_draft")):
+        return err("validation", "目录、版本和字符偏移用于需求文档或本卡需求草稿。")
     if want_block:
         field = _BLOCK_READ_ALIASES.get(want_block)
         if field is None:
@@ -1031,10 +1124,18 @@ async def _h_read_card(work_id: str, current_id: str,
         # 角色/职能卡是结构化卡面（上面已早返），走到这里必是普通三区块卡。
         if line == "relation" and field != "requirements":
             return err("denied", "关系线只读对外信息：block 只可取「需求文档」。")
+        if field == "requirements":
+            return _requirements_read(
+                target_id, str(result["meta"].get("title") or ""),
+                str(body.get(field) or ""), arguments)
         if field == "requirements_draft":
             if target_id != current_id:
                 return err("denied", "「需求文档·草稿」只能读自己的卡。")
             text = str(result["meta"].get("requirements_draft") or "")
+            if versioned:
+                return _requirements_read(
+                    target_id, str(result["meta"].get("title", "")), text, arguments,
+                    block=_BLOCK_READ_LABELS[field])
         else:
             text = str(body.get(field) or "")
         reply = _ranged_block_reply(
@@ -1049,7 +1150,9 @@ async def _h_read_card(work_id: str, current_id: str,
     # 其他树→rulings），而 workspace.js 早在 2026-10-22 就统一成「需求文档、不分树」
     # ⇒ 分叉是死代码，删掉。另外键名原来给英文（使命/现状却是中文），
     # 模型读卡看到 `requirements` 会与「需求文档」对不上，故统一成中文键。
-    third_key = "需求文档"
+    requirements = _requirements_preview(
+        target_id, str(result["meta"].get("title") or ""),
+        str(body.get("requirements") or ""))
     # [关系治理 2026-10-30] 关系线只给**对外信息**（需求文档；接口/文档信息将来并入这里）。
     # 使命＝"它为什么存在"、现状＝"它现在什么样"，那是父子线才给的——
     # 关系线只说明"我消费它的什么 / 我动会波及它什么"。
@@ -1063,8 +1166,7 @@ async def _h_read_card(work_id: str, current_id: str,
             # [relations_in 2026-11-01 · 用户令「谁依赖我应该在对方卡面上，
             # 需要知道的不只是它自己」] 入边也是对外信息的一部分。
             "relations_in": result["meta"].get("relations_in") or [],
-            third_key: _cap_block_text(body.get("requirements", ""),
-                                       "需求文档", target_id),
+            **requirements,
         }
     _status_capped = _cap_block_text(body.get("status_block", ""),
                                      "现状", target_id)
@@ -1091,8 +1193,7 @@ async def _h_read_card(work_id: str, current_id: str,
         "body": _status_capped,
         "使命": _cap_block_text(body.get("mission", ""), "使命", target_id),
         "现状": _status_capped,
-        third_key: _cap_block_text(body.get("requirements", ""),
-                                   "需求文档", target_id),
+        **requirements,
         # [2026-11-01 · 用户令「草稿不进上下文，只有正稿常驻」] 草稿仍可
         # 按需自读（改它的入口是 edit_requirements，评审材料另走评审通道）：
         # 仅当自己读自己且有草稿时附，读别人的卡不给。
@@ -3160,6 +3261,10 @@ async def _h_edit_card(work_id: str, current_id: str,
            "occurrences": hits, "replaced": hits if replace_all else 1,
            "at_line": at_line,
            "before": before_snip, "after": str(new), **payload}
+    if field_override == "requirements_draft":
+        # Private material for the draft receipt. The writer reports which
+        # source it edited and which text it read back after the write.
+        out["_draft_edit"] = (text, new_text, (result.get("meta") or {}).get(field_override))
     if matched == "normalized":
         # 归一化命中：old_string 与卡面原文**并不相等**（标点编码不同）。
         # 必须说清，否则模型会以为卡面写的就是它抄的那一版，以后引用就错。
@@ -4710,8 +4815,9 @@ TOOL_REGISTRY: dict[str, ToolDef] = {
                 "只能读取你有权访问的卡。"
                 "全卡或现状会附执行活性（最近确认工具、最近确认文件变更，含回合与来源）。"
                 "字段为空表示没有可核实的回执。"
-                "大块默认只回前段（截到行边界并给出共多少行）；要看其中一块的指定行段："
-                "带 block=块名＋para_start/para_end（1 起、闭区间），不必整块回读。"
+                "需求正稿按页返回。本卡草稿也可带 view=outline 或 version 读取。"
+                "用 view=outline 查目录，再按 para_start/para_end（1 起、闭区间）读原文。"
+                "有 next 时将其中参数原样用于续读，version 校验可防止跨版本拼页。"
             ),
 
             "parameters": {
@@ -4723,7 +4829,13 @@ TOOL_REGISTRY: dict[str, ToolDef] = {
                     "para_start": {"type": "integer",
                                    "description": "块内起始行号（1 起，需带 block），缺省 1"},
                     "para_end": {"type": "integer",
-                                 "description": "块内结束行号（闭区间，需带 block），缺省到块末"},
+                                 "description": "块内结束行号（闭区间，需带 block），缺省读到块末或返回 next"},
+                    "view": {"type": "string", "enum": ["outline"],
+                             "description": "需求正稿或本卡草稿的标题目录与行号"},
+                    "version": {"type": "string",
+                                "description": "需求文档版本，取目录、改稿回执或上一页"},
+                    "offset": {"type": "integer", "minimum": 0,
+                               "description": "需求文档起始行内的字符偏移，按 next 原样传入"},
                 },
                 "required": ["card_id"],
             },
@@ -6083,42 +6195,72 @@ async def _h_edit_requirements(work_id: str, current_id: str,
     out = await _h_edit_card(work_id, current_id, args, cards,
                              forced_block="需求文档",
                              field_override="requirements_draft")
-    if isinstance(out, dict) and out.get("ok"):
-        # [草稿回执减肥 2026-11-14 · 用户裁定「改前轮内一次、改后只给动过的那块」]
-        # 改前＝草稿全行号稿（本轮首次编辑给一次，此后块目即可定位）；
-        # 改后＝触及的 `### ` 块带**全稿行号**正文＋全稿块目——
-        # 不再回吐两份全文。行号口径与 _h_edit_card 行模式（split("\n")）一致。
-        card = await card_store.read_card(work_id, args["card_id"])
+    edit = out.pop("_draft_edit", None)
+    if edit is None:
+        return out
+
+    from .doc_locator import doc_fingerprint
+
+    before, written, draft = edit
+    target_id = args["card_id"]
+    if not isinstance(draft, str):
+        card = await card_store.read_card(work_id, target_id)
         draft = str((card.get("meta") or {}).get("requirements_draft") or "")
-        _lo = int(out.get("at_line") or 1)
-        _new_rows = str(out.get("after") or "").count("\n") + 1
-        _old_rows = str(out.get("before") or "").count("\n") + 1
-        _hi = _lo + max(_new_rows, _old_rows) - 1
-        if int(out.get("occurrences") or 1) > 1 and str(out.get("after") or ""):
-            # replace_all 多处改动：触及块按新串在全稿的实际落点取并集。
-            _pos = [m.start() for m in re.finditer(
-                re.escape(str(out["after"])), draft)]
-            if _pos:
-                _lns = [draft[:p].count("\n") + 1 for p in _pos]
-                _lo = min(_lo, min(_lns))
-                _hi = max(_hi, max(
-                    ln + str(out["after"]).count("\n") for ln in _lns))
-        toc, touched = _draft_block_view(draft, _lo, _hi)
-        _all_blocks = _req_block_ranges(draft)
-        _touched_all = all(not (b < _lo or a > _hi) for _, a, b in _all_blocks)
-        # 触及即全稿（典型：空草稿首次整篇写入）——内容本就是它刚写的，
-        # 不再回显一遍，块目即改动面。
+    run_id = _TOOL_RUN_ID.get()
+    key = (work_id, current_id, target_id, run_id)
+    previous = _DRAFT_RECEIPTS.pop(key, None) if run_id else None
+    version = doc_fingerprint(draft)
+    out["draft_version"] = version
+    can_read_draft = (current_id == target_id
+                      and _exec_perm_gate(current_id, "read_card", cards) is None)
+    if can_read_draft:
+        out["draft_read"] = {"card_id": target_id, "block": "需求文档·草稿", "version": version}
+    if written != draft:
+        out["note"] = (str(out.get("note") or "") + "\n"
+                       "草稿在回读时已换版，请以当前版本重新定位。").strip()
+        return out
+
+    lo = int(out["at_line"])
+    old_end = lo + out["before"].count("\n")
+    new_end = lo + out["after"].count("\n")
+    first, last = lo, max(old_end, new_end)
+    if out["replaced"] > 1 and out["after"]:
+        locations = [draft.count("\n", 0, match.start()) + 1
+                     for match in re.finditer(re.escape(out["after"]), draft)]
+        if locations:
+            first = min(first, locations[0])
+            last = max(last, locations[-1] + out["after"].count("\n"))
+    rows = draft.split("\n")
+    first = min(first, len(rows))
+    blocks = _req_block_ranges(draft)
+    affected = [block for block in blocks if block[1] <= last and block[2] >= first]
+    section = affected[0] if len(affected) == 1 and affected[0][0] else None
+    old_section = previous[1] if previous else None
+    compact = (can_read_draft and len(affected) < len(blocks) and previous is not None
+               and old_section is not None and section is not None
+               and previous[0] == doc_fingerprint(before) and old_section[:2] == section[:2]
+               and out["replaced"] == 1 and lo > section[1]
+               and old_end <= old_section[2] and new_end <= section[2]
+               and len("\n".join(rows[section[1] - 1:section[2]]).encode("utf-8"))
+               > _REQUIREMENTS_PAGE_BYTES)
+    out["需求文档·草稿·块目"] = "\n".join(
+        f"- {name or '（整篇）'}：第 {a}-{b} 行" for name, a, b in blocks)
+    if compact:
+        out["draft_base_version"] = previous[0]
+        out["draft_read"].update(para_start=section[1], para_end=section[2])
         out["需求文档·草稿·改动块"] = (
-            "（改动面＝全稿，见块目与行号稿）" if _touched_all else touched)
-        out["需求文档·草稿·块目"] = toc
-        _rid = _TOOL_RUN_ID.get()
-        if not _rid or _rid not in _DRAFT_BASELINE_SENT:
-            if _rid:
-                _DRAFT_BASELINE_SENT[_rid] = None
-                while len(_DRAFT_BASELINE_SENT) > _DRAFT_BASELINE_CAP:
-                    del _DRAFT_BASELINE_SENT[
-                        next(iter(_DRAFT_BASELINE_SENT))]
-            out["需求文档·草稿（行号）"] = context_regions._number_lines(draft)
+            f"重复章节「{section[0]}」的完整正文可用 read_card 传入 draft_read 回读。"
+            "本次具体改动见 at_line、before 和 after。")
+    elif len(affected) == len(blocks):
+        out["需求文档·草稿·改动块"] = "（改动面＝全稿，见块目）"
+    else:
+        out["需求文档·草稿·改动块"] = _draft_block_view(rows, affected)
+    if previous is None:
+        out["需求文档·草稿（行号）"] = context_regions._number_lines(draft)
+    if run_id:
+        _DRAFT_RECEIPTS[key] = (version, section)
+        if len(_DRAFT_RECEIPTS) > _DRAFT_RECEIPT_CAP:
+            del _DRAFT_RECEIPTS[next(iter(_DRAFT_RECEIPTS))]
     return out
 
 
@@ -6136,8 +6278,8 @@ def _req_block_names(lines: list[str], heads: list[int]) -> str:
 # 旧形：edit_requirements 每改一处回吐**两份**草稿全文（plain + 行号版）——
 # 63K 草稿改 10 处 ≈ 130 万字符回执，改到一半上下文全被回执吃掉。
 # 新形：
-#   - 「改前」＝草稿全行号稿——**本轮（pair_id）第一次**草稿编辑给一次；
-#   - 「改后」＝只给触及的 `### ` 块带行号正文＋全稿块目（导航，不含正文）。
+#   - 每轮对每份草稿的首次编辑附全行号稿。
+#   - 后续附触及章节和全稿块目。同一大章节连续改时附本次改动与带版本的回读入口。
 # 轮标记经 contextvar 由 message_runner.step() 每轮 set——工具派发的唯一
 # 收口，deliver/auto/评审等驱动路全过它。无标记的路径（测试直调等）照旧
 # 每次都给基线（保守，不退化）。
@@ -6230,9 +6372,9 @@ def _vote_expect_for(review_id: str, current_id: str) -> dict:
             "target": str(mat.get("target") or "")}
 
 
-#: 本轮已发过「草稿全行号基线」的 run_id 登记（有界 LRU，防长跑进程累积）。
-_DRAFT_BASELINE_SENT: dict[str, None] = {}
-_DRAFT_BASELINE_CAP = 512
+# 本轮各草稿的最近一次回执版本和章节范围（按使用顺序有界）。
+_DRAFT_RECEIPTS: dict[tuple[str, str, str, str], tuple[str, tuple[str, int, int] | None]] = {}
+_DRAFT_RECEIPT_CAP = 512
 
 
 def _req_block_ranges(text: str) -> list[tuple[str, int, int]]:
@@ -6251,28 +6393,18 @@ def _req_block_ranges(text: str) -> list[tuple[str, int, int]]:
     return out
 
 
-def _draft_block_view(text: str, lo: int, hi: int) -> tuple[str, str]:
-    """(块目文本, 触及块带行号正文)。``lo``/``hi``＝改动触及行区（新稿坐标，
-    1 起含两端）——与 ``_h_edit_card`` 的 split("\\n") 行号同口径。"""
-    lines = text.split("\n")
-    total = len(lines)
-    lo = max(1, min(lo, total))
-    hi = max(lo, min(hi, total))
-    blocks = _req_block_ranges(text)
-    toc = "\n".join(
-        f"- {name or '（整篇）'}：第 {a}-{b} 行" for name, a, b in blocks)
-    width = max(2, len(str(total)))
+def _draft_block_view(lines: list[str], blocks: list[tuple[str, int, int]]) -> str:
+    """Return the selected sections with document-wide line numbers."""
+    width = max(2, len(str(len(lines))))
     parts: list[str] = []
-    for name, a, b in blocks:
-        if b < lo or a > hi:
-            continue
+    for _, a, b in blocks:
         # 行号保持**全稿坐标**（lines=/insert_after 按全稿定位），不从块内重起。
         seg = "\n".join(
             (f"{i:>{width}}│ {lines[i - 1]}" if lines[i - 1].strip()
              else f"{i:>{width}}│")
             for i in range(a, b + 1))
         parts.append(seg)
-    return toc, "\n\n".join(parts)
+    return "\n\n".join(parts)
 
 
 async def _h_append_requirement(work_id: str, current_id: str,
@@ -7930,29 +8062,32 @@ async def _h_report_up(work_id: str, current_id: str,
     text = f"【汇报·{title}({current_id})】\n{content}"
 
     from . import message_runner as _mr
+    coordination_msg_id = str(arguments.get("_coordination_msg_id") or "")
+    reply_to = task_id or coordination_msg_id
     _delivered: list[dict[str, Any]] = []
     _pending: list[dict[str, Any]] = []
+    coordination_evidence = None
     if parent:
         _mid = ""
         try:
             _rec = await session_facade.append_card_message(
                 work_id, parent, from_card=current_id, text=text,
                 msg_type="msg_report",
-                # [回执对账 2026-11-20] 带原派工 ID——declare_wait 核对认它。
-                reply_to=task_id,
+                reply_to=reply_to,
                 **({"extra": {"task_outcome": task_outcome}} if task_outcome else {}))
             _mid = str((_rec or {}).get("msg_id") or "")
             # [返工①] 会话块已落盘即绑定（投递失败也不撤销收件事实）
-            _coord_mid = str(arguments.get("_coordination_msg_id") or "")
-            if _coord_mid and _mid:
+            if coordination_msg_id and _mid:
                 try:
                     from . import coordination_runner as _cr
-                    await _cr.bind_execution_evidence(
+                    bound = await _cr.bind_execution_evidence(
                         work_id, current_id,
-                        coordination_msg_id=_coord_mid, reply_msg_id=_mid,
-                        reply_to=task_id, from_card=current_id, content=content,
+                        coordination_msg_id=coordination_msg_id, reply_msg_id=_mid,
+                        reply_to=reply_to, from_card=current_id, content=content,
                         receipt_card=str(parent or ""),
                         receipt_session=str(_rec.get("session") or ""))
+                    if bound.get("ok"):
+                        coordination_evidence = {"msg_id": coordination_msg_id, "reply_msg_id": _mid}
                 except Exception as exc:  # noqa: BLE001 绑定失败不挡汇报主路
                     logger.debug("[report_up] 执行证据绑定跳过: %s", exc)
             # [2026-11-08] await 拿真回执（改前 _spawn_tracked 起完就走，「delivered」
@@ -7986,7 +8121,7 @@ async def _h_report_up(work_id: str, current_id: str,
                 work_id, _creator, from_card=current_id,
                 text=f"【汇报·{title}({current_id})·抄送创建者】\n{content}",
                 msg_type="msg_report",
-                reply_to=task_id)
+                reply_to=reply_to)
             _cmid = str((_crec or {}).get("msg_id") or "")
             _cok = await _mr.deliver_now(
                 work_id, _creator,
@@ -8005,6 +8140,8 @@ async def _h_report_up(work_id: str, current_id: str,
         and _creator != current_id and _creator in cards else [])
     out = {"card_id": current_id, "delivered": _delivered,
            "recipients": _recipients}
+    if coordination_evidence:
+        out["coordination_evidence"] = coordination_evidence
     if _pending:
         out["pending"] = _pending
         out["note"] = ("部分汇报已写入对方会话历史，但未能唤起其回合"
@@ -9286,8 +9423,8 @@ TOOL_REGISTRY["edit_requirements"] = ToolDef(
                         'replace_all=true）；**块还空着时给空串＝首次写入**；②lines / insert_after 按行——lines="12" '
                         '或 "12-15" 替换该区间，insert_after=12 在第 12 行后插入。\n'
                         '## 回执\n'
-                        '带改了第几行、改前改后片段、改动块的带行号正文与全稿块目（哪块在第几行到哪行）；'
-                        '本轮第一次编辑另附全行号稿做基线——定位信息足够，不用再 read_card 回读。',
+                        '带改动行号、改前改后片段、改动块与全稿块目。本轮首次编辑该稿另附全行号稿。'
+                        '连续改同一大章节时只回本次改动，需要该章原文时把 draft_read 交给 read_card 并按 next 续读。',
          'parameters': {'type': 'object',
                         'properties': {'card_id': {'type': 'string',
                                                    'description': '目标卡 id（缺省＝当前卡）'},
@@ -10376,142 +10513,6 @@ TOOL_REGISTRY["set_function_duty"] = ToolDef(
 )
 
 
-# ============================================================
-# [等待工具 2026-11-10] wait：门式等待（gate-wait）——本轮原地停 N 秒。
-#
-# 形态照 codex `sleep` / dsh `job_output(wait)` / mcode「等」的收敛结论抄：
-#   · 上限钳制而不是拒绝（dsh-plugin-sleep：超帽按帽算、回执标 clamped）；
-#   · 可被中断——分段睡、段间看 停止置位/插话队列，有事提前返回
-#     （dsh job_output「wait 遇 user steer 提前结束」同款语义；
-#     pending_stop 只**看**不消费——消费是 check_control 的专权）；
-#   · 回执自报家底：requested/waited/clamped/ended_early/early_reason——
-#     模型按它决定「接着等还是先看那条消息」。
-# ============================================================
-_WAIT_MAX_SECONDS = 600.0
-
-
-async def _h_wait(work_id: str, current_id: str,
-                  arguments: dict[str, Any],
-                  cards: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    if "child_card" in arguments or "task" in arguments or "timeout_seconds" in arguments:
-        return await _wait_for_dispatch(work_id, current_id, arguments)
-    try:
-        req = float(arguments.get("seconds"))
-    except (TypeError, ValueError):
-        return err("validation", "seconds 须为数字（单位：秒）")
-    if req <= 0:
-        return err("validation", "seconds 须大于 0")
-    reason = str(arguments.get("reason") or "")[:200]
-    target = min(req, _WAIT_MAX_SECONDS)
-    from . import control as _control, steer as _steer  # 延迟导入破环（同 :4980 例）
-    import time as _time
-    start = _time.monotonic()
-    early = ""
-    while True:
-        left = target - (_time.monotonic() - start)
-        if left <= 0:
-            break
-        await asyncio.sleep(min(1.0, left))
-        if _control.pending_stop(work_id, current_id):
-            early = "stopped"
-            break
-        if _steer.pending_steer(work_id, current_id) > 0:
-            early = "steered"
-            break
-    return {
-        "requested_seconds": req,
-        "waited_seconds": round(_time.monotonic() - start, 1),
-        "clamped": req > _WAIT_MAX_SECONDS,
-        "ended_early": bool(early),
-        "early_reason": early,          # ""=睡满；"steered"=有插话；"stopped"=人工停止
-        "reason": reason,
-    }
-
-
-async def _wait_for_dispatch(work_id: str, current_id: str,
-                             arguments: dict[str, Any]) -> dict[str, Any]:
-    import math
-    import time
-    from ..goal import wait_store
-    from ..goal.service import get_service
-
-    if not wait_store.enabled(work_id) or not (
-            card_store._meta_of(work_id, current_id) or {}).get("auto_mode"):
-        return err("denied", "当前卡未启用自动派工等待")
-    if "seconds" in arguments:
-        return err("validation", "seconds 是短时等待，派工等待请用 timeout_seconds")
-    child = str(arguments.get("child_card") or "").strip()
-    task = str(arguments.get("task") or "").strip()
-    if not child or child == current_id or (
-            card_store._meta_of(work_id, child) or {}).get("parent") != current_id:
-        return err("validation", "child_card 必须是本卡的直接子卡")
-    deadline = None
-    if "timeout_seconds" in arguments:
-        try:
-            seconds = float(arguments["timeout_seconds"])
-            if not math.isfinite(seconds) or seconds <= 0:
-                raise ValueError
-        except (TypeError, ValueError, OverflowError):
-            return err("validation", "timeout_seconds 须为有限正数")
-        deadline = time.time() + seconds
-        try:
-            datetime.fromtimestamp(deadline)
-        except (OSError, OverflowError, ValueError):
-            return err("validation", "timeout_seconds 超出可记录的日期范围")
-    goal = await get_service().get(work_id, current_id)
-    if goal is None or goal.phase != "active" or goal.activation != "armed":
-        return err("validation", "本卡没有可自动续跑的目标")
-    dispatches = wait_store.resolve_dispatch(
-        work_id, current_id, child, task=task, goal_id=goal.id, revision=goal.revision)
-    if len(dispatches) != 1:
-        return err("validation", "当前目标版本下无法唯一核实原派工；请填写正确的派工消息编号")
-    dispatch = dispatches[0]
-    rec = wait_store.declare(
-        work_id, current_id, goal_id=goal.id, revision=goal.revision,
-        task_id=wait_store._field(dispatch, "msg_id"), from_card=child,
-        note=str(arguments.get("reason") or ""), dispatch=dispatch, deadline_at=deadline)
-    if (rec.get("satisfied") or {}).get("resumed"):
-        return err("validation", "这笔派工的等待已恢复过，请先处理相应回执")
-    return ok_({"mode": "dispatch", "wait_id": rec["wait_id"], "child_card": child,
-                "task": rec["task_id"], "deadline_at": rec.get("deadline_at"),
-                "reason": rec["note"]})
-
-
-TOOL_REGISTRY["wait"] = ToolDef(
-    schema={
-        "name": "wait",
-        "description": (
-            "原地等待 N 秒后继续本轮（上限 600 秒，超出按 600 算并在回执标 "
-            "clamped）。需要「等」的场景用：等服务起好、退避重试、窗口期。"
-            "期间若有插话或人工停止会**提前结束**并在回执注明原因——"
-            "看到 ended_early 先处理那条消息，别接着等。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "seconds": {"type": "number",
-                            "description": "等待秒数（>0，上限 600）"},
-                "reason": {"type": "string",
-                           "description": "等待原因（可选，回执回显）"},
-            },
-            "required": ["seconds"],
-        },
-    },
-    handler=_h_wait,
-    readonly=True,
-    doc=ToolDoc(
-        group="治理",
-        scene="需要原地等一段时间再动手：等外部条件成熟（服务起好、退避重试、"
-              "窗口期），或等兄弟卡跑一段再回头看。",
-        usage="wait(seconds, reason?)：本轮原地停 seconds 秒（上限 600，超出按 "
-              "600 算）。**这是「等」不是「查」**——等的是「某张卡完工」就走"
-              "通信唤醒或 await_children，别用 wait 轮询代替看结果；期间有"
-              "插话/人工停止会提前结束，回执写明原因，看到 ended_early 先处理"
-              "那条消息。",
-        effect=ToolEffect(sink="none"),
-    ),
-)
-
 # [T11-T10] 只读工具白名单（2026-10-31 起折叠已整体移除，白名单只剩
 # 「只读工具」这层语义本身：能力提升/权限判定仍消费它）。
 # 白名单是「工具的属性」，属性跟工具住一起（方案自拍 #15）；落点＝工具定义处。
@@ -10954,58 +10955,11 @@ _MUST_ROUND_DROP: frozenset[str] = frozenset({
 #: 还原到旧版——那能绕过「需求文档只写确定需求」这条，所以不给自动子卡。
 _AUTO_LADDER_DROP: frozenset[str] = frozenset({"edit_card"})
 
-#: 派工两件：**开干活的子卡**。非正稿的子卡拿不到这两件。
-#: [差事卡 2026-11-01] create_deploy_card 有意**不在**此列：正稿闸拦的是
-#: 「没合同就开工」——而 PM 差事本身就是立合同的动作（staff_pm 递话叫它
-#: 召 PM 写草稿，闸了这条链就断了）；QA 差事没合同验无可验，无害。
-#: [2026-11-04 · 用户令「没有需求文档不需要卡死不许派工，不许开干活的子卡
-#: 就可以了」] `direct` 移出本闸——它指挥的是**已有**子树，不是开新工；
-#: 且闸它自相矛盾：①子卡只能靠被闸的 create_* 造出来，没正稿的卡根本
-#: 没有 direct 对象可指；②continue_task/sync 等更狠的指挥通道从不入闸；
-#: ③需求修订期（in_review）恰好是最需要指挥在跑子树的时机。
-_REQUIREMENTS_GATED_TOOLS: frozenset[str] = frozenset(
-    {"create_card", "create_worker_card"})
-_REQUIREMENTS_GATED_CARD_TYPES = frozenset({"sub_project", "topic"})
-
-
-def _requirements_gate_closed(meta: dict[str, Any]) -> bool:
-    return (meta.get("card_type") in _REQUIREMENTS_GATED_CARD_TYPES
-            and meta.get("requirements_state") != "approved")
-
-
-def _apply_requirements_gate(tools: list[dict[str, Any]], card_id: str,
-                             cards: dict[str, dict[str, Any]] | None
-                             ) -> list[dict[str, Any]]:
-    """[需求文档生命周期 2026-10-28 · 用户令] **没有正稿 ⇒ 不许派工**。
-
-    流程：使命 → 写需求草稿 → 评审 → 通过成**正稿** → 才派工/执行。
-    所以「不是正稿」时，这张卡只能：读、写自己的草稿与现状、汇报、同步、
-    指挥已有子树（direct 不在闸内——2026-11-04 用户令）。
-    派工两件（建卡/派worker 卡）摘掉——**看不见＝不该做**，不靠提示词劝。
-
-    只对 sub_project / topic 生效：根卡（项目）与职能/角色卡不在这条流程里，
-    worker 卡没有需求文档也不需要评审（用户令：worker 不走评审）。
-    """
-    if not card_id or cards is None:
-        return tools
-    if not _requirements_gate_closed(cards.get(card_id) or {}):
-        return tools
-    return [t for t in tools
-            if str(t.get("name", "")) not in _REQUIREMENTS_GATED_TOOLS]
-
 
 def _auto_governance_face(tools: list[dict[str, Any]], card_id: str,
                           work_id: str,
                           cards: dict[str, dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """自动模式子卡的两套权限落地(目录启用时;手动卡与关目录 = 旧世界逐字不变)。
-
-    ① 收权(全程):auto + sub_project/topic ⇒ 只摘 edit_card（版本回退）。
-       需求文档**不摘**——[2026-10-28 用户裁定] 子卡自己能改自己的需求文档。
-    ② 首轮需求闸(goal_rounds==0):需求文档仍是占位(总裁未策展)⇒ 摘一切
-       动手工具,只留 读/report_up/update_status/update_goal——「先读总裁
-       策展的需求再开工;缺则 ask,不许自己编」。
-    fail-open:判不出(读不到/异常)⇒ 原样返回,不误杀。
-    """
+    """职能目录启用时，自动子卡的工具面去掉整卡版本回退。"""
     cid = str(card_id or "")
     if not cid or not work_id:
         return tools
@@ -11021,9 +10975,6 @@ def _auto_governance_face(tools: list[dict[str, Any]], card_id: str,
     except Exception:  # noqa: BLE001
         return tools
 
-    # [2026-10-24 · 用户令「不要做太多代码层乱七八糟的判断」] 首轮的工具面
-    # 摘除已撤——激活闸(auto_driver.kick:无策展不点火+信告上级)一处管住,
-    # 不再叠加第二层工具面判断。这里只保留收权(两套权限本体)。
     return [t for t in tools
             if str(t.get("name", "")) not in _AUTO_LADDER_DROP]
 
@@ -11048,10 +10999,7 @@ def _is_must_round(
     if not cid or not work_id:
         return False
     card = (cards or {}).get(cid) or {}
-    # ① 只对**根卡**（总裁的组织轮）。[两套权限 2026-10-24] 实现里根卡判定
-    #    曾丢失 ⇒ 契约轮错杀所有 auto 子卡的首轮(策展后 rounds 仍 0 也开不了
-    #    工)——恢复;子卡的首轮需求闸归 _auto_governance_face(读策展需求,
-    #    缺则 ask,策展后即放行)。
+    # ① 必须轮只对根卡生效。
     try:
         if cid != (work_store.work_card_id_of(work_id) or ""):
             return False
@@ -11153,8 +11101,7 @@ def build_tool_schemas(
     if card_id and cards is not None and _card and bool(_card.get("auto_mode")):
         from ..goal import wait_store
         tools = _apply_auto_toolface(tools, waits_enabled=wait_store.enabled(work_id))
-        # [两套权限 2026-10-24] 自动模式治理面:子卡收权(引导块唯总裁执笔)
-        # ＋ 首轮需求闸(未策展 ⇒ 只留读/汇报)。手动卡不进。
+        # 职能目录下的自动子卡保留专门的版本回退限制。
         tools = _auto_governance_face(tools, card_id, work_id, cards)
         # [card_040 · 2026-10-21] 自动模式启动「必须轮」：根卡 auto 首轮且本 work
         # 一个职能都没有 ⇒ 只许组建职能、不许搭交付树（摘 create_card/create_worker_
@@ -11226,13 +11173,6 @@ def build_tool_schemas(
             if _ceo_deny:
                 tools = [t for t in tools
                          if str(t.get("name", "")) not in _ceo_deny]
-    # ---- 末段⑥：[需求文档生命周期 2026-10-28 · 用户令] 非正稿 ⇒ 摘派工 ----
-    # 用户原话：「子卡的需求文档不是正稿的情况下，取消它的派工权限」。
-    # 派工＝让别人干活的三件：建卡（create_card）、派worker 卡（create_worker_card）、
-    # 给下级下指令（direct）。汇报（report_up）、同步（sync）、读、写自己的草稿都不摘。
-    # 判据取卡面事实（requirements_state），不看 op；只有 sub_project/topic 受此限。
-    tools = _apply_requirements_gate(tools, card_id, cards)
-
     # ---- 末段⑦：[需求确定按钮改造 2026-10-29] edit_requirements 只给有需求流程的卡型 ----
     # 它已从 AUTO_ONLY_TOOLS 移出（那是错挂：手动卡被漏掉，而「草稿随便改」对所有
     # 子卡都成立）。移出后按权限面走常规过滤，但只有 **sub_project / topic** 走
@@ -11358,25 +11298,6 @@ def _apply_auto_toolface(tools: list[dict[str, Any]], *,
         # 现状/需求文档的日常更新都走精准编辑；整块替换的 update_status 已退役。
         if name == "create_card":
             out.append(_create_card_schema_with_goal(t))
-        elif name == "wait" and waits_enabled:
-            out.append({
-                **t,
-                "description": (
-                    "等子卡派工结果且本卡无独立待办时，在本批最后调用 wait(child_card, task, "
-                    "timeout_seconds?, reason?)。task 用派工回执的消息编号。同一目标版本只有一笔"
-                    "派工时可省 task。登记后收口，收到完工、停滞或到期事实时自动续跑。"
-                    "wait(seconds, reason?) 保留原地短等，用于服务启动与退避。"),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        **t["parameters"]["properties"],
-                        "child_card": {"type": "string", "description": "直接子卡"},
-                        "task": {"type": "string", "description": "原派工消息编号"},
-                        "timeout_seconds": {"type": "number", "description": "可选，到期只通知一次"},
-                    },
-                    "anyOf": [{"required": ["seconds"]}, {"required": ["child_card"]}],
-                },
-            })
         else:
             out.append(t)
     # 追加序固定（块0.4 起 update_goal 首位；G2 起两件通信随后）——集合成员
@@ -11725,7 +11646,6 @@ async def execute_tool(
     *,
     perm_gate: bool = False,
     task_contract: dict[str, Any] | None = None,
-    allow_dispatch_wait: bool = False,
 ) -> dict[str, Any]:
     """执行单个工具调用，返回**信封**（成功 {"ok":True,...,"data":{...}}，失败
     {"ok":False,...,"error":{"code","message"}}）。
@@ -11749,9 +11669,6 @@ async def execute_tool(
         def_ = TOOL_REGISTRY.get(tool_name)
         if def_ is None:
             return err("not_found", f"未知工具: {tool_name}")
-        if (tool_name == "wait" and not allow_dispatch_wait
-                and any(key in arguments for key in ("child_card", "task", "timeout_seconds"))):
-            return err("denied", "派工等待须在有授权的自动主回合中作为本批最后一个真实调用")
         # [执行层权限闸 2026-10-25] 与工具面同一判据：卡上没有该工具的开关 ⇒ 拒。
         # 位置＝注册表命中之后、handler 之前：未知工具仍走 not_found（文案不变），
         # 已知但无权限的工具在此被拦，**不再有第二条路能把它送到 handler**。

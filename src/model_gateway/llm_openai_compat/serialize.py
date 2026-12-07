@@ -110,6 +110,22 @@ def serialize_messages(messages: tuple[Any, ...]) -> list[dict[str, Any]]:
     return wire
 
 
+def _mark_alibaba_cache(messages: list[dict[str, Any]]) -> None:
+    """Keep a system checkpoint and advance a second one with the dialogue."""
+    eligible = [i for i, msg in enumerate(messages)
+                if msg.get("role") in ("system", "user", "assistant", "tool")
+                and isinstance(msg.get("content"), str) and msg["content"].strip()]
+    if not eligible:
+        return
+    markers = {eligible[-1]}
+    if messages[eligible[0]]["role"] == "system":
+        markers.add(eligible[0])
+    for idx in markers:
+        msg = messages[idx]
+        msg["content"] = [{"type": "text", "text": msg["content"],
+                           "cache_control": {"type": "ephemeral"}}]
+
+
 def serialize_request(options: GenerateOptions, defaults: Optional[RequestDefaults] = None) -> dict[str, Any]:
     """构造完整 wire 请求体。模板 serialize.ts:151-187 + dialects 分派。"""
     defaults = defaults if defaults is not None else RequestDefaults()
@@ -131,6 +147,9 @@ def serialize_request(options: GenerateOptions, defaults: Optional[RequestDefaul
                             for key in ("reasoning_content", "reasoning"))):
             msg["reasoning_content"] = defaults.reasoning_fill
 
+    if defaults.vendor == "aliyun" and options.prompt_cache_format == "alibaba":
+        _mark_alibaba_cache(messages)
+
     body: dict[str, Any] = {
         "model": options.model,
         "messages": messages,
@@ -150,6 +169,8 @@ def serialize_request(options: GenerateOptions, defaults: Optional[RequestDefaul
         ]
         if tools:
             body["tools"] = tools
+            if options.tool_choice is not None:
+                body["tool_choice"] = options.tool_choice
     # Fallback 可能携带首选路由的采样设置。Kimi Coding 的采样参数固定。
     # [2026-11-26] OpenAI 官方 GPT-6 系（及 o1/o3/o4/codex 推理族）拒收 temperature
     # （"Only the default (1) value is supported"）——与 llm_siwc/adapter.py 同款判据，

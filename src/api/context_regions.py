@@ -144,7 +144,7 @@ class RegionCtx:
     # [批三·评审按阶段缩量 2026-11-20 · 成本总方案 §四·第三批] 受限**当轮决定**：
     # 评审席位回合的材料快照（review_runner._material_snapshot）判
     # restricted=True ⇒ 本轮只发完成表态所需的材料——整棵卡片清单、子卡
-    # 状态、被评卡长历史、大段记忆、无关依赖全文由各区渲染守卫跳过
+    # 状态、被评卡长历史、大段记忆、无关关系区由各区渲染守卫跳过
     # （`_review_restricted(ctx)`）。空 dict ⇒ 逐字同旧（缺省完整装配）。
     turn_decision: dict[str, Any] = field(default_factory=dict)
 
@@ -403,15 +403,13 @@ def _scope_for(ctx: RegionCtx) -> Any:
 def _review_restricted(ctx: RegionCtx) -> bool:
     """[批三·评审按阶段缩量 2026-11-20] 本轮是受限评审步骤
     （confirm/vote_nudge 材料快照判定 restricted）——与本次动作无关的
-    大分区（卡片清单/子卡现状/记忆/依赖全文/被评长历史）跳过。"""
+    大分区（卡片清单/子卡现状/记忆/依赖关系/被评长历史）跳过。"""
     td = getattr(ctx, "turn_decision", None) or {}
     return bool(td.get("restricted"))
 
 
-def _render_card_list(ctx: RegionCtx) -> str:
-    """100 区渲染（注册表入口）：关系线对方标注文本 ＋ 缩量范围 ＋ 对象卡卡面。"""
-    scope = _scope_for(ctx)
-    return render_card_list_region(
+def _visible_card_list_entries(ctx: RegionCtx) -> dict[str, str]:
+    return _card_list_entries(
         ctx.cards, ctx.work_card_id, ctx.card_id,
         [{"card_id": str(r.get("target") or ""), "dir": "out",
           "kind": str(r.get("kind") or ""), "detail": str(r.get("detail") or "")}
@@ -419,21 +417,27 @@ def _render_card_list(ctx: RegionCtx) -> str:
         + [{"card_id": str(r.get("source") or ""), "dir": "in",
             "kind": str(r.get("kind") or ""), "detail": str(r.get("detail") or "")}
            for r in (ctx.dep_relations_in or [])],
-        scope=scope,
-        target_body=(ctx.scope_target_body if scope else None))
+        scope=_scope_for(ctx))
+
+
+def _render_card_list(ctx: RegionCtx) -> list[dict[str, Any]]:
+    if _review_restricted(ctx):
+        return []
+    entries = _visible_card_list_entries(ctx)
+    listing = "\n".join(("## 卡片清单", "本回合以此为快照，后续变更按卡号覆盖或移除条目。",
+                         *entries.values()))
+    target = _render_scope_target_body(ctx.card_id, ctx.scope_target_body) if _scope_for(ctx) else ""
+    return _as_tail_facts("〔卡片清单〕", listing) + _as_tail_facts("〔对象卡正文〕", target)
 
 
 def _as_tail_facts(mark: str, text: str) -> list[dict[str, Any]]:
-    """区文本 → tail 槽当轮事实消息（assistant 角色，与〔工作规范〕等注入同族）。
+    """把宿主提供的事实标为 system 消息，放在当轮 tail。
 
-    [批二·清单/子卡走当轮 2026-11-20 · 成本优化任务书 §三] 原 system 区的
-    文本**一字不动**包进当轮消息：材料同一份、槽位换 tail——首跳随用户
-    消息之后下发、工具续跳每跳仍在；system 端卸下后稳定前缀不再随卡面
-    变化分叉。空文本 ⇒ 空列表（「没有来源就不出现这个区」口径不变）。
+    角色标明材料来源，消息位置由 tail 决定。卡面变化仍发生在稳定前缀之后。
     """
     if not str(text or "").strip():
         return []
-    return [{"role": "assistant", "content": f"{mark}\n{text}"}]
+    return [{"role": "system", "content": f"{mark}\n{text}"}]
 
 
 REGION_TABLE: list[dict[str, Any]] = [
@@ -593,10 +597,7 @@ REGION_TABLE: list[dict[str, Any]] = [
         "delivery": "tail",
         "profiles": ("main", "viewpoint", "draft"),
         "source": "context_assembler._load_cards_index（查库，每卡一行 id·标题·父卡）",
-        "render": lambda ctx: _as_tail_facts(
-            "〔卡片清单〕",
-            # [批三] 受限评审步不发整棵清单——与本次表态无关的材料跳过
-            ("" if _review_restricted(ctx) else _render_card_list(ctx))),
+        "render": _render_card_list,
         "count": lambda ctx, text: len(ctx.cards),
     },
     {
@@ -792,9 +793,7 @@ REGION_TABLE: list[dict[str, Any]] = [
         # 「没有来源就不出现这个区」）。
         # [2026-11-01 · 用户两条裁定] ①「谁依赖我应该在对方卡面上，需要知道的
         #   不只是它自己」——关系位置是**卡面事实**，三席做判断都要看得到，
-        #   profiles 由 main-only 放开为三席；②「接口改了经关系线自动更新，
-        #   不需要通知」——出边条目带上目标**当前**需求文档（对外信息），
-        #   装配即最新，取代推送式通知。
+        #   profiles 由 main-only 放开为三席。正稿由 read_card 按需查阅。
         "key": "relations",
         "order": 250,
         "name": "依赖关联",
@@ -804,13 +803,13 @@ REGION_TABLE: list[dict[str, Any]] = [
         "source_owner": "assembler",
         "delivery": "system",
         "profiles": ("main", "viewpoint", "draft"),
-        "source": "当前卡的依赖关联线（relations）：正向＝本卡自己的条目（带目标当前需求文档）；反向＝全库卡索引扫 target==本卡（零额外 IO）",
+        "source": "当前卡的双向依赖关联线与需求正稿回读入口",
+        "stable_prefix_tail_marker": "〔当前卡依赖关联〕",
         "render": lambda ctx: (
-            # [批三] 受限评审步不发依赖全文（与本次表态无关）
+            # [批三] 受限评审步只注入本次表态所需材料
             "" if _review_restricted(ctx)
             else render_dep_relations_region(
-                ctx.dep_relations_out, ctx.dep_relations_in,
-                scope=_scope_for(ctx), doc_meta=_dep_doc_meta(ctx))),
+                ctx.dep_relations_out, ctx.dep_relations_in)),
         "count": lambda ctx, text: len(ctx.dep_relations_out) + len(ctx.dep_relations_in),
     },
     {
@@ -1436,12 +1435,19 @@ def compose_model_context(
     tail_rows = [r for r in rendered_dyn if r["delivery"] == "tail"]
     tail_rows.sort(key=lambda r: r["key"] != "current_card_facts")
     tail = [m for r in tail_rows for m in r["payload"]]
+    refreshable = {row["key"]: row["payload"] for row in tail_rows
+                   if row["source_owner"] == "assembler" and row["key"] != "current_card_facts"}
+    card_material = refreshable.get("card_list", [])
+    if len(card_material) > 1:
+        # The bound object's body follows current permissions independently of the frozen list.
+        refreshable["card_list"] = card_material[:1]
+        refreshable["scope_target_body"] = card_material[1:]
     card_fact_regions = [
         {"order": row["order"], "name": row["name"], "channel": row["channel"],
          "seats": row["seats"], "entries": row["entries"], "text": row["payload"][0]["content"]}
         for row in rendered_dyn
         if row["delivery"] == "tail"
-        and row["key"] in ("current_card_facts", "goal", "role_cabinet")
+        and row["key"] in ("current_card_facts", "goal", "role_cabinet", "relations")
     ]
     return {
         "system_prompt": sys_part["system_prompt"],
@@ -1450,6 +1456,8 @@ def compose_model_context(
         "card_fact_regions": card_fact_regions,
         "current_card_facts": [m for row in tail_rows
                                if row["key"] == "current_card_facts" for m in row["payload"]],
+        "refreshable_tail": refreshable,
+        "card_list_entries": _visible_card_list_entries(request_ctx) if card_material else {},
         "prior_messages": prior,
         "user_prompt": user_prompt,
         "turn_once": once,
@@ -1771,6 +1779,20 @@ def render_card_list_region(
     scope: Any = None,
     target_body: dict[str, Any] | None = None,
 ) -> str:
+    """Render the list and optional bound target for legacy direct callers."""
+    entries = _card_list_entries(cards, work_card_id, current_id, related, scope)
+    text = "\n".join(("## 卡片清单", *entries.values()))
+    target = _render_scope_target_body(current_id, target_body)
+    return text + "\n\n" + target if target else text
+
+
+def _card_list_entries(
+    cards: list[dict[str, Any]],
+    work_card_id: str,
+    current_id: str,
+    related: list[dict[str, Any]] | None,
+    scope: Any,
+) -> dict[str, str]:
     """100 区渲染：**只列与当前卡有关系的卡**——父子线（祖先链＋子树）∪ 关系线对方。
 
     [关系治理 2026-10-30 · 用户令「没关系的卡不应出现在清单里，这是污染」]
@@ -1858,7 +1880,7 @@ def render_card_list_region(
     else:
         visible = set(parent)                  # 旧行为：全树
 
-    lines: list[str] = ["## 卡片清单"]
+    entries: dict[str, str] = {}
     for c in cards or []:
         cid = str(c.get("card_id") or "")
         if cid not in visible:
@@ -1872,18 +1894,22 @@ def render_card_list_region(
         rels = rel_lines.get(cid)
         if rels:
             head += "｜" + "；".join(rels)
-        lines.append(head)
+        entries[cid] = head
+    return entries
+
+
+def _render_scope_target_body(current_id: str, target_body: dict[str, Any] | None) -> str:
     # [批二·按任务缩量 2026-11-20] single 档且**对象≠本卡**时：把对象卡的
     # 使命与现状带进首跳（任务书：「首跳给对象卡号、使命、必要的现状」）。
     # 对象＝本卡时本卡三块已在 150 区 ⇒ 不重复给。
     tb = target_body or {}
-    if tb and str(tb.get("card_id") or "") and str(tb.get("card_id")) != current_id:
-        lines.append("")
-        lines.append(f"## 本轮对象卡（{tb.get('card_id')} · {tb.get('title')}）")
-        if str(tb.get("mission") or "").strip():
-            lines.append(f"**使命**：{tb.get('mission')}")
-        if str(tb.get("status_block") or "").strip():
-            lines.append(f"**现状**：\n{tb.get('status_block')}")
+    if not tb.get("card_id") or str(tb["card_id"]) == current_id:
+        return ""
+    lines = [f"## 本轮对象卡（{tb['card_id']} · {tb.get('title')}）"]
+    if str(tb.get("mission") or "").strip():
+        lines.append(f"**使命**：{tb.get('mission')}")
+    if str(tb.get("status_block") or "").strip():
+        lines.append(f"**现状**：\n{tb.get('status_block')}")
     return "\n".join(lines)
 
 
@@ -1999,8 +2025,8 @@ def render_current_card_region(ctx: "RegionCtx", *, part: str = "all") -> str:
             "**行号是给你用的**：现状与需求文档的内容逐行标了号（形如 `12│ 内容`）。"
             "要改某几行 ⇒ lines 填 12 或 12-15（1 起算、含两端），代码按行替换，"
             "**不用抄原文**。行号只是给你看的，不要写进 new_string。"
-            "需求文档的号按**正稿**标（上下文只给正稿）；改草稿的行号在 "
-            "edit_requirements 的回执里——它带草稿全文的标号。",
+            "需求文档按正稿标行号。改草稿看 edit_requirements 回执中的改动行号，"
+            "需要原文时按回执的 draft_read 分页读。",
         ]
 
     # 评审状态与该轮装配的正稿同源，续跳沿用同一版本。
@@ -2008,8 +2034,7 @@ def render_current_card_region(ctx: "RegionCtx", *, part: str = "all") -> str:
     req_state = str(req_meta.get("requirements_state") or "")
     req_label = ("正稿" if req_state == "approved"
                  else "尚无正稿" if req_state in ("", "draft") else "评审中")
-    draft_note = ("*另有一份草稿在改/在评（它不进上下文；"
-                  "edit_requirements 的回执带草稿全文行号）。*"
+    draft_note = ("*另有一份草稿在改或在评。草稿的定位见 edit_requirements 回执。*"
                   if str(req_meta.get("requirements_draft") or "").strip() else "")
 
     for name, key in (("使命", "mission"), ("现状", "status_block"), (third, "requirements")):
@@ -2453,9 +2478,38 @@ def render_direct_child_status_region(children: list[dict[str, Any]],
       对象**（scope.target_card）展开使命与现状；其余详情按现有权限 read_card 取。
       证不出来（unknown）⇒ 逐字同旧（全文注入）。
     """
-    narrowed = bool(scope is not None and getattr(scope, "narrowed", False))
+    fields = direct_child_status_fields(children, scope, archived_workers=archived_workers)
+    sections = []
+    archived_ids = []
+    for card_id, entry in fields.items():
+        if "归档" in entry:
+            archived_ids.append(card_id)
+            continue
+        parts = [f"### {card_id} · {entry['标题']}"]
+        for key, value in entry.items():
+            if key != "标题":
+                separator = "：\n" if key == "现状" else "："
+                parts.append(f"**{key}**{separator}{value}")
+        sections.append("\n".join(parts))
+    if archived_ids:
+        sections.append(f"**已归档派工卡（{len(archived_ids)} 张）**："
+                        + "、".join(archived_ids))
+    if not sections:
+        return ""
+    head = "## 直接子卡（活性·使命·现状）\n同一回合内如有变化，以后续的子卡变更消息为准。"
+    if getattr(scope, "narrowed", False):
+        head += ("\n〔本轮按任务范围收窄：只给管辖范围内子卡的卡号·标题·活性；"
+                 "异常项与当前处理对象已展开，其余详情按现有权限 read_card 取。〕")
+    return head + "\n" + "\n\n".join(sections)
+
+
+def direct_child_status_fields(children: list[dict[str, Any]], scope: Any = None, *,
+                               archived_workers: list[str] | None = None
+                               ) -> dict[str, dict[str, str]]:
+    """Fields visible in both the initial snapshot and later child updates."""
+    narrowed = bool(getattr(scope, "narrowed", False))
     target_card = str(getattr(scope, "target_card", "") or "") if scope is not None else ""
-    sections: list[str] = []
+    fields: dict[str, dict[str, str]] = {}
     for child in children or []:
         card_id = str(child.get("card_id") or "")
         title = str(child.get("title") or "")
@@ -2464,34 +2518,23 @@ def render_direct_child_status_region(children: list[dict[str, Any]],
         worker = ctype == "worker"
         status = "" if worker else _child_status_body(child)
         mission = "" if worker else _child_mission_body(child)
-        if not (worker or activity or status or mission):
+        if not card_id or not (worker or activity or status or mission):
             continue
-        parts = [f"### {card_id} · {title}"]
+        entry = {"标题": title}
+        fields[card_id] = entry
         if activity:
-            parts.append(f"**活性**：{activity}")
-        if narrowed:
-            # 简表：使命/现状只给异常项与当前处理对象
-            if not _child_is_anomaly(child) and card_id != target_card:
-                sections.append("\n".join(parts))
-                continue
+            entry["活性"] = activity
+        if narrowed and not _child_is_anomaly(child) and card_id != target_card:
+            continue
         if mission:
-            parts.append(f"**使命**：{mission}")
+            entry["使命"] = mission
         if status:
-            parts.append(f"**现状**：\n{status}")
-        sections.append("\n".join(parts))
-    if archived_workers:
-        live_ids = {child.get("card_id") for child in children or []}
-        archived_ids = [cid for cid in archived_workers if cid not in live_ids]
-        if archived_ids:
-            sections.append(f"**已归档派工卡（{len(archived_ids)} 张）**："
-                            + "、".join(archived_ids))
-    if not sections:
-        return ""
-    head = "## 直接子卡（活性·使命·现状）"
-    if narrowed:
-        head += ("\n〔本轮按任务范围收窄：只给管辖范围内子卡的卡号·标题·活性；"
-                 "异常项与当前处理对象已展开，其余详情按现有权限 read_card 取。〕")
-    return head + "\n" + "\n\n".join(sections)
+            entry["现状"] = status
+    live_ids = {child.get("card_id") for child in children or []}
+    for card_id in archived_workers or []:
+        if card_id not in live_ids:
+            fields[card_id] = {"归档": "已归档派工卡"}
+    return fields
 
 
 #: [批二·按任务缩量 2026-11-20] 宿主数据已标识的异常判据：goal_state 目标位标签
@@ -2711,168 +2754,31 @@ def _rel_suffix(kind: str, detail: str) -> str:
 
 
 def render_dep_relations_region(
-    out_entries: list[dict[str, Any]],
-    in_entries: list[dict[str, Any]],
-    *,
-    scope: Any = None,
-    doc_meta: Optional[dict[str, dict[str, Any]]] = None,
+    out_entries: list[dict[str, Any]], in_entries: list[dict[str, Any]],
 ) -> str:
-    """250 区渲染（依赖关联）：当前卡的**双向**依赖关联线。
-
-    - 正向：本卡自己的 ``relations`` → 「我依赖/关联：{target}（{kind}·{detail}）」
-      ＋目标的**当前**需求文档（对外信息，装配层随边投影——接口改了经关系线
-      自动更新，不依赖通知）；
-    - 反向：全库扫出的 ``target == 本卡`` 条目 → 「依赖/关联我的：{source}（…）」；
-    - 两向都无 → 空串（「没有来源就不出现这个区」）；
-    - 条目原样呈现（kind/detail/需求文档不加工、不截断；渲染零加工）。
-
-    [批二·按任务缩量 2026-11-20 · 成本优化任务书 §三·第二步] 范围可证时
-    （single/global），**不再整份内联目标正稿**：
-
-    - 边本身逐字保留（方向、两端卡号、类型、说明）——一条不少；
-    - 正稿改成「**定位到本轮真正消费的那几条**」：条款号锚（A2／R10／S9-R01…）
-      或标题短语锚（逐字出现在某个标题里）⇒ 给**条目标题 + 行段坐标 + 版本指纹
-      + read_card 行段回读命令**；短段落顺手内联，长段落只给坐标；
-    - 定位不到时：single ⇒ **回退完整正稿**（全文验收口径）；global ⇒ 只给
-      版本指纹与回读入口（正稿按需取）；**本轮没有 read_card 工具时一律回退
-      完整正稿**（给了坐标读不到＝白给）。
-    - 证不出来（unknown）⇒ 逐字同旧（整份内联 + 批一去重）。
-
-    纯函数：不做 IO（模块头硬约束）。双向取数由 ``context_assembler.build_ctx``
-    在已加载的全库卡索引上算好（零额外 IO）后传入；``doc_meta`` ��目标卡的
-    {title, requirements} 投影（装配层已取好）。
-    """
-    from . import doc_locator as _dl  # 延迟 import：模块内定位器无环
-
-    narrowed = bool(scope is not None and getattr(scope, "narrowed", False))
-    readback = True if scope is None else bool(getattr(scope, "readback_available", True))
-    meta_by_id = doc_meta or {}
+    """Render relationship facts and on-demand access to the current requirements."""
     lines: list[str] = []
-    outgoing = [r for r in (out_entries or [])
-                if isinstance(r, dict) and r.get("target")]
-    doc_details: dict[tuple[str, str], list[str]] = {}
-    if narrowed and readback:
-        for r in outgoing:
-            key = (str(r["target"]), str(r.get("requirements") or ""))
-            doc_details.setdefault(key, []).append(str(r.get("detail") or ""))
-    # [去重 2026-11-20 · 成本优化任务书批一] 同一张卡被多条正向边指着时，
-    # 改前逐边全文重贴同一份需求正稿——实测 card_009 单次装配内 card_007
-    # 正稿（~102K 字符）重复两份、整依赖区重 ~287KB。身份＝「目标卡＋正文
-    # 指纹」（当前投影无版本字段 ⇒ 按任务书用原文稳定指纹对账）：同卡同文
-    # 首次原样展示，其后沿关系线留一行指针；**key 含 target**——不同卡号
-    # 即便文字相同也各有自己的文档身份，不互相去重。
-    shown_docs: set[tuple[str, str]] = set()
-    for r in outgoing:
-        target = str(r["target"])
-        lines.append(
-            f"- 我依赖/关联：{target}（{_rel_suffix(str(r.get('kind') or ''), str(r.get('detail') or ''))}）")
-        # [2026-11-01] 依赖线的意义＝我消费它的对外信息。把目标**当前**需求
-        # 文档投影进来：它改了卡面，我这里下一轮就是新的——关系线本身即更新
-        # 通道，不需要「告诉你变了再自己去读」的通知。
-        req = str(r.get("requirements") or "")
-        if not req.strip():
-            continue
-        fp = _dl.doc_fingerprint(req)
-        if narrowed:
-            lines.extend(_dep_doc_lines_narrowed(
-                _dl, target, req, fp, doc_details.get((target, req), []),
-                scope, readback, meta_by_id,
-                shown_docs))
-            continue
-        lines.extend(_dep_doc_full_lines(target, req, fp, shown_docs))
-    for r in in_entries or []:
-        if not isinstance(r, dict):
-            continue
-        source = str(r.get("source") or "")
-        if not source:
-            continue
-        lines.append(
-            f"- 依赖/关联我的：{source}（{_rel_suffix(str(r.get('kind') or ''), str(r.get('detail') or ''))}）")
+    for entries, field, label in (
+        (out_entries, "target", "我依赖/关联"),
+        (in_entries, "source", "依赖/关联我的"),
+    ):
+        for edge in entries:
+            if not isinstance(edge, dict):
+                continue
+            card_id = edge.get(field)
+            if not card_id:
+                continue
+            kind, detail = str(edge.get("kind") or ""), str(edge.get("detail") or "")
+            lines.append(f"- {label}：{card_id}（{_rel_suffix(kind, detail)}）")
     if not lines:
         return ""
+    lines.append(
+        '仅在需要核对正稿时，用 read_card(card_id=目标卡号, block="需求文档", '
+        'view="outline") 查目录，再按行段回读。')
+    lines.append(
+        '改动触及上述关系说明中的功能或约定时，沿通信线用 sync 告知受影响方，'
+        '说明改了什么、影响哪项约定，以及可查证的位置。')
     return "## 依赖关联\n" + "\n".join(lines)
-
-
-#: 定位到的段落短于这个字节数就顺手内联（长的只给坐标，模型按行段回读）。
-_DEP_INLINE_MAX = 4000
-
-
-def _dep_doc_meta(ctx: RegionCtx) -> dict[str, dict[str, Any]]:
-    """依赖目标的 {卡号 → {标题, 需求文档正稿}} 投影（装配层已取好，渲染层只读）。"""
-    out: dict[str, dict[str, Any]] = {}
-    for c in (ctx.cards or []):
-        cid = str(c.get("card_id") or "")
-        if not cid:
-            continue
-        out[cid] = {"title": str(c.get("title") or ""),
-                    "requirements": str(c.get("requirements") or "")}
-    return out
-
-
-def _dep_doc_lines_narrowed(dl: Any, target: str, req: str, fp: str,
-                            details: list[str], scope: Any, readback: bool,
-                            meta_by_id: dict[str, dict[str, Any]],
-                            shown_docs: set[tuple[str, str]]) -> list[str]:
-    """汇总同份存档正稿在各边的定位；按文档去重、按行段保留证据。"""
-    title = str((meta_by_id.get(target) or {}).get("title") or "")
-    total_lines = len(req.split("\n"))
-    head = f"  {target} 的需求文档"
-    if title:
-        head += f"《{title}》"
-    head += f"（当前版本 {fp}，{total_lines} 行）"
-
-    if not readback:
-        return _dep_doc_full_lines(target, req, fp, shown_docs)
-    if (target, fp) in shown_docs:
-        return [f"  {target} 的需求文档：同本区上方首次展示的正稿"
-                f"（同一卡面同一正文，此处不重复展开）"]
-
-    ranges = {}
-    task_anchors = (getattr(scope, "anchors", ())
-                    if scope.target_card == target else ())
-    if task_anchors:
-        for rg in dl.locate_clauses(req, list(task_anchors)):
-            ranges[(rg.start, rg.end)] = rg
-    incomplete = bool(task_anchors and not ranges)
-    for detail in details:
-        anchors = dl.extract_clause_anchors(detail)
-        located = dl.locate_clauses(req, anchors)
-        if not located:
-            located = dl.locate_sections(req, dl.extract_title_phrases(detail))
-        for rg in located:
-            ranges.setdefault((rg.start, rg.end), rg)
-        incomplete |= bool(anchors and not located)
-    if getattr(scope, "is_single", False) and incomplete:
-        return _dep_doc_full_lines(target, req, fp, shown_docs)
-    if ranges:
-        shown_docs.add((target, fp))
-        out = [head + "：本轮定位到以下条目（其余按需按坐标回读）："]
-        for coords in sorted(ranges):
-            rg = ranges[coords]
-            out.append(f"  · {rg.anchor}「{rg.title}」→ 行 {rg.start}-{rg.end}")
-            out.append("    " + dl.range_read_hint(
-                target, "需求文档", rg.start, rg.end))
-            if rg.text and len(rg.text.encode("utf-8")) <= _DEP_INLINE_MAX:
-                out.extend(f"    {ln}" for ln in rg.text.split("\n"))
-        return out
-    # 定位不到 ⇒ global 档只给版本与回读入口；single 档回退完整正稿
-    if getattr(scope, "is_global", False):
-        shown_docs.add((target, fp))
-        return [head + "：未定位到本轮消费的条款（正文不在此处展开）。",
-                f"  需读全文：read_card(card_id=\"{target}\", block=\"需求文档\")"]
-    return _dep_doc_full_lines(target, req, fp, shown_docs)
-
-
-def _dep_doc_full_lines(target: str, req: str, fp: str,
-                         shown_docs: set[tuple[str, str]]) -> list[str]:
-    """完整正稿展开（**沿用批一去重**：同目标同正文只展开一次）。"""
-    if (target, fp) in shown_docs:
-        return [f"  {target} 的需求文档：同本区上方首次展示的正稿"
-                f"（同一卡面同一正文，此处不重复展开）"]
-    shown_docs.add((target, fp))
-    out = [f"  {target} 的需求文档（随它卡面更新）："]
-    out.extend(f"  {ln}" for ln in req.split("\n"))
-    return out
 
 
 def assemble_regions(region_texts: list[str]) -> str:

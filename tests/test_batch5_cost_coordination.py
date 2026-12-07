@@ -5,7 +5,7 @@
 两开关缺省关闭 ⇒ 关态逐字同基线；开态按任务书 §一/§二 验收：
   · 同一连续超限期只受理一次提醒，材料刷到最新事实，恢复销账；
   · 同一原异常身份（pair_id+round+anomaly）只生效一次补救决定；
-  · 同一逻辑跳次的重试＋同层换座共用一次发送边界尝试额度。
+  · 同一逻辑跳次中，指定模型的重试共用一次发送边界尝试额度。
 """
 from __future__ import annotations
 
@@ -263,26 +263,22 @@ def test_hop_budget_gate_and_report():
     assert rep["attempts"][0]["outcome"] == "ok"
 
 
-def test_budget_retry_ok_reserve_last_for_next_seat():
-    """有合规下座时最后一次尝试留给它：额度2 ⇒ A→B，3 ⇒ A→A→B。"""
+def test_budget_retry_uses_remaining_attempts_for_selected_seat():
     from src.model_gateway.gateway import _budget_retry_ok
     from src.model_gateway.hop_budget import HopBudget
     b2 = HopBudget(limit=2)
     b2.gate("A")
-    assert _budget_retry_ok(0, 3, "503", b2, True) is False   # 剩1留 B
-    b3 = HopBudget(limit=3)
-    b3.gate("A")
-    assert _budget_retry_ok(0, 3, "503", b3, True) is True    # 剩2可在 A 再试
-    b3.gate("A")
-    assert _budget_retry_ok(1, 3, "503", b3, True) is False   # 剩1留 B
+    assert _budget_retry_ok(0, 3, "503", b2) is True
+    b2.gate("A")
+    assert _budget_retry_ok(1, 3, "503", b2) is False
     # 确定性拒绝不重发
     b4 = HopBudget(limit=3)
     b4.gate("A")
-    assert _budget_retry_ok(0, 3, "auth", b4, True) is False
-    assert _budget_retry_ok(0, 3, "deterministic", b4, False) is False
+    assert _budget_retry_ok(0, 3, "auth", b4) is False
+    assert _budget_retry_ok(0, 3, "deterministic", b4) is False
     # 关态（None）逐字同旧
-    assert _budget_retry_ok(0, 3, "auth", None, True) is True
-    assert _budget_retry_ok(2, 3, "503", None, True) is False
+    assert _budget_retry_ok(0, 3, "auth", None) is True
+    assert _budget_retry_ok(2, 3, "503", None) is False
 
 
 # ================================================================ 二 同跳预算（真实出站）
@@ -327,8 +323,8 @@ def _r503(_i, _req):
 
 
 @pytest.mark.asyncio
-async def test_stream_call_budget_shared_across_seats(monkeypatch):
-    """真实适配器出站：同层两座连续 503，额度3 ⇒ A→A→B 共3次实际出站。"""
+async def test_stream_call_budget_stays_on_selected_seat(monkeypatch):
+    """真实适配器出站：连续 503 用完额度，旧备用参数无效。"""
     from src.api import model_service
     from src.model_gateway.hop_budget import HopBudget
     for env in ("OPENDESIGN_API_KEY", "OPENDESIGN2_API_KEY"):
@@ -346,15 +342,14 @@ async def test_stream_call_budget_shared_across_seats(monkeypatch):
         pass
     rep = budget.report()
     assert rep["used"] == 3                                  # 额度耗尽
-    assert rep["seats"] == ["ds-v41-flash-eco-amr",
-                            "ds-v41-flash-eco-amr2"]          # A→A→B
+    assert rep["seats"] == ["ds-v41-flash-eco-amr"]
     assert len(probe.requests) == 3                          # 实际出站=3
     assert all(a["seat"] in rep["seats"] for a in rep["attempts"])
 
 
 @pytest.mark.asyncio
-async def test_stream_call_budget_two_seats(monkeypatch):
-    """额度2＋两座 ⇒ A→B 各一（最后一次留给下一合规座）。"""
+async def test_stream_call_two_attempt_budget_uses_same_seat(monkeypatch):
+    """两次预算均用于同一座。"""
     from src.api import model_service
     from src.model_gateway.hop_budget import HopBudget
     for env in ("OPENDESIGN_API_KEY", "OPENDESIGN2_API_KEY"):
@@ -373,13 +368,13 @@ async def test_stream_call_budget_two_seats(monkeypatch):
     rep = budget.report()
     assert rep["used"] == 2
     assert rep["attempts"][0]["seat"] == "ds-v41-flash-eco-amr"
-    assert rep["attempts"][1]["seat"] == "ds-v41-flash-eco-amr2"
+    assert rep["attempts"][1]["seat"] == "ds-v41-flash-eco-amr"
     assert len(probe.requests) == 2
 
 
 @pytest.mark.asyncio
-async def test_stream_call_no_budget_legacy_multiplies(monkeypatch):
-    """关态（无预算对象）：同层两座各跑满自身 max_attempts（旧乘法）。"""
+async def test_stream_call_no_budget_retries_selected_seat_only(monkeypatch):
+    """预算关闭时照常重试指定座，旧备用参数无效。"""
     from src.api import model_service
     for env in ("OPENDESIGN_API_KEY", "OPENDESIGN2_API_KEY"):
         monkeypatch.setenv(env, "stub-key")
@@ -392,8 +387,7 @@ async def test_stream_call_no_budget_legacy_multiplies(monkeypatch):
             pass
     except Exception:
         pass
-    # 两座各 retry.max_attempts（缺省3）⇒ 6 次实际出站（旧乘法实证）
-    assert len(probe.requests) == 6
+    assert len(probe.requests) == gw._retry_params("ds-v41-flash-eco-amr")[0]
 
 
 @pytest.mark.asyncio

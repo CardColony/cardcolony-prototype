@@ -145,7 +145,7 @@ class CcRunner:
     # ---------------------------------------------------------------- 跑
     async def run(self, prompt: str, work_dir: str, model: str = "",
                   on_event: Optional[Callable[[str, dict], None]] = None,
-                  max_turns: int = 0) -> dict[str, Any]:
+                  max_turns: int = 0, *, credential_alias: str = "") -> dict[str, Any]:
         """跑一轮 ⇒ ``{ok, text, tools, session_id, usage, errors, rc, …}``。
 
         ``on_event(kind, payload)``：**边跑边回调**（工具调用/正文/思考）
@@ -155,10 +155,14 @@ class CcRunner:
         """
         work_dir = str(work_dir)
         os.makedirs(work_dir, exist_ok=True)
-        env_name = self.api_key_envs[self._key_cursor % len(self.api_key_envs)]
-        self._key_cursor += 1
+        env_name = credential_alias
+        if not env_name:
+            env_name = self.api_key_envs[self._key_cursor % len(self.api_key_envs)]
+            self._key_cursor += 1
+        if env_name not in self.api_key_envs:
+            raise CcError("所选凭据不在本执行体的配置内")
         key = os.environ.get(env_name, "")
-        if not key:
+        if not key and not credential_alias:
             # 这个 env 没有 key ⇒ **顺序试下一个**（多 key 池里个别空位不打断轮转）
             for _n in self.api_key_envs:
                 key = os.environ.get(_n, "")
@@ -168,10 +172,10 @@ class CcRunner:
         if not key:
             return {"ok": False, "text": "", "tools": [], "errors": [
                 f"没有 {env_name}（.env 或环境变量都没有）"],
-                "rc": -1, "session_id": "", "usage": {}}
+                "rc": -1, "kind": "credential_missing", "session_id": "", "usage": {}}
         argv = self.build_argv(prompt, model, max_turns)
         env = dict(os.environ)
-        env[env_name] = key
+        env["COMMAND_CODE_API_KEY"] = key
         env["NO_COLOR"] = "1"
         logger.info("[cc] 起进程 model=%s cwd=%s", model or self.model, work_dir)
         try:
@@ -182,7 +186,7 @@ class CcRunner:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "text": "", "tools": [], "errors": [
                 f"起进程失败：{type(exc).__name__}: {exc}"],
-                "rc": -1, "session_id": "", "usage": {}}
+                "rc": -1, "kind": "spawn_failed", "session_id": "", "usage": {}}
 
         tools: list[dict[str, Any]] = []
         errors: list[str] = []
@@ -255,10 +259,19 @@ class CcRunner:
         except asyncio.TimeoutError:
             try:
                 proc.kill()
+                await proc.wait()
             except Exception:  # noqa: BLE001
                 pass
             errors.append(f"超时（{int(self.timeout)}s）")
             rc = -1
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+            raise
         finally:
             stdout_task.cancel()
             stderr_task.cancel()

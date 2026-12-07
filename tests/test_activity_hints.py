@@ -192,3 +192,22 @@ def test_execution_dispatch_requires_receipt_from_tool():
         assert not activity_checks.dispatch_target(tool, {"card_id": "card_057", field: False}, cards)
         assert activity_checks.dispatch_target(tool, {"card_id": "card_057", field: True}, cards) == "card_057"
     assert not activity_checks.dispatch_target("direct", {"card_id": "card_058", "delivered": True}, cards)
+
+
+@pytest.mark.parametrize("arguments", [{"seconds": 60}, {"child_card": "card_002"}])
+async def test_removed_wait_is_not_a_tool(work, monkeypatch, arguments):
+    from src.api import prompts
+
+    wid, card = work["work_id"], work["work_card_id"]
+    monkeypatch.setenv("ECO_GOAL_WAIT_WORKS", wid)
+
+    for auto_mode in (False, True):
+        cards = card_store.iter_card_metas(wid)
+        cards[card] = {**cards[card], "auto_mode": auto_mode}
+        tools = card_tools.build_tool_schemas(card_id=card, work_id=wid, cards=cards)
+        names = {tool["name"] for tool in tools}
+        assert names and "wait" not in names
+        assert ("declare_wait" in names) == auto_mode
+        assert "\n- wait：" not in prompts.select_base_prompt(cards[card])
+        result = await card_tools.execute_tool(wid, card, "wait", arguments, cards, perm_gate=True)
+        assert result["error"]["code"] == "not_found"

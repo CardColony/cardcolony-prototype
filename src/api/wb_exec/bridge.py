@@ -13,13 +13,8 @@
 - 不新造完工闸——完工复用现成的 ``card_tools._h_report_done``（判态→完工字段→
   completed→影子留痕→发 ``worker_done`` 回执给父卡）。
 
-**失败语义**（用户令 2026-10-23 09:56）：
-- 上游额度耗尽（``category=="quota"``）或重连失败 ⇒ **fallback 到 hy3**
-  （先同侧网关、再另一侧；只改 model，不重发 prompt）。
-- 续跑次数超上限 ⇒ 回卡 + 结构化错误（由上层置 ``goal_state=blocked``）。
-- 检测到"用户中断" ⇒ **不自动续**，回卡由人决定。
-- 执行体整体不可用（没登录 / 网关起不来）⇒ 按 ``on_unavailable.mode``：
-  ``fallback_system``（默认，安全）⇒ 回落系统自己的模型；``fail`` ⇒ 本轮失败。
+**路由边界**：自动档在首次请求前分配执行体。卡面指定路由、或已经发起请求时，
+故障以该路由的原因为准收口，连接续跑仍使用原执行体和模型。
 """
 from __future__ import annotations
 
@@ -36,7 +31,7 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from . import acp_client, picker as picker_mod
-from . import activity, switch
+from . import activity, quota_policy, quota_slots, switch
 from .acp_client import (AcpClient, AcpNotification, CATEGORY_QUOTA,
                          WbAcpError, WbExecutorUnavailable, WbModelUnavailable)
 from .config import Candidate, WbExecConfig, load as load_config
@@ -82,6 +77,26 @@ class _Exec:
     #: 每个工具调用**自己的**步号（一条工具会连发多条 update ⇒ 不能用当前步）。
     _tool_step: dict[str, int] = field(default_factory=dict)
     activity: activity.ToolActivity = field(default_factory=activity.ToolActivity)
+    credential_alias: str = ""
+    paid_attempts: int = 0
+    model_requests: int = 0
+    route_tried: set[tuple[str, str]] = field(default_factory=set)
+    pinned: bool = False
+    billing: dict = field(default_factory=dict)
+
+    @property
+    def route_locked(self) -> bool:
+        return bool(self.pinned or self.model_requests or self.tool_calls or self.text_parts)
+
+
+class _RouteChanged(WbAcpError):
+    def __init__(self, message: str, *, skip: bool = False):
+        super().__init__(message)
+        self.skip = skip
+
+
+class _RouteStopped(WbAcpError):
+    pass
 
 
 # ===================================================================== 判定
@@ -192,54 +207,36 @@ async def maybe_delegate(state: Any) -> Optional[Any]:
     # 工具面；执行体没有 card_tools，委派过去连卡都写不了。
     if getattr(state, "session_id", "") and state.session_id != state.card_id:
         return None
-    # [轮号] 记住**进 bridge 之前**的轮号 —— 任何回落路径都要原样还回去
-    # （回落后系统路径会做 ``state.rounds += 1``；我要是动过它，卡面就"满屏 round 1"）。
-    _orig_rounds = state.rounds
-    # [总开关 2026-10-23] 手动开关（运行时文件，**不用重启**）：
-    #   开 ⇒ 走 WorkBuddy；关 ⇒ 全部走系统自己的模型。
-    #   优先级：运行时开关 > config.enabled（fail-open：文件坏了退回配置）。
-    if not switch.is_enabled():
-        return None
-    if not cfg.enabled:
-        return None
-    if not cfg.candidates:
-        logger.info("[wb_exec] 配比表为空 ⇒ 不委派")
-        return None
-    # 判定顺序：**先看是不是可委派卡**（库读），再看它的执行体选择（覆盖表文件读）
-    # ——不可委派的卡不付 model_override 的文件 IO。
     if not await is_delegable_card(state.work_id, state.card_id, cfg):
         return None
     raw = exec_backend_raw_of(state.work_id, state.card_id)
     backend = raw or BACKEND_AUTO
     if backend == BACKEND_SYSTEM:
         return None
+    from ..message_runner import StepOutcome
+
+    if backend != BACKEND_AUTO and _parse_pinned(backend) is None:
+        state.error = f"卡面指定的执行体路由无效：{backend}"
+        return StepOutcome("error", "wb_exec_unavailable")
+    if not switch.is_enabled() or not cfg.enabled:
+        if raw is None:
+            return None
+        state.error = f"卡面指定的执行体已停用：{backend}"
+        return StepOutcome("error", "wb_exec_unavailable")
     # [开闸范围] ``opt_in``：只有**显式**点了 auto 的卡才接管 ⇒
     # 存量卡默认留在系统自己的模型上，逐张接管（开闸零冲击）。
     if cfg.scope.mode == "opt_in" and raw is None:
         return None
     if getattr(state, "task_contract", None):
-        from ..message_runner import StepOutcome
-
         state.error = "任务核证试点需要系统工具执行链。请选择系统执行体后按原派工接续。"
         return StepOutcome("error", "task_basis_backend_unavailable")
     try:
-        outcome = await run_delegated(state, cfg, backend)
-    except Exception as exc:  # noqa: BLE001 委派失败绝不拖垮主链路
-        logger.error("[wb_exec] 委派异常（回落系统模型）card=%s: %s",
+        return await run_delegated(state, cfg, backend)
+    except Exception as exc:  # noqa: BLE001 委派失败保留原始原因
+        logger.error("[wb_exec] 委派异常 card=%s: %s",
                      state.card_id, exc, exc_info=True)
-        if cfg.on_unavailable == "fail":
-            state.error = f"WorkBuddy 执行体失败: {exc}"
-            from ..message_runner import StepOutcome
-            return StepOutcome("error", "wb_exec_failed")
-        # **如实记账**：本轮实际走的是系统自己的模型（卡面必须显示，别装成在 WorkBuddy 上跑）
-        await _record_fallback(state, f"委派异常：{exc}")
-        # [轮号 2026-10-23 实跑教训] **不要动 state.rounds**！
-        #   回落路径随后会做 ``state.rounds += 1``；我在这里写 0 ⇒ **每轮都被
-        #   重置回 1** ⇒ 卡面"满屏 round 1"（用户 2026-10-23 16:50 当场指出）。
-        #   ⇒ 回落时**原样保留**进 bridge 之前的轮号。
-        state.rounds = _orig_rounds
-        return None
-    return outcome
+        state.error = f"WorkBuddy 执行体失败: {exc}"
+        return StepOutcome("error", "wb_exec_failed")
 
 
 # ===================================================================== 主流程
@@ -273,10 +270,11 @@ async def run_delegated(state: Any, cfg: WbExecConfig, backend: str) -> Any:
         read_timeout_sec=cfg.watchdog.read_timeout_sec,
         busy_wait_sec=cfg.watchdog.busy_wait_sec,
     )
-    # [轮号] 进 bridge 之前的轮号（任何回落路径都要原样还回去）
+    # [轮号] 自动分配未选到候选时，保留进入 bridge 前的轮号。
     _orig_rounds = state.rounds
     state.rounds = 1
     pinned = _parse_pinned(backend)
+    ex.pinned = bool(pinned)
     cand: Optional[Candidate] = None
     cwd = _work_dir(state.work_id)
     if pinned:
@@ -304,6 +302,7 @@ async def run_delegated(state: Any, cfg: WbExecConfig, backend: str) -> Any:
                     "from": f"{s.get('executor')}:{s.get('model')}",
                     "to": (f"{cand.executor}:{cand.model}" if cand else ""),
                     "reason": s.get("reason") or "并发槽已排满",
+                    "before_model_request": True,
                 })
             else:
                 _emit(state, "wb_exec_unavailable", {
@@ -313,14 +312,10 @@ async def run_delegated(state: Any, cfg: WbExecConfig, backend: str) -> Any:
         if cand is not None:
             ex.executor_id, ex.model = cand.executor, cand.model
         else:
-            # 所有候选都**确定不可用**（额度耗尽 / 实测没有这模型）⇒
-            # **安静地不委派**（回落系统模型，但**不**在事件流里刷噪音）
-            logger.info("[wb_exec] 没有可用的执行体候选 ⇒ 本轮走系统自己的模型")
-            # **如实记账**（卡面不能显示成"在 WorkBuddy 上跑"）
-            await _record_fallback(
-                state, "优先级表里的候选当前都不可用（额度耗尽 / 该执行体没有这个模型）")
             state.rounds = _orig_rounds
-            return None
+            state.error = ("当前没有可用的已核实免费档或已授权付费档" if cfg.quota_routing
+                           else "当前没有可用的执行体候选")
+            return StepOutcome("error", "wb_exec_unavailable")
 
     _emit(state, "round_start", {"round": 1, "phase": "wb_exec",
                                  "executor": ex.executor_id, "model": ex.model})
@@ -331,7 +326,7 @@ async def run_delegated(state: Any, cfg: WbExecConfig, backend: str) -> Any:
 
     holder = _holder_id(state)
     try:
-        await _run_with_fallback(state, cfg, ex, cand, cwd)
+        await _run_selected(state, cfg, ex, cand, cwd)
         # [表现分 2026-11-15 · 用户令「把表现分去掉，误杀太多」] note_success
         #   已随表现分整套停用（额度尽改成带 expires_at 的临时标记，见 quota_state）。
         # 记下**实际**路由到的（优先级瀑布选的 / 降级换过的）⇒
@@ -343,20 +338,11 @@ async def run_delegated(state: Any, cfg: WbExecConfig, backend: str) -> Any:
     except WbAcpError as exc:
         logger.error("[wb_exec] 委派最终失败 card=%s: %s", state.card_id, exc)
         _emit(state, "wb_exec_error", {"error": str(exc),
+                                       "executor": ex.executor_id, "model": ex.model,
                                        "resumed": ex.resumed,
                                        "fallbacks": ex.fallback_used})
-        if cfg.on_unavailable == "fail":
-            state.error = f"WorkBuddy 执行体失败: {exc}"
-            return StepOutcome("error", "wb_exec_failed")
-        # 安全默认：回落系统自己的模型（本次委派当作没发生）
-        # **如实记账**：卡面显示"本轮实际走系统自己的模型（原因…）"，
-        #   不能让人以为在 WorkBuddy 上跑（假信号）。
-        #   **kind="slot_full"** ⇒ 这一轮是"并发槽已满"⇒ 下一轮先让路
-        await _record_fallback(state, str(exc))
-        # [轮号] **原样还回去**——系统路径的 step() 随后会做 rounds += 1；
-        # 我在这里写 0 ⇒ 每轮都被重置回 1 ⇒ 卡面"满屏 round 1"。
-        state.rounds = _orig_rounds
-        return None
+        state.error = f"执行体 {ex.executor_id}/{ex.model} 失败: {exc}"
+        return StepOutcome("error", "wb_exec_failed")
     finally:
         # ★ **释放槽位预留**（幂等）：这一轮结束（或换候选）后，
         #   这个执行体的占用数要降下来 ⇒ 后面的卡才不会被误判成"排满"。
@@ -382,6 +368,8 @@ async def run_delegated(state: Any, cfg: WbExecConfig, backend: str) -> Any:
         "session_id": ex.session_id, "tool_calls": ex.tool_calls,
         "resumed": ex.resumed, "fallbacks": ex.fallback_used,
         "elapsed_sec": round(time.monotonic() - ex.watchdog.started_at, 1),
+        **({"credential_alias": ex.credential_alias, "billing": ex.billing}
+           if cfg.quota_routing else {}),
     })
     await _finish_card(state, ex, final_text)
     return StepOutcome("deliver", "wb_exec")
@@ -403,9 +391,10 @@ async def _select_candidate(cfg: WbExecConfig, state: Any,
     **全部排满怎么办**：**不回落系统模型**（＝花钱）⇒ 在**最高优先级那一路排队**
     （强制预留 ⇒ 占用数照样算得对 ⇒ 后面的卡会正确地溢流到下一级）。
 
-    返回 ``(候选, 跳过的原因列表)``；候选为 ``None`` ⇒ 全部候选都**确定不可用**
-    （这时才回落系统模型，并如实记账）。
+    返回 ``(候选, 跳过的原因列表)``；候选为 ``None`` 表示当前无法分配外部执行体。
     """
+    if cfg.quota_routing:
+        return await _select_managed(cfg, state, cwd)
     reg = get_registry()
     holder = _holder_id(state)
     order = picker_mod.priority_order(cfg.candidates)
@@ -452,6 +441,213 @@ async def _select_candidate(cfg: WbExecConfig, state: Any,
     return None, notes
 
 
+async def _candidate_status(reg, cand: Candidate) -> str:
+    if reg.model_unavailable(cand.executor, cand.model):
+        return "unavailable"
+    keys = reg.credentials_for(cand.executor)
+    hold = quota_policy.legacy_hold(cand, keyed=keys is not None)
+    if hold != "ready" or keys is None:
+        return hold
+    return await asyncio.to_thread(quota_slots.availability, cand.executor, keys, cand.model)
+
+
+def _check_stop(state: Any) -> None:
+    from .. import control
+    if control.pending_stop(state.work_id, state.card_id):
+        raise _RouteStopped("用户已停止执行体回合")
+
+
+async def _select_managed(cfg: WbExecConfig, state: Any, cwd: str, *,
+                          tried=(), paid_allowed: bool = True) -> tuple[Optional[Candidate], list[dict]]:
+    reg = get_registry()
+    holder = _holder_id(state)
+    order = picker_mod.priority_order(cfg.candidates)
+    notified = False
+    while True:
+        _check_stop(state)
+        notes = []
+        waiting = False
+        cooling = False
+        paid = []
+        for cand in order:
+            if (cand.executor, cand.model) in tried:
+                continue
+            price = quota_policy.price(cfg, cand)
+            if price == "paid":
+                paid.append(cand)
+                continue
+            status = await _candidate_status(reg, cand) if price == "free" else "unverified_price"
+            if status == "ready":
+                if await reg.try_reserve(cand.executor, cand.model, cwd, holder):
+                    return cand, notes
+                status = "waiting"
+            waiting |= status == "waiting"
+            cooling |= status == "cooldown"
+            notes.append({"executor": cand.executor, "model": cand.model,
+                          "kind": status, "reason": {"waiting": "免费槽忙或即将恢复",
+                                                    "cooldown": "免费额度仍在冷却",
+                                                    "unavailable": "当前没有可用额度或模型",
+                                                    "unverified_price": "免费资格待核实"}[status]})
+        if waiting:
+            if not notified:
+                _emit(state, "wb_exec_queued", {"executor": "", "waiting_for": "全局免费槽或额度恢复"})
+                notified = True
+            await asyncio.sleep(1)
+            continue
+        paid_waiting = False
+        if paid_allowed and quota_policy.has_cost_evidence():
+            for cand in paid:
+                status = await _candidate_status(reg, cand)
+                if status == "ready":
+                    if await reg.try_reserve(cand.executor, cand.model, cwd, holder):
+                        return cand, notes
+                    status = "waiting"
+                paid_waiting |= status in ("waiting", "cooldown")
+        if cooling or paid_waiting:
+            if not notified:
+                reason = "免费额度恢复" if cooling else "付费兜底槽空出"
+                _emit(state, "wb_exec_queued", {"executor": "", "waiting_for": reason})
+                notified = True
+            await asyncio.sleep(5)
+            continue
+        return None, notes
+
+
+async def _authorize_send(ex: _Exec, cand: Candidate) -> None:
+    _check_stop(ex.state)
+    if not ex.cfg.quota_routing:
+        ex.model_requests += 1
+        return
+    price = quota_policy.price(ex.cfg, cand)
+    if price == "unknown":
+        raise _RouteChanged("当前档位的免费或付费资格待核实", skip=True)
+    reg = get_registry()
+    hold = quota_policy.legacy_hold(cand, keyed=reg.credentials_for(cand.executor) is not None)
+    if hold != "ready":
+        raise _RouteChanged("此档位当前处于额度等待或停用状态", skip=(hold == "unavailable"))
+    if price == "paid":
+        if ex.paid_attempts:
+            raise _RouteStopped("本轮的一次付费发起额度已使用")
+        skipped = []
+        if not ex.pinned:
+            if not quota_policy.has_cost_evidence():
+                raise _RouteStopped("免费额度状态待核实，付费请求未发起")
+            for free in ex.cfg.candidates:
+                if quota_policy.price(ex.cfg, free) != "free":
+                    continue
+                key = (free.executor, free.model)
+                status = "attempted" if key in ex.route_tried else await _candidate_status(reg, free)
+                if status in ("ready", "waiting"):
+                    raise _RouteChanged("重新核对发现还有免费档可派或可等")
+                skipped.append({"executor": free.executor, "model": free.model, "status": status})
+        ex.paid_attempts += 1
+        _emit(ex.state, "wb_exec_cost", {"executor": cand.executor, "model": cand.model,
+                                       "decision": "paid", "pinned": ex.pinned, "free_checks": skipped})
+    ex.model_requests += 1
+    ex.billing = {"price_class": price, "status": "unverified"}
+
+
+def _record_usage(ex: _Exec, *usage: object) -> None:
+    if not ex.cfg.quota_routing:
+        return
+    fields = {}
+    for value in usage:
+        fields.update(quota_policy.billing_usage(value))
+    if fields:
+        ex.billing.update({"status": "reported", "usage": fields})
+        if ex.billing.get("price_class") == "free" and any(fields.values()):
+            _emit(ex.state, "wb_exec_cost", {"executor": ex.executor_id, "model": ex.model,
+                                            "decision": "unexpected_charge", "usage": fields})
+
+
+def _selected_model(result: dict) -> str | None:
+    for option in result.get("configOptions") or ():
+        if isinstance(option, dict) and option.get("id") == "model" and option.get("currentValue"):
+            return str(option["currentValue"])
+    return (result.get("models") or {}).get("currentModelId")
+
+
+def _reported_free(result: dict, model: str) -> bool:
+    entries = (result.get("models") or {}).get("availableModels") or ()
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("modelId") == model:
+            rate = str((entry.get("_meta") or {}).get("credits") or "").strip()
+            return bool(re.fullmatch(r"x\s*0(?:\.0+)?(?:\s+credits?)?", rate, re.I))
+    return False
+
+
+def _has_charged_usage(ex: _Exec) -> bool:
+    usage = ex.billing.get("usage") or {}
+    return any(usage.get(key, 0) > 0 for key in ("credit", "creditsUsed", "chargedCredits", "total_cost_usd"))
+
+
+def _retry_at(value: str) -> float | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except ValueError:
+        return None
+
+
+async def _run_keyed(run, state, cfg, ex, current, cwd, registry) -> None:
+    if not cfg.quota_routing:
+        await run(state, cfg, ex, current, cwd, registry)
+        return
+    keys = registry.credentials_for(current.executor) or ()
+    attempted = set()
+    while True:
+        lease, waiting = await quota_slots.acquire(current.executor, keys, current.model, attempted)
+        if lease is None:
+            if not waiting:
+                status = await asyncio.to_thread(
+                    quota_slots.availability, current.executor, keys, current.model)
+                waiting = status in ("ready", "waiting", "cooldown")
+            raise _RouteChanged("当前候选的 Key 无可用槽或额度", skip=not waiting)
+        attempted.add(lease.credential.identity)
+        ex.credential_alias = lease.credential.alias
+        before = ex.model_requests, ex.tool_calls, len(ex.text_parts)
+        async with quota_slots.hold(lease):
+            try:
+                await run(state, cfg, ex, current, cwd, registry)
+            except (_RouteChanged, _RouteStopped, WbModelUnavailable):
+                raise
+            except WbAcpError as exc:
+                data = exc.data if isinstance(exc.data, dict) else {}
+                quota_reason = data.get("quota_reason")
+                rejected = exc.is_quota or exc.is_auth_required
+                sent = ex.model_requests != before[0]
+                before_send = isinstance(exc, WbExecutorUnavailable) and (
+                    not sent or data.get("not_sent"))
+                if rejected or before_send:
+                    reason = ("auth" if exc.is_auth_required else
+                              "rate_limit" if before_send or quota_reason == "rate_limit" else "quota")
+                    await asyncio.to_thread(quota_slots.report, lease, reason,
+                                            data.get("retry_at") or _retry_at(_parse_quota_reset(str(exc))),
+                                            account_wide=bool(data.get("account_wide")) or before_send)
+                    if data.get("task_started") or before[1:] != (ex.tool_calls, len(ex.text_parts)):
+                        raise _RouteStopped(f"执行体已有产出或工具活动，需核对原会话进度：{exc}") from exc
+                    if ex.route_locked:
+                        raise _RouteStopped(str(exc)) from exc
+                    _emit(state, "wb_exec_unavailable", {
+                        "executor": current.executor, "model": current.model,
+                        "credential_alias": ex.credential_alias, "reason": reason,
+                    })
+                    continue
+                if sent:
+                    raise _RouteStopped(f"外部会话结果待核实：{exc}") from exc
+                raise
+            except RuntimeError as exc:
+                if ex.model_requests != before[0]:
+                    raise _RouteStopped(f"外部会话结果待核实：{exc}") from exc
+                raise
+            if ex.billing.get("price_class") == "free" and _has_charged_usage(ex):
+                await asyncio.to_thread(quota_slots.report, lease, "unexpected_charge")
+            else:
+                await asyncio.to_thread(quota_slots.confirm, lease)
+            return
+
+
 async def _hang_watch(ex: _Exec, gw: Any, hang_s: float,
                       current: Candidate) -> None:
     """[死挂检测 2026-11-15] 零事件超限 ⇒ **问 CLI 网关进程本身**判死。
@@ -485,44 +681,38 @@ async def _hang_watch(ex: _Exec, gw: Any, hang_s: float,
                     current.executor, current.model, int(idle), st)
 
 
-async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
-                             cand: Optional[Candidate], cwd: str) -> None:
-    """跑任务；quota ⇒ 切 hy3 重试；连接类失败 ⇒ 重连续跑（上限 ``max_resume``）。
-
-    **三种失败分开处理**（2026-10-23 实测踩出来的）：
-    - **模型不存在**（这个版本没这个模型）⇒ **换候选**，不算失败次数；
-    - **额度耗尽**（``category=="quota"``）⇒ 走 fallback 链（同侧 hy3 → 另一侧 hy3）；
-    - **连接/传输类** ⇒ **续跑**：能恢复就恢复原会话（不重发已完成的工作），
-      恢复不了才新建会话重跑。
-    """
+async def _run_selected(state: Any, cfg: WbExecConfig, ex: _Exec,
+                        cand: Optional[Candidate], cwd: str) -> None:
+    """自动执行体可在首次发起前重选。手动指定和已发起的回合保持原路由。"""
     registry = get_registry()
-    # ★ **降级链 = 优先级顺序**（2026-11-04 用户令：「opencode 不行，再落 workbuddy」）
-    #   ⇒ devin → opencode → workbuddy(glm) → … → hy3（表内最后一级）。
-    #   ⇒ **不是**老的"只跳 fallback.models"（那个只会在 hy3 之间跳）。
+    # 首次请求前，按优先级顺序处理本地探查或排队时发现的变化。
     chain = picker_mod.cascade_chain(cfg.candidates, cand) if cand else []
     chain_idx = 0
     sweep = 0                 # 已回头重扫过几轮（最多 1 轮）
     current = cand
     attempt = 0
     tried: set[tuple[str, str]] = set()
+    ex.route_tried = tried
     holder = _holder_id(state)
     #: [死挂检测 2026-11-15] 同一候选的连续「死挂重置」计数（换候选清零）。
     _last_hang: tuple[str, str] = ("", "")
     _hang_resets = 0
 
-    async def _advance(failed: Candidate) -> Optional[Candidate]:
-        """★ 链**不是一次性的**：走完一轮回到链头再扫 ⇒ 一直换到能干成为止。
-
-        2026-11-06 用户令：「重试三次不是问题，是你重试三次后就结束了，不换人」。
-        病根：``chain_idx`` 只前进不回头，而**槽满 / 额度尽**这些**会变**的状态
-        也会把一格永久吃掉 ⇒ 前面的失败把链消耗光后，续跑用尽再调本函数必然
-        返回 None ⇒ 直接抛 ⇒ 回落系统模型（＝这张卡就结束了）。
-
-        ⇒ 一轮扫完没找到 ⇒ 清空 tried、回到链头**再扫一轮**（槽会空、网会好、
-          额度会恢复）；第二轮放宽「额度标记」用真调当复检；**永久除名不碰**。
-          两轮都找不到才返回 None，调用方这时才允许回落系统模型。
-        """
+    async def _advance(failed: Candidate, *, error: Exception | None = None,
+                       recheck_quota: bool = False) -> Optional[Candidate]:
+        """首次发起前，最多重扫一次或按最新槽、额度重新分配。"""
         nonlocal chain_idx, sweep
+        if ex.route_locked:
+            if error is not None:
+                raise _RouteStopped(str(error)) from error
+            return None
+        if cfg.quota_routing:
+            if not recheck_quota:
+                tried.add((failed.executor, failed.model))
+            registry.release_reserve(failed.executor, holder)
+            nxt, _ = await _select_managed(cfg, state, cwd, tried=tried,
+                                          paid_allowed=not ex.paid_attempts)
+            return nxt
         for _ in range(2):
             if chain_idx >= len(chain):
                 if sweep >= 1:
@@ -549,6 +739,8 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
         if current is None:
             raise WbAcpError("没有可用候选（配比表为空）")
         ex.executor_id, ex.model = current.executor, current.model
+        ex.credential_alias = ""
+        before_request = ex.model_requests
         try:
             # ★ acquire：优先 **CLI 进程池**（一进程一 agent 槽 ⇒ 真并行）；
             #   没有 ⇒ 桌面端主进程自己监听的那个网关（并发 1）。
@@ -557,7 +749,7 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
             #   异常处理 ⇒ 换候选的逻辑根本没机会跑 ⇒ 整张卡白失败。
             if _is_oc_executor(cfg, current.executor):
                 # **opencode 走另一条传输**（HTTP + SSE，不是 ACP）
-                await _run_opencode(state, cfg, ex, current, cwd, registry)
+                await _run_keyed(_run_opencode, state, cfg, ex, current, cwd, registry)
                 return
             if _is_devin_executor(cfg, current.executor):
                 # **Devin 走 CLI 进程**（本地 agent ⇒ 能写本机工作目录）
@@ -565,7 +757,7 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                 return
             if _is_cc_executor(cfg, current.executor):
                 # **Command Code 走 node 起的 CLI**（NDJSON 流式事件）
-                await _run_cc(state, cfg, ex, current, cwd, registry)
+                await _run_keyed(_run_cc, state, cfg, ex, current, cwd, registry)
                 return
             gw = await registry.acquire(current.executor, cwd, current.model)
             gw = await registry.ensure_connection(gw)
@@ -577,14 +769,7 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                                       setattr(ex, "last_event_ts", time.time())),
                 extra_headers=gw.headers(),
             )
-            # [槽位 2026-10-24] **占槽，不排队**：
-            # [槽位 2026-10-24] **槽满 ⇒ 排队等**（用户令：「槽满就他妈排队」）。
-            #   ★ **不换候选、不回落系统模型** —— 让路＝走系统自己的模型＝**花钱**，
-            #     用户不接受 ⇒ 一律在 WorkBuddy 侧排队等。
-            #   ★ 排队是**可见的**：emit「排队中」⇒ 人看得见它在等（不是"卡死"）。
-            #   ★ 真·卡死的根因**不是排队**，而是**槽被永久占着**
-            #     （CLI 卡在等人工批准 ⇒ 没人批 ⇒ 槽不释放）⇒ 根治在
-            #     「**自动批准权限请求**」，不在这里。
+            # 槽满时显示排队状态。指定路由或已发起调用的回合在原槽等待。
             holder = _holder_id(state)
             sem = registry.semaphore_for(gw.base_url)
             _reselect = float(getattr(cfg.watchdog, "reselect_wait_sec",
@@ -604,8 +789,8 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                             "model": current.model,
                             "waiting_for": registry.slot_holder(gw.base_url),
                         })
-                    if _reselect <= 0:
-                        await sem.acquire()          # 关闭改道 ⇒ 原死等语义
+                    if ex.route_locked or _reselect <= 0:
+                        await sem.acquire()
                     else:
                         # [排队改道 2026-11-15 · 用户令] **死等改「限时等 + 重选」**：
                         # 等满 RESELECT 秒还没轮到 ⇒ 释放预留、沿优先级链重选一次
@@ -618,6 +803,8 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                                                    timeout=_reselect)
                         except asyncio.TimeoutError:
                             registry.release_reserve(current.executor, holder)
+                            if cfg.quota_routing:
+                                raise _RouteChanged("等待免费槽后重新分配")
                             # [排队改道·修 2026-11-15] **不烧 sweep**：改道借用
                             #   _advance，而 _advance 的 sweep=1 会放宽额度闸
                             #   （额度尽的档不再跳过）⇒ 今晚现场改道到已被标
@@ -634,6 +821,7 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                                     "to": f"{nxt.executor}:{nxt.model}",
                                     "reason": (f"排队 {_reselect:.0f}s 未轮到"
                                                " ⇒ 改道重选"),
+                                    "before_model_request": True,
                                 })
                                 logger.warning(
                                     "[wb_exec] 排队 %.0fs 未轮到 ⇒ 改道 %s/%s",
@@ -687,7 +875,21 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                     #   ⇒ 早先这个检查把国版那 30% 权重全跳过了。
                     #   ⇒ 现在只认**实测证据**：真调失败报 "Model unavailable" 才算。
                     await _apply_guards(client, sid, cfg, gw.source)
-                    await client.set_config_option(sid, "model", current.model)
+                    selected = await client.set_config_option(sid, "model", current.model)
+                    if cfg.quota_routing:
+                        actual = _selected_model(selected)
+                        wants_free = quota_policy.price(cfg, current) == "free"
+                        if actual is None or (wants_free and not _reported_free(selected, current.model)):
+                            selected = await client.session_load(sid, cwd)
+                            actual = _selected_model(selected) or actual
+                        if actual != current.model:
+                            raise _RouteChanged("执行体未确认实际模型，暂停发起请求", skip=True)
+                        if wants_free and not _reported_free(selected, current.model):
+                            raise _RouteChanged("执行体未确认此模型为零费率", skip=True)
+                    elif (actual := _selected_model(selected)) and actual != current.model:
+                        raise WbModelUnavailable(
+                            f"执行体报告当前模型为 {actual}，所选模型为 {current.model}")
+                    await _authorize_send(ex, current)
                     ex.model = current.model
                     ex.last_event_ts = time.time()   # 以 model 帧为活跃起点
                     _emit(state, "wb_exec_model", {
@@ -703,8 +905,7 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                     #   发帧，会误杀）：HANG 秒零事件 ⇒ 问 CLI 网关 busy：进程死/
                     #   idle 判死；busy=True 再宽限一轮；两轮仍零事件也判死。
                     #   判死 ⇒ **重置回队**：cancel prompt、attempt+1 走 resume 续跑、
-                    #   释放槽、回主循环重新选路/排队（排队改道逻辑生效）；同一候选
-                    #   连续重置超过 max_resume 次 ⇒ 才升级为换候选。
+                    #   释放槽、回主循环等待原执行体；用尽重连次数后报告失败。
                     prompt_t = asyncio.create_task(client.prompt(
                         sid, task_text, read_timeout=None))
                     mon_t = asyncio.create_task(_hang_watch(
@@ -746,6 +947,13 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                     #   ⇒ 不检查的话，这张卡会**假装成功**（0 工具 0 正文），
                     #   卡面显示"已完成"、实际啥也没干。必须当失败处理。
                     _raise_if_prompt_failed(result)
+                    usage_meta = result.get("_meta") or {}
+                    _record_usage(ex, result, result.get("usage"), usage_meta,
+                                  usage_meta.get("usage"), usage_meta.get("codebuddy.ai/usage"))
+                    if ex.billing.get("price_class") == "free" and _has_charged_usage(ex):
+                        from . import quota_state
+                        quota_state.mark_exhausted(current.executor, current.model,
+                                                   "免费档返回了实际积分扣费", manual=True)
                     # ★ **空结果守卫**（2026-11-01 加）：0 工具 + 0 正文 ⇒ **一定没干成活**
                     #   （现场 card_143 **首轮**：wb-intl/deepseek-v4.1-flash 交回空回执
                     #     ——工具调用 0 次、无正文、无产物 ⇒ 系统却发了 ``done``
@@ -761,13 +969,33 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                 registry.release_slot(gw.base_url, holder)
                 sem.release()
             return
+        except _RouteStopped:
+            raise
+        except _RouteChanged as exc:
+            registry.release_reserve(current.executor, holder)
+            if ex.route_locked:
+                raise _RouteStopped(str(exc)) from exc
+            if exc.skip:
+                tried.add((current.executor, current.model))
+            nxt, _ = await _select_managed(cfg, state, cwd, tried=tried,
+                                          paid_allowed=not ex.paid_attempts)
+            if nxt is None:
+                raise _RouteStopped(str(exc)) from exc
+            if nxt != current:
+                ex.fallback_used.append(f"{nxt.executor}:{nxt.model}")
+                _emit(state, "wb_exec_fallback", {"from": f"{current.executor}:{current.model}",
+                                                  "to": f"{nxt.executor}:{nxt.model}",
+                                                  "reason": str(exc), "before_model_request": True})
+            current = nxt
+            attempt = 0
+            continue
         except WbModelUnavailable as exc:
             # 该版本没这个模型（**实测出来的**）⇒ **往下一优先级**走
             # （只在优先级表内跳 ⇒ 不换表外付费模型）。
             registry.note_model_unavailable(current.executor, current.model)
             tried.add((current.executor, current.model))
             registry.release_reserve(current.executor, holder)
-            nxt = await _advance(current)
+            nxt = await _advance(current, error=exc)
             if nxt is None:
                 raise WbAcpError(
                     f"优先级表里的模型在本机都不存在: {exc}") from exc
@@ -776,6 +1004,7 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                 "from": f"{current.executor}:{current.model}",
                 "to": f"{nxt.executor}:{nxt.model}",
                 "reason": str(exc),
+                "before_model_request": True,
             })
             logger.warning("[wb_exec] 模型不存在 ⇒ 换下一优先级：%s → %s（%s）",
                            f"{current.executor}:{current.model}",
@@ -787,7 +1016,7 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
             # （实测 2026-10-23 20:50：桌面端托管的网关会自己消失）。
             tried.add((current.executor, current.model))
             registry.release_reserve(current.executor, holder)
-            nxt = await _advance(current)
+            nxt = await _advance(current, error=exc)
             if nxt is None:
                 raise WbAcpError(
                     f"优先级表里的执行体都暂时用不了: {exc}") from exc
@@ -796,6 +1025,7 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                 "from": f"{current.executor}:{current.model}",
                 "to": f"{nxt.executor}:{nxt.model}",
                 "reason": str(exc),
+                "before_model_request": True,
             })
             logger.warning("[wb_exec] 执行体不可用 ⇒ 换下一优先级：%s → %s（%s）",
                            f"{current.executor}:{current.model}",
@@ -820,12 +1050,12 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                 registry.note_auth_failure(current.executor)
                 _emit(state, "wb_exec_unavailable", {
                     "executor": current.executor, "model": current.model,
-                    "reason": "上游报鉴权失败（登录态失效）⇒ 已让路给下一优先级",
+                    "reason": "上游报鉴权失败（登录态失效）",
                     "error": str(exc),
                 })
                 tried.add((current.executor, current.model))
                 registry.release_reserve(current.executor, holder)
-                nxt = await _advance(current)
+                nxt = await _advance(current, error=exc)
                 if nxt is None:
                     raise WbAcpError(
                         f"优先级表里的执行体都鉴权失败（{ex.fallback_used}）: {exc}") from exc
@@ -837,6 +1067,7 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                     "from": f"{current.executor}:{current.model}",
                     "to": f"{nxt.executor}:{nxt.model}",
                     "reason": str(exc),
+                    "before_model_request": True,
                 })
                 current = nxt
                 attempt = 0          # ★ 换人 ⇒ 重试预算重新算
@@ -846,19 +1077,21 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                 #   ``_meta['codebuddy.ai/errorMessage'].category == "quota"``）
                 #   ⇒ 记进额度状态表 ⇒ **这个候选之后让路**（跳到下一优先级）
                 #   ⇒ 不用每次都先失败一轮才换（那会白花一次请求 + 一段时间）。
-                registry.mark_exhausted(
-                    current.executor, current.model, "quota",
-                    expires_at=_parse_quota_reset(str(exc)))
+                expiry = _parse_quota_reset(str(exc))
+                if cfg.quota_routing and not expiry:
+                    expiry = (datetime.now().astimezone() + timedelta(minutes=5)).isoformat()
+                registry.mark_exhausted(current.executor, current.model, "quota", expires_at=expiry)
                 _emit(state, "wb_exec_unavailable", {
                     "executor": current.executor, "model": current.model,
-                    "reason": "额度耗尽，已让路给下一优先级",
+                    "reason": "额度耗尽",
                     "error": str(exc),
                 })
             if exc.is_quota:
                 # ★ **额度尽 ⇒ 立刻往下一优先级走**（用户令：「额度用完了，就落 opencode」）
-                tried.add((current.executor, current.model))
+                if not cfg.quota_routing:
+                    tried.add((current.executor, current.model))
                 registry.release_reserve(current.executor, holder)
-                nxt = await _advance(current)
+                nxt = await _advance(current, error=exc, recheck_quota=cfg.quota_routing)
                 if nxt is None:
                     raise WbAcpError(
                         f"候选全部额度耗尽（{ex.fallback_used}）: {exc}") from exc
@@ -870,10 +1103,13 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                     "from": f"{current.executor}:{current.model}",
                     "to": f"{nxt.executor}:{nxt.model}",
                     "reason": str(exc),
+                    "before_model_request": True,
                 })
                 current = nxt
                 continue
             # 连接/传输类 ⇒ **重试同一个执行体**（★ 2026-11-04 改）
+            if cfg.quota_routing and ex.model_requests > before_request:
+                raise _RouteStopped(f"外部会话结果待核实：{exc}") from exc
             #   原来这里是"换一次候选"⇒ **每失败一次就换一个执行体从头干**
             #   ⇒ 现场表现：反反复复失败、反反复复换人接手（card_211 白跑 4 轮）。
             #   ⇒ "排满"是**容量**问题（该溢流到下一优先级）；
@@ -881,7 +1117,7 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
             # ★ 明确标了"重试没用"的失败（如 rc=8 轮数用尽）⇒ **不重试同一路，
             #   但要继续让路**（2026-11-04 用户现场指出：不该在这里就回落系统模型）
             if getattr(exc, "no_retry", False):
-                nxt = await _advance(current)
+                nxt = await _advance(current, error=exc)
                 if nxt is not None:
                     registry.release_reserve(current.executor, holder)
                     current = nxt
@@ -899,7 +1135,7 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                 #   连锁 ban 掉 cn glm/hy3/hy4free。额度尽由带 expires_at 的
                 #   临时标记接管。
                 # ★ **续跑用尽 ⇒ 让路下一优先级**（不是直接抛 ⇒ 落系统模型＝花钱）
-                nxt = await _advance(current)
+                nxt = await _advance(current, error=exc)
                 if nxt is not None:
                     used = attempt - 1    # 实际续跑次数（attempt 此时 = max_resume+1）
                     registry.release_reserve(current.executor, holder)
@@ -913,6 +1149,7 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                         "from": f"{current.executor}:{current.model}",
                         "to": f"{nxt.executor}:{nxt.model}",
                         "reason": f"续跑 {used} 次仍未成功：{str(exc)}",
+                        "before_model_request": True,
                     })
                     current = nxt
                     attempt = 0          # ★ 换人 ⇒ 重试预算重新算
@@ -932,7 +1169,7 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
             # （**必须放在 WbAcpError 之后**：WbAcpError 是 RuntimeError 的子类。）
             tried.add((current.executor, current.model))
             registry.release_reserve(current.executor, holder)
-            nxt = await _advance(current)
+            nxt = await _advance(current, error=exc)
             if nxt is None:
                 raise WbExecutorUnavailable(
                     f"优先级表里的执行体都暂时用不了: {exc}") from exc
@@ -941,6 +1178,7 @@ async def _run_with_fallback(state: Any, cfg: WbExecConfig, ex: _Exec,
                 "from": f"{current.executor}:{current.model}",
                 "to": f"{nxt.executor}:{nxt.model}",
                 "reason": str(exc),
+                "before_model_request": True,
             })
             logger.warning("[wb_exec] 执行体不可用（%s）⇒ 换下一优先级：%s → %s",
                            exc, f"{current.executor}:{current.model}",
@@ -1181,13 +1419,17 @@ async def _run_cc(state: Any, cfg: WbExecConfig, ex: "_Exec",
             })
 
     async with sem:
+        await _authorize_send(ex, current)
         _emit(state, "wb_exec_model", {
             "executor": current.executor, "model": current.model,
             "session_id": "", "transport": "command-code",
+            **({"credential_alias": ex.credential_alias} if ex.credential_alias else {}),
         })
+        key_arg = {"credential_alias": ex.credential_alias} if ex.credential_alias else {}
         res = await runner.run(task_text, cwd, model=current.model,
-                               on_event=_on_event)
+                               on_event=_on_event, **key_arg)
 
+    _record_usage(ex, res.get("usage"))
     text = str(res.get("text") or "")
     if text:
         ex.text_parts.append(text)
@@ -1196,23 +1438,35 @@ async def _run_cc(state: Any, cfg: WbExecConfig, ex: "_Exec",
     kind = str(res.get("kind") or "error")
     rc = res.get("rc")
     stderr_tail = str(res.get("stderr_tail") or "").strip()
+    if cfg.quota_routing and kind in ("credential_missing", "spawn_failed"):
+        raise WbExecutorUnavailable("Command Code 未能启动所选 Key 的子进程",
+                                    data={"not_sent": True})
     # ★ **按退出码分流**（2026-11-04 · command-code 自己的码表）：
     #   5 RATE_LIMITED / 10 INSUFFICIENT_CREDITS ⇒ **额度/限流**
     #     ⇒ 记额度状态 ⇒ **立刻让路下一优先级**（原来当普通失败 ⇒ 同一路重试 4 次全白跑）
     #   3 AUTH_ERROR ⇒ 鉴权失败 ⇒ 标记该执行体不可用
     #   8 MAX_TURNS_REACHED ⇒ **agent 干了活但没在轮数内收尾**
     #     ⇒ 如实报"达到轮数上限"，但**不重复重试**（重试只能从头再来）
+    if cfg.quota_routing and kind == "auth_error":
+        raise WbAcpError("Authentication required: Command Code 拒绝此 Key",
+                         category="auth", data={"task_started": bool(res.get("tools"))})
     if kind in ("rate_limit", "insufficient_credits"):
         why = "限流" if kind == "rate_limit" else "额度不足"
-        registry.mark_exhausted(
-            current.executor, current.model, f"command-code 报{why}（rc={rc}）",
-            expires_at=_parse_quota_reset(stderr_tail + " " + " | ".join(errs)))
+        if not cfg.quota_routing:
+            registry.mark_exhausted(
+                current.executor, current.model, f"command-code 报{why}（rc={rc}）",
+                expires_at=_parse_quota_reset(stderr_tail + " " + " | ".join(errs)))
         raise WbAcpError(
             f"Command Code {why}（rc={rc}）："
             f"{(stderr_tail or ' | '.join(errs) or '上游未给原文')}",
-            category=acp_client.CATEGORY_QUOTA)
+            category=acp_client.CATEGORY_QUOTA,
+            data={"quota_reason": "rate_limit" if kind == "rate_limit" else "quota",
+                  "account_wide": kind == "insufficient_credits", "task_started": bool(res.get("tools"))})
     for e in errs:
         if _looks_exhausted(e):
+            if cfg.quota_routing:
+                raise WbAcpError(e, category=CATEGORY_QUOTA,
+                                 data={"task_started": bool(res.get("tools"))})
             registry.mark_exhausted(
                 current.executor, current.model,
                 "command-code 报额度/配额用完",
@@ -1324,6 +1578,7 @@ async def _run_devin(state: Any, cfg: WbExecConfig, ex: "_Exec",
             })
 
     async with sem:
+        await _authorize_send(ex, current)
         _emit(state, "wb_exec_model", {
             "executor": current.executor, "model": current.model,
             "session_id": "", "transport": "devin-cli",
@@ -1438,6 +1693,8 @@ def _restore_quota(cfg: WbExecConfig, ex: Any, executor_id: str,
     ★ 2026-11-04：优先级模式下**不再需要"把权重还回去"**（份额转移是配比时代的
     机制）⇒ 这里只清额度状态。
     """
+    if cfg.quota_routing:
+        return
     reg = get_registry()
     if not reg.is_exhausted(executor_id, model):
         return
@@ -1511,7 +1768,7 @@ async def _run_opencode(state: Any, cfg: WbExecConfig, ex: "_Exec",
     provider = (ex_cfg.oc_provider_id if ex_cfg else "") or "wb-direct"
     model = current.model
     if ex_cfg and ex_cfg.oc_models and model not in ex_cfg.oc_models:
-        model = ex_cfg.oc_models[0]
+        raise WbModelUnavailable(f"opencode 未登记所选模型 {model}")
     holder = _holder_id(state)
 
     def _on_wait() -> None:
@@ -1521,8 +1778,9 @@ async def _run_opencode(state: Any, cfg: WbExecConfig, ex: "_Exec",
             "waiting_for": "opencode 槽（池满 ⇒ 排队等，不回落、不花钱）",
         })
 
+    key_arg = {"credential_alias": ex.credential_alias} if ex.credential_alias else {}
     gw = await registry._acquire_oc(current.executor, cwd, current.model,
-                                    on_wait=_on_wait)
+                                    on_wait=_on_wait, **key_arg)
     if gw is None:
         raise WbExecutorUnavailable(
             f"执行体 {current.executor} 的 opencode 池不可用")
@@ -1534,6 +1792,7 @@ async def _run_opencode(state: Any, cfg: WbExecConfig, ex: "_Exec",
     # ★ **运行时已经占上槽了**（busy_session 已设）⇒ **释放选择期的预留**
     #   ⇒ 占用数不被重复计算（否则这个执行体会被误判成"排满"一倍）。
     registry.release_reserve(current.executor, holder)
+    retain_session = False
     try:
         task_text = await _build_task_text(state, cfg, ex, cwd)
         done = asyncio.Event()
@@ -1583,8 +1842,18 @@ async def _run_opencode(state: Any, cfg: WbExecConfig, ex: "_Exec",
                         code = data.get("statusCode")
                         text = (f"{err.get('name') or 'Error'}: {msg}"
                                 + (f"（HTTP {code}）" if code else ""))
+                        rate_limited = cfg.quota_routing and str(code) == "429"
+                        auth_failed = cfg.quota_routing and str(code) == "401"
+                        headers = data.get("responseHeaders") or {}
+                        retry_after = ""
+                        if isinstance(headers, dict):
+                            retry_after = next((str(value) for key, value in headers.items()
+                                                if key.lower() == "retry-after"), "")
                         oc_error.append({"msg": text,
-                                         "exhausted": _looks_exhausted(msg),
+                                         "exhausted": rate_limited or _looks_exhausted(msg),
+                                         "auth_failed": auth_failed,
+                                         "quota_reason": "rate_limit" if rate_limited else "quota",
+                                         "retry_at": _retry_after(retry_after),
                                          "reason": "api_error"})
                         logger.error("[wb_exec] opencode 报错：%s", text)
                         _emit(state, "wb_exec_error", {
@@ -1617,8 +1886,13 @@ async def _run_opencode(state: Any, cfg: WbExecConfig, ex: "_Exec",
                                 #   （不空等、不假装成功——空等就是这次的卡死）
                                 text = (f"opencode 拒绝执行"
                                         f"（{reason or '需要用户动作'}）：{msg}")
-                                oc_error.append({"msg": text, "exhausted": True,
-                                                 "reason": reason or "需要用户动作"})
+                                rate_limited = reason in ("rate_limit", "rate_limit_exceeded", "too_many_requests")
+                                exhausted = (reason == "free_tier_limit" or rate_limited
+                                             or _looks_exhausted(msg))
+                                oc_error.append({"msg": text, "exhausted": exhausted or not cfg.quota_routing,
+                                                 "reason": reason or "需要用户动作",
+                                                 "quota_reason": "rate_limit" if rate_limited else "quota",
+                                                 "account_wide": action.get("scope") == "account"})
                                 logger.error("[wb_exec] opencode 重试但需用户动作：%s",
                                              text)
                                 _emit(state, "wb_exec_error", {
@@ -1637,10 +1911,24 @@ async def _run_opencode(state: Any, cfg: WbExecConfig, ex: "_Exec",
 
         watcher = asyncio.create_task(_watch())
         try:
-            await client.prompt_async(sid, provider, model, task_text, cwd)
+            await _authorize_send(ex, current)
+            retain_session = cfg.quota_routing
+            try:
+                await client.prompt_async(sid, provider, model, task_text, cwd)
+            except oc_mod.OcError as exc:
+                if cfg.quota_routing and exc.status == 429:
+                    retain_session = False
+                    raise WbAcpError(str(exc), category=CATEGORY_QUOTA,
+                                     data={"quota_reason": "rate_limit",
+                                           "retry_at": _retry_after(exc.retry_after)}) from exc
+                if cfg.quota_routing and exc.status == 401:
+                    retain_session = False
+                    raise WbAcpError("Authentication required: opencode 拒绝此 Key", category="auth") from exc
+                raise
             _emit(state, "wb_exec_model", {
                 "executor": current.executor, "model": model,
                 "session_id": sid,
+                **({"credential_alias": ex.credential_alias} if ex.credential_alias else {}),
             })
             await asyncio.wait_for(
                 done.wait(), timeout=float(cfg.watchdog.read_timeout_sec))
@@ -1665,18 +1953,32 @@ async def _run_opencode(state: Any, cfg: WbExecConfig, ex: "_Exec",
             # ★ **上游明确说"额度/配额用完了" ⇒ 记进额度状态表**
             #   ⇒ 之后这个候选**让路**（份额自动分给其它候选）⇒ 不再每次都去打它。
             for e in oc_error:
-                if e.get("exhausted"):
+                if e.get("exhausted") and not cfg.quota_routing:
                     registry.mark_exhausted(current.executor, model,
                                             str(e.get("reason") or "额度耗尽"))
             # ★ **带上 category="quota"** ⇒ 上层按「额度/过载」处理
             #   ⇒ 走**换候选**那条路（emit ``wb_exec_fallback``）
             #   而不是「续跑」那条（语义不对：不是断线续跑，是额度没了换人）。
             _first = oc_error[0]
+            task_started = cfg.quota_routing and await _oc_has_progress(client, sid, cwd)
+            if cfg.quota_routing and (_first.get("exhausted") or _first.get("auth_failed")):
+                retain_session = task_started
+            if _first.get("auth_failed"):
+                raise WbAcpError("Authentication required: opencode 拒绝此 Key", category="auth",
+                                 data={"task_started": task_started})
             raise WbAcpError(
                 f"opencode 执行体报错：{_first['msg']}",
+                data={"quota_reason": _first.get("quota_reason"), "account_wide": _first.get("account_wide"),
+                      "task_started": task_started, "retry_at": _first.get("retry_at")},
                 category=(CATEGORY_QUOTA if _first.get("exhausted") else ""))
         # **正文在 messages 里**（`POST .../message` 的响应体 parts 可能是空的）
         msgs = await client.messages(sid, cwd)
+        costs = [m.get("info", {}).get("cost") for m in msgs
+                 if isinstance(m, dict) and isinstance(m.get("info"), dict)
+                 and m["info"].get("role") == "assistant"]
+        costs = [c for c in costs if isinstance(c, (int, float)) and not isinstance(c, bool)]
+        if costs:
+            _record_usage(ex, {"cost": sum(costs)})
         text = oc_mod.session_text(msgs)
         if text:
             ex.text_parts.append(text)
@@ -1695,23 +1997,48 @@ async def _run_opencode(state: Any, cfg: WbExecConfig, ex: "_Exec",
         if not text.strip() and _tools == 0 and ex.tool_calls == 0:
             raise WbAcpError(
                 "opencode 执行体返回空结果（0 工具 0 正文）⇒ 判定失败，不当成功")
+        retain_session = False
         # 收口事件由外层统一 emit（避免重复两遍）
     finally:
         registry.release_slot(gw.base_url, holder)
-        if server is not None:
-            try:
-                server.busy_session = ""
-            except Exception:  # noqa: BLE001
-                pass
         # ★ **用完就清**：在 **opencode 自己的存储**里删掉**我们这一轮那个**会话
         #   （只按精确 id 删自己建的；用户的会话一个不碰 —— 见 cleanup.py）。
         #   ★ 放在 `client.close()` **之前** ⇒ 连接还在 ⇒ 才能删。
-        await _cleanup_session(cfg, state, ex, current, cwd,
-                               session_id=sid, client=client)
         try:
+            if not retain_session:
+                await _cleanup_session(cfg, state, ex, current, cwd,
+                                       session_id=sid, client=client)
             await client.close()
         except Exception:  # noqa: BLE001
             pass
+        finally:
+            if server is not None and getattr(server, "busy_session", "") == sid:
+                server.busy_session = ""
+
+
+def _retry_after(value: str) -> float | None:
+    from email.utils import parsedate_to_datetime
+    if value.isdecimal():
+        return time.time() + int(value)
+    try:
+        return parsedate_to_datetime(value).timestamp()
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+async def _oc_has_progress(client, sid: str, cwd: str) -> bool:
+    try:
+        messages = await asyncio.wait_for(client.messages(sid, cwd), timeout=8)
+    except (RuntimeError, asyncio.TimeoutError):
+        return True
+    for row in messages:
+        if not isinstance(row, dict) or (row.get("info") or {}).get("role") != "assistant":
+            continue
+        for part in row.get("parts") or ():
+            if isinstance(part, dict) and (part.get("type") == "tool"
+                                          or (part.get("type") == "text" and part.get("text"))):
+                return True
+    return False
 
 
 async def _resume_session(client: AcpClient, session_id: str,
@@ -1846,9 +2173,9 @@ def _emit(state: Any, ev_type: str, data: dict[str, Any]) -> None:
                                     text, extra or None)
             return
         event_stream.emit(state.work_id, state.card_id, ev_type, data)
-        if ev_type in ("wb_exec_start", "wb_exec_model", "tool_call"):
+        if ev_type in ("wb_exec_start", "wb_exec_queued", "wb_exec_model", "tool_call"):
             from .. import progress
-            phase = "external_queued" if ev_type == "wb_exec_start" else "external_running"
+            phase = "external_queued" if ev_type in ("wb_exec_start", "wb_exec_queued") else "external_running"
             progress.update_phase(state.work_id, state.card_id, phase)
     except Exception as exc:  # noqa: BLE001 展示层零阻断
         logger.warning("[wb_exec] 事件 %s 落盘失败（不阻断）: %s", ev_type, exc)
@@ -2134,46 +2461,6 @@ async def _record_routed(state: Any, ex: _Exec) -> None:
         model_override.put_row(state.work_id, state.card_id, cur, src="manual")
     except Exception as exc:  # noqa: BLE001 记账失败不阻断交付
         logger.warning("[wb_exec] 记 last_routed 失败（不阻断）card=%s: %s",
-                       state.card_id, exc)
-
-
-async def _record_fallback(state: Any, reason: str, kind: str = "") -> None:
-    """**回落记账**：本轮实际走的是**系统自己的模型** ⇒ 如实写进卡面。
-
-    **为什么必须有这个**（2026-10-23 19:55 用户要求"靠谱"）：
-    委派失败会**静默**回落系统路径，卡面若还显示"走 WorkBuddy"，
-    人就会以为"在 WorkBuddy 上跑"——**假信号**。
-    ⇒ 回落时把 ``last_routed.fallback = "system"`` ＋原因写进去，
-    卡面显示"本轮实际走系统自己的模型（原因…）"。
-
-    ``kind="slot_full"`` ⇒ 这一轮是**因并发槽已满**回落
-
-    [可见性 2026-11-15 · 用户困惑「执行卡怎么路由到卡面模型」] 原先只写
-    ``model_override`` 覆盖行 ⇒ **事件流里一条记录都没有**，用户在画布上
-    根本看不出为什么任务落到卡面模型。⇒ 补一条 ``wb_exec_unavailable``
-    事件（静默回落也可见，不刷屏：每轮最多一条）。
-    """
-    try:
-        _emit(state, "wb_exec_unavailable", {
-            "executor": "", "model": "",
-            "reason": f"本轮实际走系统自己的模型（{reason}）",
-        })
-    except Exception:  # noqa: BLE001 可见性零阻断
-        pass
-    try:
-        from ...storage import model_override
-        cur = dict(model_override.get_row(state.work_id, state.card_id) or {})
-        cur["last_routed"] = {
-            "executor": "", "model": "",
-            "at": int(time.time()),
-            "fallback": "system",
-            "reason": str(reason),
-        }
-        if kind:
-            cur["last_routed"]["kind"] = kind
-        model_override.put_row(state.work_id, state.card_id, cur, src="manual")
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[wb_exec] 记回落失败（不阻断）card=%s: %s",
                        state.card_id, exc)
 
 

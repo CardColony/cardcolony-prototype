@@ -8,9 +8,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from pathlib import Path
 
+import httpx
 import pytest
 
 from src.infra.errors import ErrorCode, ModelError
@@ -32,6 +34,61 @@ def _dead_model(vendor="zhipu", wire="m"):
         "base_url": "http://127.0.0.1:1/v1",
         "retry": {"max_attempts": 1, "backoff_seconds": 0},
     }
+
+
+def test_cli_endpoint_protocol_uses_runtime_vendor_key(monkeypatch):
+    monkeypatch.delenv("MOCK_LLM", raising=False)
+    gateway = build_gateway(_cfg(
+        workbuddy={"vendor": "workbuddy-cn", "provider": "wb-cli", "model": "glm-5.3-flash"},
+        devin={"vendor": "devin", "provider": "devin-cli", "model": "swe-2-max"},
+        http=_dead_model(),
+    ))
+
+    assert gateway.cache_route("workbuddy")["endpoint_protocol"] == "declared_text"
+    assert gateway.cache_route("devin")["endpoint_protocol"] == "declared_text"
+    assert gateway.cache_route("http")["endpoint_protocol"] == "native"
+
+
+async def test_stream_tool_choice_reaches_openai_compatible_request(monkeypatch, sandbox):
+    monkeypatch.delenv("MOCK_LLM", raising=False)
+    gateway = build_gateway(_cfg(kimi=_dead_model(vendor="kimi", wire="k3.1-pro")))
+    bodies = []
+    call = {"index": 0, "id": "tool-1", "function": {"name": "read_card", "arguments": "{}"}}
+    frame = {"choices": [{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]}
+
+    async def provider(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, content=f"data: {json.dumps(frame)}\n\ndata: [DONE]\n\n")
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(provider), **kwargs))
+    tools = [{"name": "read_card", "description": "Read a card", "parameters": {"type": "object"}}]
+    regular = [e async for e in gateway.stream_call("kimi", "system", "user", tools=tools)]
+    required = [e async for e in gateway.stream_call("kimi", "system", "user", tools=tools, tool_choice="required")]
+
+    original_body, required_body = bodies
+    assert "tool_choice" not in original_body
+    assert required_body == {**original_body, "tool_choice": "required"}
+    assert regular[-1]["tool_calls"] == required[-1]["tool_calls"]
+    assert required[-1]["tool_calls"][0]["name"] == "read_card"
+
+
+@pytest.mark.parametrize("vendor, protocol, tools, choice, error", [
+    ("kimi", "openai", [], "required", "needs at least one tool"),
+    ("kimi", "openai", [{"name": "read_card"}], {"name": "read_card"}, "Only tool_choice='required'"),
+    ("mavis", "anthropic", [{"name": "read_card"}], "required", "OpenAI-compatible chat routes"),
+])
+async def test_invalid_tool_choice_stops_before_adapter(monkeypatch, sandbox, vendor, protocol, tools, choice, error):
+    monkeypatch.setenv("MOCK_LLM", "1")
+    gateway = build_gateway(_cfg(seat={**_dead_model(vendor=vendor), "provider": protocol}))
+
+    def unexpected_call(_options):
+        pytest.fail("Invalid tool choice reached the runtime")
+
+    monkeypatch.setattr(gateway._runtime, "stream", unexpected_call)
+    with pytest.raises(ValueError, match=error):
+        async for _ in gateway.stream_call("seat", "system", "user", tools=tools, tool_choice=choice):
+            pytest.fail("Invalid tool choice began streaming")
 
 
 @pytest.mark.parametrize("streaming", [False, True])

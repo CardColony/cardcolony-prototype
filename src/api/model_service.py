@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """模型网关单例与调用封装。
 
-gateway 真实接口（src/model_gateway/gateway.py，禁止修改，按其实际签名接入）：
+网关接口（src/model_gateway/gateway.py）：
 - 构造：ModelGateway(config: dict)，config 是 models.yaml 经 model_config 编译后的平铺结构
   （gateway 内部访问 self.config["models"][model_name] 和 config["retry_grading"]）。
 - call() 返回 {content, tool_calls, truncated_tool_call, truncated_reply,
@@ -176,8 +176,13 @@ async def call_main(
     gateway: Optional[Any] = None,
     ledger_task: Optional[dict] = None,
     session_id: str = "",
+    stream_content: bool = True,
+    tool_choice: str | None = None,
+    allow_native_text_tools: bool = True,
 ) -> tuple[dict[str, Any], str]:
     """以指定模型名发起调用，返回 (gateway结果, 实际使用的模型名)。
+
+    旧调用仍可传 fallbacks 参数，该参数不参与选路。
 
     Phase 7：tools 透传给 gateway.call（OpenAI function calling）。
     [凝练折叠开启 2026-10-07·任务5] 增 model_name 参数（缺省 None → 取当前默认模型，
@@ -191,6 +196,7 @@ async def call_main(
       2. 思考增量**不进** content（只作逐字流事件），故正文判定与续写不受污染（无降级，见 2026-10-19 裁定）。
     逐字流经 event_stream.emit_token 落到**独立** SSE（/tokens），
     归属卡经 contextvar 传入；无卡上下文时（凝练/归拢调用）自动不落逐字流。
+    需在发布前查验正文的调用可传 stream_content=False，保留思考流和停止信号。
 
     [F8b/F22 · 2026-10-31 只加不改的五个形参]：
     - ``on_chunk``：每个 chunk 事件旁路（凝练 F8 静默判死的 chunk 计数依据）；
@@ -199,7 +205,11 @@ async def call_main(
     - ``max_tokens``：显式输出帽（F8 computeOutputTokenCap 用）；None ⇒ 沿用模型配置
       （拆闸铁律不变：缺省不注入）。
     """
-    model_name = model_name or model_config.default_model()
+    if model_name is None:
+        if work_id and card_id:
+            model_name = model_config.default_model(work_id=work_id, card_id=card_id, session_id=session_id)
+        else:
+            model_name = model_config.default_model()
     gw = gateway if gateway is not None else get_gateway()
     cfg = (gw.config.get("models") or {}).get(model_name, {})
     events: list[dict[str, Any]] = []
@@ -262,6 +272,7 @@ async def call_main(
                 timeout=cfg.get("timeout"),
                 on_status=events.append,
                 tools=tools,
+                **({"tool_choice": tool_choice} if tool_choice is not None else {}),
                 prior_messages=prior_messages or None,
                 # [当前轮注入消息事件 2026-10-14] 本轮注入消息（context_preamble/
                 # context_injection 的投影）——追加在用户消息之后。默认 None ⇒ 既有
@@ -270,9 +281,6 @@ async def call_main(
                 # [判断协议改注入 2026-10-14] 「仅本次」下发消息（判断协议投影）——
                 # 追加在用户消息之后，**不进轮槽、不固化**；默认 None ⇒ 逐字同旧。
                 turn_once=turn_once or None,
-                # [层内兜底 2026-10-21 · 用户令] 首选重试耗尽就换**同一层**的下一个；
-                # 层内全挂才如实失败，不跨层、不落到全局兜底。
-                fallbacks=fallbacks or None,
                 # [F8b/F22 · 2026-10-31] chunk 旁路＋观测因果链
                 # [二轮审计] 卡位透给网关（在途台账与 model_call 行的「卡」位）
                 on_chunk=on_chunk,
@@ -286,11 +294,10 @@ async def call_main(
                 # 网关 pop 它建本跳活账——不透传给适配器。
                 ledger_task=ledger_task,
                 # [批三返修②] 发送边界守卫：网关**每次**真实出站前
-                # （含同座重试/换座 attempt）调用——材料在网关内部重试
+                # （含同座重试）调用——材料在网关内部重试
                 # 边界一样要复核，不能只在进 call_main 前查一次。
                 before_send=before_send,
-                # [批五·同跳预算] 预算对象直通网关——本跳所有重试/
-                # 换座共用一次尝试额度（None ⇒ 旧路径逐字不变）。
+                # [批五·同跳预算] 预算对象直通网关，限制本跳同模型重试的次数。
                 hop_budget=hop_budget,
                 **({"session_id": session_id} if session_id else {}),
             ),
@@ -311,7 +318,7 @@ async def call_main(
                                        "reasoning_chunk", _tk_inc)
                 if _bd_inc:
                     _content_parts.append(_bd_inc)                  # 断流时合成终帧用
-                    if ctx:
+                    if ctx and stream_content:
                         _es.emit_token(ctx[0], ctx[1],
                                        "content_chunk", _bd_inc)
             elif "content" in ev:
@@ -337,7 +344,7 @@ async def call_main(
             _es.emit_token(ctx[0], ctx[1], "reasoning_chunk", _tk_tail)
     if _bd_tail:
         _content_parts.append(_bd_tail)
-        if ctx:
+        if ctx and stream_content:
             _es.emit_token(ctx[0], ctx[1], "content_chunk", _bd_tail)
     if _stop_ev is not None and _stop_ev.is_set() and not result:
         # 停止信号先到（流还没吐终帧）⇒ 与「帧边界停止」同一收口路径
@@ -395,6 +402,14 @@ async def call_main(
     # 思考——剥掉，否则它当真思考存进卡面、又当作真思考回注下一轮。
     result["reasoning_content"] = "".join(_reasoning_parts).replace(
         REASONING_PLACEHOLDER, "")
+    if tool_choice == "required" and not result.get("stopped"):
+        protocol = result.get("protocol_meta") or {}
+        calls = result.get("tool_calls") or []
+        allowed_tools = {str((tool.get("function") or tool).get("name") or "") for tool in tools or []}
+        if (not result.get("terminal_received") or protocol.get("endpoint_protocol") != "native"
+                or not protocol.get("native_calls") or not calls
+                or any(call.get("name") not in allowed_tools for call in calls)):
+            raise ModelError("REQUIRED_TOOL_CALL_MISSING", "端点未返回请求要求的有效原生工具调用。")
     # [2026-10-29 文本工具调用兼容] 有些模型（实弹：deepseek-v4-1-flash-economy）
     # 不用结构化 `tool_calls`，而是把调用写成正文：
     #     <tool_call>{"name": "...", "arguments": {...}}</tool_call>
@@ -407,18 +422,19 @@ async def call_main(
     # 合法通道；pseudo_compat＝原生端点的正文伪调用），循环侧的派发台账与
     # 事件据此单列，不再冒充 native。
     if not result.get("stopped") and result.get("terminal_received", True) and not result.get("tool_calls"):
-        parsed = _parse_text_tool_calls(str(result.get("content") or ""))
-        allowed = {str(((t or {}).get("function") or t).get("name") or "")
-                   for t in (tools or [])}
-        parsed = [c for c in parsed if not allowed or c["name"] in allowed]
-        if parsed:
-            _ep = (result.get("protocol_meta") or {}).get("endpoint_protocol")
-            _ep = _ep or _endpoint_protocol_of(result.get("model_used") or model_name)
+        _ep = (result.get("protocol_meta") or {}).get("endpoint_protocol")
+        _ep = _ep or _endpoint_protocol_of(result.get("model_used") or model_name)
+        if _ep == "declared_text" or allow_native_text_tools:
+            parsed = _parse_text_tool_calls(str(result.get("content") or ""))
+            allowed = {str(((t or {}).get("function") or t).get("name") or "")
+                       for t in (tools or [])}
+            parsed = [c for c in parsed if not allowed or c["name"] in allowed]
             _origin = "declared_text" if _ep == "declared_text" else "pseudo_compat"
             for _c in parsed:
                 _c["_src_origin"] = _origin
-            result["tool_calls"] = parsed
-            result["pseudo_stream_parsed"] = True
+            if parsed:
+                result["tool_calls"] = parsed
+                result["pseudo_stream_parsed"] = True
     if is_mock():
         model_used = "mock"
     else:

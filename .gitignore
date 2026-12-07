@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 logs/
+config/wb_exec_quota.sqlite3*
 .server*.pid
 .env
 .venv/

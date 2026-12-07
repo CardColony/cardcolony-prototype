@@ -268,6 +268,8 @@ class TestSerialize(unittest.TestCase):
         asyncio.run(_collect(adapter, opts))
         self.assertIn("【工具调用协议", sysfile_text)
         self.assertIn("<antml:invoke", sysfile_text)
+        self.assertIn('</antml:parameter>', sysfile_text)
+        self.assertNotIn("<antml:function_calls>", sysfile_text)
         self.assertIn("read_file", sysfile_text)
         self.assertIn("系提示词", sysfile_text)  # 卡系提示词仍在前面
         self.assertNotIn("工具调用协议",

@@ -306,6 +306,21 @@ async def _run_oc(events, msgs, cfg):
 
 
 @pytest.mark.asyncio
+async def test_opencode_missing_model_does_not_send_with_first_model():
+    from src.api.wb_exec.config import Candidate, Executor, WbExecConfig
+
+    executor = Executor("wb-oc", "OpenCode", "", "", "", oc_models=("available",))
+    cfg = WbExecConfig(executors=(executor,))
+    state = _FakeState()
+    ex = bridge._Exec(state=state, cfg=cfg, picker=None)
+    candidate = Candidate(executor="wb-oc", model="selected", weight=1)
+
+    with pytest.raises(bridge.WbModelUnavailable, match="selected"):
+        await bridge._run_opencode(state, cfg, ex, candidate, "D:/x", None)
+    assert ex.model_requests == 0
+
+
+@pytest.mark.asyncio
 async def test_opencode_session_error_must_raise_not_fake_success(monkeypatch, tmp_path):
     """★ `session.error` ⇒ **必须抛错**，不许「0 工具 0 正文假装成功」。
 
@@ -321,6 +336,33 @@ async def test_opencode_session_error_must_raise_not_fake_success(monkeypatch, t
     with pytest.raises(bridge.WbAcpError) as ei:
         await _run_oc([_err_event(), _idle_event()], [], cfg)
     assert "不在你的国家" in str(ei.value) or "403" in str(ei.value), str(ei.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 429])
+async def test_managed_opencode_stream_rejection_identifies_key_failure(monkeypatch, status):
+    from dataclasses import replace
+
+    cfg = replace(wb_config.load(), quota_routing=True)
+    monkeypatch.setattr(bridge, "_build_task_text", lambda *a, **k: _async_val("干活"))
+    monkeypatch.setattr(bridge, "_authorize_send", lambda *a, **k: _async_val(None))
+    event = _err_event("provider rejected the request")
+    event["properties"]["error"]["data"].update({
+        "statusCode": status,
+        "responseHeaders": {"Retry-After": "25"},
+    })
+
+    with pytest.raises(bridge.WbAcpError) as failure:
+        await _run_oc([event], [], cfg)
+
+    exc = failure.value
+    assert not exc.data["task_started"]
+    if status == 401:
+        assert exc.is_auth_required
+    else:
+        assert exc.is_quota
+        assert exc.data["quota_reason"] == "rate_limit"
+        assert exc.data["retry_at"] > bridge.time.time() + 20
 
 
 @pytest.mark.asyncio

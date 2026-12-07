@@ -649,13 +649,13 @@ async def test_human_stop_mid_turn_halt(sandbox, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_speak_step_keeps_full_assembly(sandbox, monkeypatch):
-    """非试点步（speak）在开关开时仍走完整装配——清单/草稿全量在场。"""
+    """完整发言步的首跳发子卡快照，工具续跳沿用被评卡的同一份。"""
     monkeypatch.setenv(ENV, "1")
     from src.storage import review_store
     w = await _mk_world(sandbox, monkeypatch)
     wid, cid, rid, f0 = w["wid"], w["cid"], w["rid"], w["fids"][0]
     st = await review_store.state_of(wid, rid)
-    script = _Plan([_text_frames("我看完草稿了。")])
+    script = _Plan([_read_frames(cid), _text_frames("我看完草稿了。")])
     rec = OutboundRecorder(script)
     rec.install(monkeypatch)
     from src.api import review_runner
@@ -664,6 +664,11 @@ async def test_speak_step_keeps_full_assembly(sandbox, monkeypatch):
     assert LIST_MARK in first, "speak 非试点：清单须完整出站"
     assert CHILD_MARK in first, "speak 非试点：子卡现状须完整出站"
     assert "〈功能标记002〉" in first, "speak：完整草稿须在"
+    assert len(rec.requests) == 2
+    for mark in (CHILD_MARK, LIST_MARK):
+        snapshots = [[msg for msg in req["body"]["messages"]
+                      if msg.get("content", "").startswith(mark)] for req in rec.requests]
+        assert len(snapshots[0]) == 1 and snapshots[1] == snapshots[0]
 
 
 @pytest.mark.asyncio

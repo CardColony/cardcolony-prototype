@@ -180,8 +180,8 @@ def test_b2_tool_table_and_versions():
     """
     src = (ROOT / "src" / "api" / "card_tools.py").read_text(encoding="utf-8")
     assert src.count('": ToolDef(') == 37  # [声明式等待 2026-11-20] 36→37（+declare_wait）
-    assert card_tools.TOOL_TABLE_VERSION == "tools-tc-33"  # [2026-11-20] memory_expand section/revision/cursor
-    assert prompts.BASE_PROMPT_VERSION == "t27-19"  # [2026-11-01] 随现配置对齐（事实分层 t27-2→t27-3）
+    assert card_tools.TOOL_TABLE_VERSION == "tools-tc-35"
+    assert prompts.BASE_PROMPT_VERSION == "t27-20"  # [2026-11-01] 随现配置对齐（事实分层 t27-2→t27-3）
     assert "link_rel" in card_tools.TOOL_REGISTRY
     assert "unlink_rel" in card_tools.TOOL_REGISTRY
     # [2026-11-01] 开关词汇表扩列后 link_rel/unlink_rel 已是独立开关
@@ -450,93 +450,23 @@ def test_b3_render_empty_is_blank():
     assert context_regions.render_dep_relations_region([], []) == ""
 
 
-def test_b3_render_both_directions():
-    """硬判据2：正向「我依赖/关联：B」＋反向「依赖/关联我的：A」；出边带目标需求文档。"""
+def test_b3_render_both_directions_and_keep_distinct_edges():
     out = context_regions.render_dep_relations_region(
         [{"target": "card_003", "kind": "依赖", "detail": "它的接口",
-          "requirements": "接口要支持批量"}], [])
+          "requirements": "不应注入的原文"},
+         {"target": "card_003", "kind": "影响", "detail": "它的兼容层"}],
+        [{"source": "card_001", "kind": "影响", "detail": "同模块"}])
     assert out.startswith("## 依赖关联")
     assert "- 我依赖/关联：card_003（依赖·它的接口）" in out
-    # [2026-11-01] 出边投影目标当前需求文档——接口改了经关系线自动更新
-    assert "card_003 的需求文档（随它卡面更新）：" in out
-    assert "接口要支持批量" in out
-    inn = context_regions.render_dep_relations_region(
-        [], [{"source": "card_001", "kind": "影响", "detail": "同模块"}])
-    assert "- 依赖/关联我的：card_001（影响·同模块）" in inn
-
-
-# ── 成本优化任务书批一（2026-11-20）：同请求内依赖正稿无损去重 ────────────
-
-def test_dedup_same_target_two_edges():
-    """同一卡被两条语义不同的正向边指着 ⇒ 两边两说明都在，正稿只全文一份。"""
-    doc = "A3 契约正文\n第 1 条：接口冻结"
-    out = context_regions.render_dep_relations_region([
-        {"target": "card_007", "kind": "影响", "detail": "波及 L4 实现",
-         "requirements": doc},
-        {"target": "card_007", "kind": "依赖", "detail": "消费 A3 公开能力",
-         "requirements": doc},
-    ], [])
-    assert "- 我依赖/关联：card_007（影响·波及 L4 实现）" in out
-    assert "- 我依赖/关联：card_007（依赖·消费 A3 公开能力）" in out
-    # 正稿逐字只出现一份；第二处留指针行
-    assert out.count("card_007 的需求文档（随它卡面更新）：") == 1
-    assert out.count(doc.split("\n")[0]) == 1
-    assert "同一卡面同一正文，此处不重复展开" in out
-
-
-def test_dedup_empty_doc_no_line():
-    """目标无正稿 ⇒ 边照常，不产生文档行（原行为不变）。"""
-    out = context_regions.render_dep_relations_region(
-        [{"target": "card_007", "kind": "依赖", "detail": "d",
-          "requirements": "  "}], [])
-    assert "- 我依赖/关联：card_007" in out
-    assert "需求文档" not in out
-
-
-def test_dedup_two_cards_same_text_each_kept():
-    """不同卡号即便正文逐字相同，各有自己的文档身份 ⇒ 两份都展示。"""
-    doc = "同一份模板生成的正稿"
-    out = context_regions.render_dep_relations_region([
-        {"target": "card_007", "kind": "依赖", "detail": "d1",
-         "requirements": doc},
-        {"target": "card_009", "kind": "依赖", "detail": "d2",
-         "requirements": doc},
-    ], [])
-    assert out.count("的需求文档（随它卡面更新）：") == 2
-    assert out.count(doc) == 2
-
-
-def test_dedup_same_target_changed_text_both_shown():
-    """同卡两次投影文本不同（版本变化）⇒ 指纹不同 ⇒ 两份各自展示，不混来源。"""
-    out = context_regions.render_dep_relations_region([
-        {"target": "card_007", "kind": "依赖", "detail": "旧版",
-         "requirements": "v1 正文"},
-        {"target": "card_007", "kind": "依赖", "detail": "新版",
-         "requirements": "v2 正文"},
-    ], [])
-    assert "v1 正文" in out and "v2 正文" in out
-    assert out.count("card_007 的需求文档（随它卡面更新）：") == 2
-
-
-def test_dedup_no_dup_unchanged():
-    """无重复 ⇒ 渲染逐字与旧行为一致（每条边各带各的正稿）。"""
-    out = context_regions.render_dep_relations_region([
-        {"target": "card_a", "kind": "依赖", "detail": "d",
-         "requirements": "A 的正稿"},
-        {"target": "card_b", "kind": "依赖", "detail": "e",
-         "requirements": "B 的正稿"},
-    ], [{"source": "card_c", "kind": "影响", "detail": "反向"}])
-    assert "A 的正稿" in out and "B 的正稿" in out
-    assert "不重复展开" not in out
-    assert "- 依赖/关联我的：card_c（影响·反向）" in out
+    assert "- 我依赖/关联：card_003（影响·它的兼容层）" in out
+    assert "- 依赖/关联我的：card_001（影响·同模块）" in out
+    assert out.count('view="outline"') == 1
+    assert "沿通信线用 sync" in out
+    assert "不应注入的原文" not in out
 
 
 async def test_b3_injection_two_directions(sandbox):
-    """硬判据2（端到端）：A 建线指向 B → A/B 上下文各见对应方向；出边带目标需求文档。
-
-    [2026-11-01 · 用户两条裁定] ①入边「谁依赖我」属于对方卡面事实，三席都可见；
-    ②接口变更经关系线自动更新——出边条目投影目标**当前**需求文档，不靠通知。
-    """
+    """关系方向可见，改正稿无需重写这段上下文，按需读取拿到最新版。"""
     wid = (await work_store.create_work("双向注入"))["work_id"]
     cards = await _tree(wid)
     await card_tools._h_link_rel(
@@ -556,9 +486,17 @@ async def test_b3_injection_two_directions(sandbox):
     # A 的上下文不该出现「依赖/关联我的：…」（A 没被指）
     assert "依赖/关联我的：" not in main_a["system_prompt"]
 
-    # 出边投影：A 的上下文里就是 B 的当前需求文档——它改卡面，下一轮自动新
-    assert "card_004 的需求文档（随它卡面更新）：" in main_a["system_prompt"]
-    assert "接口 v2：必填字段 repo/branch" in main_a["system_prompt"]
+    assert 'view="outline"' in main_a["system_prompt"]
+    assert "接口 v2：必填字段 repo/branch" not in main_a["system_prompt"]
+    await card_store.update_card(
+        wid, "card_004", {"requirements": "接口 v3：仅必填 repo"}, "更新正稿")
+    after = context_regions.compose_model_context(
+        context_assembler.build_ctx(wid, "card_002"), profile="main")
+    assert after["system_prompt"] == main_a["system_prompt"]
+    read = await card_tools.execute_tool(
+        wid, "card_002", "read_card", {"card_id": "card_004", "block": "需求文档"},
+        card_tools._collect_card_meta(wid))
+    assert read["ok"] and read["data"]["content"] == "接口 v3：仅必填 repo"
 
     # [2026-11-01] 关系位置是卡面事实 ⇒ 三席（viewpoint）也看得到这个区
     vp_a = context_regions.compose_model_context(ctx_a, profile="viewpoint")

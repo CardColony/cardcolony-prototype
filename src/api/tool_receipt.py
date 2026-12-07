@@ -153,48 +153,41 @@ def endpoint_facts(entry_key: str) -> dict[str, str]:
     return facts
 
 
-def _hint_for_native(tool_names: list[str]) -> str:
-    names = "、".join(tool_names[:24]) if tool_names else "（本轮无工具）"
+def _hint_for_native() -> str:
     return (
         "〔工具调用提示·系统〕\n"
         "本端点走原生 tool_calls 通道：需要读取外部事实或改变状态时，"
         "必须把调用放进 API 的 tool_calls 字段真发，"
         "正文里写出任何调用样式的文本都不会被执行、也拿不到结果。\n"
-        f"本次可用工具：{names}。"
         "调用后以系统返回的执行回执为准，不要在正文里自行宣布已执行。")
 
 
-def _hint_for_declared_text(tool_names: list[str]) -> str:
-    names = "、".join(tool_names[:24]) if tool_names else "（本轮无工具）"
+def _hint_for_declared_text() -> str:
     return (
         "〔工具调用提示·系统〕\n"
         "本通道没有原生 tool_calls 字段：需要读取外部事实或改变状态时，"
         "按系统提示词【工具调用协议】声明的 <antml:function_calls> 格式，"
         "在回复正文末尾输出调用块——宿主会解析并真实执行。\n"
-        f"本次可用工具：{names}。"
         "调用后以【工具结果】回执为准，不要在正文里自行宣布已执行。")
 
 
 def build_turn_hint(endpoint_protocol: str, tools: list) -> Optional[dict[str, str]]:
     """当前轮系统短提示，在最新用户消息之前下发。
 
-    内容随**实际端点协议**与**本次可用工具**生成；不带任何权限授予或
-    「已执行」证明——它只告诉模型怎样真调、以什么为准。无工具时不出
-    （纯对话轮没有可调的东西，提示是噪声）。
+    按端点协议说明调用方式和回执依据。工具定义由传输层下发。
+    无有效工具时省略提示。
     """
     if not turn_hint_enabled():
         return None
-    tool_names = [
-        str((t.get("function") or {}).get("name") or t.get("name") or "")
-        for t in (tools or []) if isinstance(t, dict)
-    ]
-    tool_names = [n for n in tool_names if n]
-    if not tool_names:
+    if not any(
+        (tool.get("function") or {}).get("name") or tool.get("name")
+        for tool in (tools or ()) if isinstance(tool, dict)
+    ):
         return None
     if endpoint_protocol == "declared_text":
-        text = _hint_for_declared_text(tool_names)
+        text = _hint_for_declared_text()
     else:
-        text = _hint_for_native(tool_names)
+        text = _hint_for_native()
     return {"role": "system", "content": text}
 
 
@@ -322,6 +315,11 @@ def _report_state(target: str, events: list[dict[str, Any]]) -> str:
     for event in events:
         if event.get("tool") not in SEND_TOOLS:
             continue
+        # 统筹在行动账里收取父卡已经落盘并核验过的汇报。
+        report = event.get("coordination_report") or {}
+        if (event.get("tool") == "report_up" and event.get("ok") is True
+                and report.get("source") == target and report.get("reply_msg_id")):
+            return "verified"
         recipients = [r for r in ((event.get("send") or {}).get("recipients") or [])
                       if isinstance(r, dict)]
         if recipients:

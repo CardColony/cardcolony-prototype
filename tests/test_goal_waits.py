@@ -118,6 +118,16 @@ def _waits(wid, cid):
     return wait_store._load(wid).get(cid) or []
 
 
+async def _legacy_dispatch_wait(wid, parent, child, task="", *, deadline_at=None):
+    """构造升级前已登记的派工等待，复验收口恢复。"""
+    goal = await get_service().get(wid, parent)
+    dispatch, = wait_store.resolve_dispatch(
+        wid, parent, child, task=task, goal_id=goal.id, revision=goal.revision)
+    return wait_store.declare(
+        wid, parent, goal_id=goal.id, revision=goal.revision,
+        task_id=dispatch["msg_id"], from_card=child, dispatch=dispatch, deadline_at=deadline_at)
+
+
 # ---------------------------------------------------------------- 机械层
 
 
@@ -629,7 +639,8 @@ async def test_real_wait_and_receipt_resume_once(work, monkeypatch):
     assert sum(row["source"] == "goal" for row in requests) == 1
 
 
-async def test_worker_dispatch_and_real_completion_resume_once(work, monkeypatch):
+@pytest.mark.parametrize("has_legacy_wait", [False, True])
+async def test_worker_dispatch_and_real_completion_resume_once(work, monkeypatch, has_legacy_wait):
     from src.api import message_runner, model_service
     from src.goal import authority
     from tests import async_settle
@@ -659,10 +670,6 @@ async def test_worker_dispatch_and_real_completion_resume_once(work, monkeypatch
 
     async def model(**kwargs):
         requests.append(kwargs)
-        if len(requests) == 1:
-            return ({"content": "", "tool_calls": [{"name": "wait", "arguments": {
-                "child_card": created["card_id"], "task": created["task_id"]}}]},
-                    "fake-model")
         return ({"content": "已看到 worker 的回执。", "tool_calls": []}, "fake-model")
 
     monkeypatch.setattr(_routes, "_run_message", run)
@@ -672,10 +679,13 @@ async def test_worker_dispatch_and_real_completion_resume_once(work, monkeypatch
         wid, parent, {"title": "执行卡", "task": "核对一个产物"},
         card_store.iter_card_metas(wid))
     assert created["started"] and created["task_id"]
-    result = await real_run(wid, parent, "等待执行结果", None, source_kind="human")
-    assert result["end_reason"] == "waiting_dispatch", result
-    assert created["task_id"] in result["reply"]
-    await goal_driver.drive(wid, parent)
+    if has_legacy_wait:
+        await _legacy_dispatch_wait(wid, parent, created["card_id"], created["task_id"])
+    result = await real_run(wid, parent, "派工已发；有结果再接续", None, source_kind="human")
+    assert result["end_reason"] == "model_done", result
+    assert not session_facade.turn_holder(wid, parent)
+    if has_legacy_wait:
+        await goal_driver.drive(wid, parent)
     assert len(requests) == 1
     configured.set()
     await asyncio.wait_for(completed.wait(), timeout=5)
@@ -685,8 +695,12 @@ async def test_worker_dispatch_and_real_completion_resume_once(work, monkeypatch
     if state.run is not None:
         await state.run
     assert len(requests) == 2
-    assert "子卡已交付，请验收" in requests[-1]["user_prompt"]
-    assert _waits(wid, parent)[0]["satisfied"]["resumed"]
+    if has_legacy_wait:
+        assert "子卡已交付，请验收" in requests[-1]["user_prompt"]
+        assert _waits(wid, parent)[0]["satisfied"]["resumed"]
+    else:
+        assert "任务已完成" in str(requests[-1]["prior_messages"])
+        assert not _waits(wid, parent)
 
 
 @pytest.mark.parametrize("outcome", ["completed", "blocked"])
@@ -702,16 +716,14 @@ async def test_dispatch_wait_through_report_up(work, monkeypatch, outcome):
 
     async def model(**kwargs):
         calls.append(kwargs)
-        if len(calls) == 1:
-            return ({"content": "", "tool_calls": [{"name": "wait", "arguments": {
-                "child_card": child, "task": task, "reason": "等最后验收材料"}}]}, "fake-model")
         return ({"content": "已处理回执。", "tool_calls": []}, "fake-model")
 
     monkeypatch.setattr(model_service, "call_main", model)
     monkeypatch.setattr(serial_gate, "exec_mode", lambda: serial_gate.MODE_SERIAL)
     monkeypatch.delenv("ECO_NO_AUTO_DELIVER", raising=False)
+    await _legacy_dispatch_wait(wid, parent, child, task)
     result = await _routes._run_message(wid, parent, "派工已登记，等结果", None, source_kind="human")
-    assert result["end_reason"] == "waiting_dispatch", result
+    assert result["end_reason"] == "model_done", result
     assert not session_facade.turn_holder(wid, parent)
     status = await _routes.get_work_progress(wid, parent, session=parent)
     assert status["stage"] == "waiting" and status["waits"][0]["task"] == task
@@ -744,13 +756,9 @@ async def test_dispatch_wait_timeout_recovers_on_owner_after_restart(work, monke
     from tests import async_settle
 
     wid, parent, child, _ = await _mk_chain(work)
-    goal = await _goal(wid, parent)
+    await _goal(wid, parent)
     task = await _dispatch(wid, parent, child)
-    dispatch, = wait_store.resolve_dispatch(
-        wid, parent, child, task=task, goal_id=goal.id, revision=goal.revision)
-    wait_store.declare(wid, parent, goal_id=goal.id, revision=goal.revision,
-                       task_id=task, from_card=child, dispatch=dispatch,
-                       deadline_at=time.time() + 1.0)
+    await _legacy_dispatch_wait(wid, parent, child, task, deadline_at=time.time() + 1.0)
     await get_service().disarm(wid, parent)
     goal_driver._states.clear()
     monkeypatch.setattr(procs, "is_runner", lambda: True)
@@ -770,18 +778,13 @@ async def test_dispatch_wait_uses_unique_dispatch_and_child_halt(work, monkeypat
     from tests import async_settle
 
     wid, parent, child, _ = await _mk_chain(work)
-    await _goal(wid, parent)
+    goal = await _goal(wid, parent)
     task = await _dispatch(wid, parent, child)
-    cards = _cards(wid, parent, child)
-    denied = await card_tools.execute_tool(wid, parent, "wait", {"child_card": child}, cards)
-    assert denied["error"]["code"] == "denied"
-    waiting = await card_tools.execute_tool(
-        wid, parent, "wait", {"child_card": child}, cards, allow_dispatch_wait=True)
-    assert waiting["data"]["task"] == task
+    waiting = await _legacy_dispatch_wait(wid, parent, child)
+    assert waiting["task_id"] == task
     await _dispatch(wid, parent, child, "另一笔")
-    ambiguous = await card_tools.execute_tool(
-        wid, parent, "wait", {"child_card": child}, cards, allow_dispatch_wait=True)
-    assert ambiguous["error"]["code"] == "validation"
+    assert len(wait_store.resolve_dispatch(
+        wid, parent, child, task="", goal_id=goal.id, revision=goal.revision)) == 2
     await goal_driver.drive(wid, parent)
     assert not spawned
     control.halt(wid, child, by="user", reason="等外部授权")
@@ -807,9 +810,6 @@ async def test_dispatch_wait_direct_failure_is_bound_to_original_message(work, m
             await fail_child.wait()
             raise RuntimeError("隔离测试：执行失败")
         parent_calls.append(kwargs)
-        if len(parent_calls) == 1:
-            return ({"content": "", "tool_calls": [{"name": "wait", "arguments": {
-                "child_card": child, "task": sent["msg_id"]}}]}, "fake-model")
         return ({"content": "已看到停滞原因。", "tool_calls": []}, "fake-model")
 
     monkeypatch.setattr(model_service, "call_main", model)
@@ -818,8 +818,9 @@ async def test_dispatch_wait_direct_failure_is_bound_to_original_message(work, m
         wid, parent, {"card_id": child, "instruction": "核对事实", "acceptance": "给出证据"},
         _cards(wid, parent, child))
     assert sent["delivered"] and sent["msg_id"], sent
+    await _legacy_dispatch_wait(wid, parent, child, sent["msg_id"])
     result = await _routes._run_message(wid, parent, "等待执行结果", None, source_kind="human")
-    assert result["end_reason"] == "waiting_dispatch"
+    assert result["end_reason"] == "model_done", result
     assert len(parent_calls) == 1
     fail_child.set()
     await async_settle.wait_until(lambda: len(parent_calls) == 2, what="失败唤醒正卡")
@@ -844,9 +845,7 @@ async def test_wait_tracks_exact_child_goal_version(work, spawned, change, expec
     finally:
         authority.reset_turn_source(token)
     task = dispatch["data"]["task_id"]
-    waiting = await card_tools.execute_tool(
-        wid, parent, "wait", {"child_card": child, "task": task}, cards, allow_dispatch_wait=True)
-    assert waiting["ok"], waiting
+    await _legacy_dispatch_wait(wid, parent, child, task)
     await goal_driver.drive(wid, parent)
     assert not spawned
     service = get_service()
@@ -869,12 +868,9 @@ async def test_dispatch_wait_never_restarts_a_stopped_parent(work, monkeypatch, 
     wid, parent, child, _ = await _mk_chain(work)
     await _goal(wid, parent)
     task = await _dispatch(wid, parent, child)
-    cards = _cards(wid, parent, child)
     # 有效回执在登记前到达，等待仍可按原派工恢复。
     await _receipt(wid, parent, child, task, extra={"task_outcome": "completed"})
-    waiting = await card_tools.execute_tool(
-        wid, parent, "wait", {"child_card": child, "task": task}, cards, allow_dispatch_wait=True)
-    assert waiting["ok"], waiting
+    await _legacy_dispatch_wait(wid, parent, child, task)
     control.halt(wid, parent, by="user", reason="用户停止")
     await goal_driver.drive(wid, parent)
     assert not spawned

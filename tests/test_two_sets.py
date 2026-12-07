@@ -3,8 +3,7 @@
 
 钉七件事:
 T1 收权:自动子卡面无 edit_requirements/edit_card;手动子卡**仍在**(两套的核心)
-T2 首轮需求闸:自动子卡 rounds=0+需求未策展 ⇒ 动手工具摘除,report_up 在;
-   总裁策展后(需求有内容)⇒ 正常面
+T2 自动子卡首轮按有效目标启动，需求评审可并行
 T3 两段式收口·首段:自动子卡 complete 被拒(COMPLETE_TWO_PHASE)+
    closure_requested 事件进 QA/总裁队列
 T4 两段式收口·放行:总裁策展(decisions ledger)+QA 判词落账 ⇒ complete 通过
@@ -62,20 +61,28 @@ async def test_ladder_auto_vs_manual(sandbox, monkeypatch):
     assert "report_up" in auto_names                # 上行通道在
 
 
-async def test_first_round_gate_and_approved_release(sandbox, monkeypatch):
-    """激活闸在 kick：**没有正稿** ⇒ 拒点火 + 信告父卡；有正稿 ⇒ 放行。
+async def test_first_round_can_start_during_review(sandbox, monkeypatch):
+    from src.api import auto_driver
 
-    [需求文档生命周期 2026-10-28 · 用户令] 判据从「总裁决策簿里有本卡条目」
-    换成「有没有正稿」：子卡自己写草稿、评审通过，同样可以点火。
-    """
-    wid, root, auto_sub, manual_sub = await _tree(monkeypatch)
-    # 未定稿：没有正稿
-    assert function_room.requirements_approved(wid, auto_sub) is False
-    # 评审通过（草稿转正稿）⇒ True
-    await card_store.update_card(wid, auto_sub,
-                                 {"requirements": "R1 需求",
-                                  "requirements_state": "approved"}, "测试：定稿")
-    assert function_room.requirements_approved(wid, auto_sub) is True
+    wid, _, auto_sub, _ = await _tree(monkeypatch)
+    await card_store.update_card(wid, auto_sub, {
+        "requirements_draft": "R1 草稿", "requirements_state": "in_review",
+    }, "开始评审")
+    meta = card_store._meta_of(wid, auto_sub)
+    assert meta["requirements_state"] == "in_review"
+    monkeypatch.setattr(auto_driver, "_meta", lambda *_: {
+        **meta, "goal": "核对 R1", "goal_state": "active", "goal_rounds": 0,
+    })
+    started = []
+
+    async def run_message(work_id, card_id, *_args, **_kwargs):
+        started.append((work_id, card_id))
+
+    monkeypatch.setattr(api_routes, "_run_message", run_message)
+    task = auto_driver.kick(wid, auto_sub)
+    assert task is not None
+    await task
+    assert started == [(wid, auto_sub)]
 
 
 

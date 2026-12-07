@@ -22,7 +22,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Optional, Union
+from typing import Any, ClassVar, Literal, Optional, Union
 
 __all__ = [
     "LlmFailure",
@@ -264,6 +264,16 @@ class GenerateOptions:
     ledger: Any = None
     # 网关每次尝试独立创建；发送边界在确认实发之前回填 attempt_id。
     ledger_attempt: Optional[dict[str, Any]] = None
+    prompt_cache_format: Optional[str] = None
+    tool_choice: Literal["required"] | None = None
+
+    def __post_init__(self) -> None:
+        if self.tool_choice is None:
+            return
+        if self.tool_choice != "required":
+            raise ValueError("Only tool_choice='required' is supported")
+        if not self.tools:
+            raise ValueError("tool_choice='required' needs at least one tool")
 
 
 # ---------------------------------------------------------------------------

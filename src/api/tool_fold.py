@@ -39,6 +39,9 @@ logger = logging.getLogger("api.tool_fold")
 
 _RECENT_TOOL_ROUNDS = 5
 _TOOL_TURN_MAX_BYTES = 1024 * 1024
+# Leave room for a few more results after crossing the limit. Otherwise each
+# continuation can rewrite the oldest surviving result and lose the prefix again.
+_WIRE_RESERVE_DIVISOR = 8
 
 
 # [2026-11-02 · card_021 实案] 回合内 wire 顶——折叠移除后 wire 零收口：
@@ -363,7 +366,8 @@ class ToolTurnSlot:
 
     def __init__(self, messages: list[dict[str, Any]], *,
                  evidence_wire: bool = False,
-                 readonly_tools: frozenset[str] = frozenset()):
+                 readonly_tools: frozenset[str] = frozenset(),
+                 stable_prefix: bool = False):
         self._messages = messages
         # 每轮：{"assistant_idx", "tool_idxs"}——只记结构，不再承担任何折叠状态。
         self._rounds: list[dict[str, Any]] = []
@@ -374,7 +378,12 @@ class ToolTurnSlot:
         #: msg_idx → 结构化证据元数据（tool/args/data/prefix/suffix）。
         #: 内部字段留在宿主——绝不写进 msg 字典。
         self._evidence: dict[int, dict[str, Any]] = {}
-        self._readonly_tools = readonly_tools - {"wait", "memory_expand"}
+        self._readonly_tools = readonly_tools - {"memory_expand"}
+        self._stable_prefix = stable_prefix
+        self._keep_settled_wire = stable_prefix and os.environ.get("CONTEXT_STABLE_TOOL_BUDGET") != "0"
+        self._settled_wire: dict[int, dict[str, Any]] = {}
+        self._retired_indices: set[int] = set()
+        self._read_notice_at: int | None = None
         self._wire_sizes: dict[int, int] = {}
 
     # ------------------------------------------------------------------
@@ -415,6 +424,15 @@ class ToolTurnSlot:
     def round_count(self) -> int:
         return len(self._rounds)
 
+    def _wire_size(self, idx: int, msg: dict[str, Any]) -> int:
+        original = msg is self._messages[idx]
+        if original and idx in self._wire_sizes:
+            return self._wire_sizes[idx]
+        size = len(json.dumps(msg, ensure_ascii=False).encode("utf-8")) + 2
+        if original:
+            self._wire_sizes[idx] = size
+        return size
+
     def _retire_read_rounds(
         self, out: list[dict[str, Any]], tool_pos: list[tuple[int, int]],
         recent_start: int, budget: int,
@@ -423,32 +441,33 @@ class ToolTurnSlot:
         if not self._readonly_tools or recent_start <= tool_pos[0][0]:
             return set(), None, 0
 
-        def wire_size(idx: int) -> int:
-            unchanged = out[idx] is self._messages[idx]
-            if unchanged and idx in self._wire_sizes:
-                return self._wire_sizes[idx]
-            size = len(json.dumps(out[idx], ensure_ascii=False).encode("utf-8")) + 2
-            if unchanged:
-                self._wire_sizes[idx] = size
-            return size
-
         results_by_round: dict[int, list[int]] = {}
         for round_idx, idx in tool_pos:
             results_by_round.setdefault(round_idx, []).append(idx)
         sizes = {
-            round_idx: sum(wire_size(idx) for idx in indices)
-            + wire_size(self._rounds[round_idx]["assistant_idx"])
+            round_idx: sum(self._wire_size(idx, out[idx]) for idx in indices)
+            + self._wire_size(self._rounds[round_idx]["assistant_idx"],
+                              out[self._rounds[round_idx]["assistant_idx"]])
             for round_idx, indices in results_by_round.items()
         }
         total_bytes = sum(sizes.values())
         total_chars = sum(len(str(out[idx].get("content") or "")) for _, idx in tool_pos)
+        if total_bytes <= _TOOL_TURN_MAX_BYTES and total_chars <= budget:
+            return set(), None, 0
+        byte_target = _TOOL_TURN_MAX_BYTES
+        char_target = budget
+        if self._keep_settled_wire:
+            if total_bytes > byte_target:
+                byte_target -= byte_target // _WIRE_RESERVE_DIVISOR
+            if total_chars > char_target:
+                char_target -= char_target // _WIRE_RESERVE_DIVISOR
         removed: set[int] = set()
         notice_at = None
         retired = 0
         for round_idx, indices in results_by_round.items():
             if round_idx >= recent_start:
                 break
-            if total_bytes <= _TOOL_TURN_MAX_BYTES and total_chars <= budget:
+            if total_bytes <= byte_target and total_chars <= char_target:
                 break
             round_slot = self._rounds[round_idx]
             if not round_slot.get("recorded"):
@@ -484,7 +503,9 @@ class ToolTurnSlot:
             prose = assistant.get("content")
             if prose:
                 out[assistant_idx] = {"role": "assistant", "content": prose}
-                total_bytes += wire_size(assistant_idx)
+                if self._keep_settled_wire:
+                    self._settled_wire[assistant_idx] = out[assistant_idx]
+                total_bytes += self._wire_size(assistant_idx, out[assistant_idx])
             else:
                 removed.add(assistant_idx)
             if notice_at is None:
@@ -502,8 +523,8 @@ class ToolTurnSlot:
         [2026-11-02 · card_021 实案] 但「只在当前轮展示」≠「当前轮无顶」——
         同一工具结果每轮全量驻留，重读循环把 8 万 token 的块×12 轮压上
         1M 窗口。以下裁剪仅发生在投影副本，原列表不变：
-          ① 去重——同回合逐字节相同的大结果只留**最新一份**，旧的出现位换
-             成一行指引（小结果不去重，提示比原文还长）；
+          ① 去重——稳定前缀路径优先保留早先发过的完整结果，预算不足时
+             优先保留最新结果。小结果原样保留；
           ② 单条硬顶——任何一条超过 WIRE_RESULT_MAX_CHARS 截头；
           ③ 累计预算——优先保留近五跳。超额时较早的完整只读调用与结果可以
              成组移出，再按从旧到新处理余下的正文，最近一跳最后裁剪。
@@ -518,7 +539,8 @@ class ToolTurnSlot:
         tool_pos: list[tuple[int, int]] = []   # (round_idx, msg_idx) wire 序
         for r_i, r in enumerate(self._rounds):
             for idx in r.get("tool_idxs") or []:
-                if 0 <= idx < len(msgs) and msgs[idx].get("role") == "tool":
+                if (idx not in self._retired_indices and 0 <= idx < len(msgs)
+                        and msgs[idx].get("role") == "tool"):
                     tool_pos.append((r_i, idx))
         if not tool_pos:
             return msgs
@@ -527,9 +549,22 @@ class ToolTurnSlot:
         rounds_with_results = list(dict.fromkeys(r_i for r_i, _ in tool_pos))
         recent_start = rounds_with_results[max(0, len(rounds_with_results) - _RECENT_TOOL_ROUNDS)]
         out: list[dict[str, Any]] = list(msgs)
-        changed = 0
+        for idx, message in self._settled_wire.items():
+            out[idx] = message
+        changed = len(self._settled_wire)
         ev_wire = self._evidence_wire
         refs: dict[int, int] = {}          # 引用位 idx → 代表项 idx（预算后核对用）
+        res_cap, old_cap, budget = _wire_result_cap(), _wire_old_cap(), _wire_budget()
+        # Keep the oldest copy while it can stay whole. Under pressure prefer
+        # the newest copy so its evidence stays visible when older rounds leave.
+        prefer_earliest = self._stable_prefix and sum(
+            len(str(out[idx].get("content") or "")) for _, idx in tool_pos) <= budget
+        if prefer_earliest and self._readonly_tools and recent_start > tool_pos[0][0]:
+            assistant_idxs = [self._rounds[i]["assistant_idx"] for i in rounds_with_results]
+            prefer_earliest = (
+                sum(self._wire_size(idx, out[idx]) for _, idx in tool_pos)
+                + sum(self._wire_size(idx, msgs[idx]) for idx in assistant_idxs)
+                <= _TOOL_TURN_MAX_BYTES)
 
         # ① 同回合去重：逐字节相同的大结果，仅最新一份保留全文。
         #    [批四] 试点工具改用**证据键**去重——同一解析后文件身份＋实际
@@ -538,6 +573,8 @@ class ToolTurnSlot:
         by_content: dict[str, list[int]] = {}
         by_ev: dict[tuple, list[int]] = {}
         for _, idx in tool_pos:
+            if idx in self._settled_wire:
+                continue
             ev = self._evidence.get(idx) if ev_wire else None
             if ev is not None:
                 # [返修] 试点结果**只**走新判据：有证据对象 ⇒ 不进旧逐字节闸。
@@ -553,10 +590,11 @@ class ToolTurnSlot:
         for key, idxs in by_ev.items():
             if len(idxs) < 2:
                 continue
-            keep_idx = idxs[-1]
+            earlier = prefer_earliest and len(str(msgs[idxs[0]].get("content") or "")) <= res_cap
+            keep_idx = idxs[0] if earlier else idxs[-1]
             keep_id = str(msgs[keep_idx].get("tool_call_id") or "")
             path, rng = key[0], key[1]
-            for idx in idxs[:-1]:
+            for idx in (idxs[1:] if earlier else idxs[:-1]):
                 content = str(msgs[idx].get("content") or "")
                 ev = self._evidence.get(idx) or {}
                 note = (str(ev.get("prefix") or "")
@@ -574,11 +612,13 @@ class ToolTurnSlot:
         for content, idxs in by_content.items():
             if len(idxs) < 2 or len(content) < dedup_min:
                 continue
-            keep_idx = idxs[-1]
+            earlier = prefer_earliest and len(content) <= res_cap
+            keep_idx = idxs[0] if earlier else idxs[-1]
             keep_id = str(msgs[keep_idx].get("tool_call_id") or "")
-            for idx in idxs[:-1]:
+            direction = "上文" if earlier else "下文"
+            for idx in (idxs[1:] if earlier else idxs[:-1]):
                 out[idx] = {**msgs[idx], "content": _wire_note(
-                    f"本轮工具结果与下文 {keep_id} 完全相同"
+                    f"本轮工具结果与{direction} {keep_id} 完全相同"
                     f"（{len(content)} 字符），不再重复展示")}
                 refs[idx] = keep_idx
                 changed += 1
@@ -588,7 +628,6 @@ class ToolTurnSlot:
         #    装不下或更长才落回平截头。
         #    [返修] 平截走 _flat_cap——宿主标记剥出重挂，尾部 rc: 不丢，
         #    实发不超 cap（标记信封超顶时如实超顶入账）。
-        res_cap, old_cap = _wire_result_cap(), _wire_old_cap()
         for r_i, idx in tool_pos:
             if out[idx] is not msgs[idx]:
                 continue                       # 已是去重指引
@@ -618,11 +657,19 @@ class ToolTurnSlot:
         #    投影更短才替换；整段省略位按证据给出路径＋行段回读指引。
         #    [返修] 提成 _settle：④引用降级会**放大**总量（实测定额附近
         #    +12 字符），最终出站前必须再结一次。
-        budget = _wire_budget()
         removed, notice_at, retired = self._retire_read_rounds(
             out, tool_pos, recent_start, budget)
         if removed:
             tool_pos = [(r_i, idx) for r_i, idx in tool_pos if idx not in removed]
+        if self._keep_settled_wire:
+            for idx in removed:
+                self._settled_wire.pop(idx, None)
+            self._retired_indices.update(removed)
+            removed = self._retired_indices
+            if notice_at is not None and (self._read_notice_at is None
+                                          or notice_at < self._read_notice_at):
+                self._read_notice_at = notice_at
+            notice_at = self._read_notice_at
         settled_touched: set[int] = set()   # 历次 _settle 已改写过的位置
 
         def _settle() -> int:
@@ -640,12 +687,14 @@ class ToolTurnSlot:
                         for _, i in tool_pos)
             if total <= budget:
                 return total
+            older_target = budget
+            if self._keep_settled_wire and not settled_touched:
+                older_target -= older_target // _WIRE_RESERVE_DIVISOR
             older_results = [idx for r_i, idx in tool_pos if r_i < recent_start]
             recent_results = [idx for r_i, idx in tool_pos if recent_start <= r_i < last_round]
-            for indices in (older_results, recent_results):
+            for indices, target in ((older_results, older_target), (recent_results, budget)):
                 for idx in indices:
-                    if total <= budget \
-                            or idx in settled_touched:
+                    if total <= target or idx in settled_touched or idx in self._settled_wire:
                         continue
                     m = out[idx]
                     content = str(m.get("content") or "")
@@ -669,9 +718,9 @@ class ToolTurnSlot:
                         done.add(idx)
                         total -= len(content) - len(str(m2["content"]))
                         changed += 1
-                if total > budget:
+                if total > target:
                     for idx in indices:
-                        if total <= budget \
+                        if total <= target \
                                 or idx in settled_touched:
                             continue
                         content = str(out[idx].get("content") or "")
@@ -694,8 +743,12 @@ class ToolTurnSlot:
                                 f"{out[idx].get('tool_call_id')}）；"
                                 f"search_files 原参数重查可复核")
                         else:
+                            original_size = (
+                                len(str(msgs[idx].get("content") or ""))
+                                if idx in self._settled_wire else len(content)
+                            )
                             note = _wire_note(
-                                f"本轮较早的工具结果已省略（原 {len(content)} 字符，"
+                                f"本轮较早的工具结果已省略（原 {original_size} 字符，"
                                 f"tool_call_id={out[idx].get('tool_call_id')}）；"
                                 "完整回执见原会话")
                         # [返修] 宿主标记（抢救纠正/任务证据 rc:）随省略位保留
@@ -794,6 +847,14 @@ class ToolTurnSlot:
             logger.warning("[tool_fold] wire 结算后仍超预算 "
                            "%s > %s（保留的回执或必要标记，如实出站）",
                            total, budget)
+
+        if self._keep_settled_wire:
+            # Retain the projection of older results only. The latest result
+            # still gets its original delivery priority on the next request.
+            self._settled_wire.update(
+                (idx, out[idx]) for r_i, idx in tool_pos
+                if r_i < last_round and idx in settled_touched
+            )
 
         if not changed and not removed:
             return msgs

@@ -11,6 +11,8 @@ R6 工具 schema：text 不再是必填；old_string/new_string 存在
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from src.api import card_tools
@@ -185,25 +187,50 @@ async def test_read_card_block_range_returns_lines(work):
 
 
 @pytest.mark.asyncio
-async def test_read_card_big_block_returns_full_text(work):
-    """[截断裁定撤销] 大块不带区间回**全文**——READ_CARD_BLOCK_CAP 已删
-    （_cap_block_text 恒透传，截断制造沟通断层）；导航靠模型自选
-    para_start/para_end 区间读。"""
+async def test_read_card_big_requirements_pages_join_verbatim(work):
+    """全卡首读后逐页续读，长单行、换行和尾部空行逐字还原。"""
     wid, cid = work["work_id"], work["work_card_id"]
-    doc = "\n".join(f"第{i:03d}条需求内容" for i in range(1, 201))
+    long_line = ('"\\🧪' * 4200)
+    doc = "\n" + "\n".join(f"第{i:03d}条需求内容" for i in range(1, 201))
+    doc += "\n" + long_line + "\n末尾\n"
     await card_store.update_card(wid, cid, {"requirements": doc}, "预置")
     res = await card_tools.execute_tool(
         wid, cid, "read_card", {"card_id": cid}, await _cards(wid))
     assert res.get("ok") is True, res
-    text = res["data"]["需求文档"]
-    assert text == doc                          # 全文回，不截断
-    # 区间读仍能拿后段（导航参数保留）
-    res2 = await card_tools.execute_tool(
-        wid, cid, "read_card",
-        {"card_id": cid, "block": "需求文档", "para_start": 199},
-        await _cards(wid))
-    assert res2["data"]["read_lines"] == "199-200"
-    assert "第200条需求内容" in res2["data"]["content"]
+    parts = [res["data"]["需求文档"]]
+    cursor = res["data"]["需求文档分页"]["next"]
+    assert cursor and parts[0] != doc
+    seen = set()
+    while cursor:
+        point = (cursor["para_start"], cursor.get("offset", 0))
+        assert point not in seen
+        seen.add(point)
+        reply = await card_tools.execute_tool(wid, cid, "read_card", cursor, await _cards(wid))
+        assert reply["ok"], reply
+        assert len(card_tools.render_tool_result(reply).encode("utf-8")) < 13 * 1024
+        data = reply["data"]
+        parts.append(data["content"])
+        cursor = data["next"]
+    assert any(offset for _, offset in seen)
+    assert "".join(parts) == doc
+
+
+@pytest.mark.asyncio
+async def test_read_card_requirements_outline_and_revision(work):
+    wid, cid = work["work_id"], work["work_card_id"]
+    doc = "\n" + "\n".join(f"## A{i} 条款\n原文 {i}" for i in range(1, 31))
+    await card_store.update_card(wid, cid, {"requirements": doc}, "预置")
+    cards = await _cards(wid)
+    request = {"card_id": cid, "block": "需求文档", "view": "outline"}
+    outline = (await card_tools.execute_tool(wid, cid, "read_card", request, cards))["data"]
+    assert len(outline["locations"]) == 24
+    assert outline["locations"][0] == {"line": 2, "end_line": 3, "level": 2, "title": "A1 条款"}
+    assert "content" not in outline
+    tail = (await card_tools.execute_tool(wid, cid, "read_card", outline["next"], cards))["data"]
+    assert tail["locations"][0]["title"] == "A25 条款" and tail["next"] is None
+    await card_store.update_card(wid, cid, {"requirements": doc.replace("原文", "新文")}, "换版")
+    stale = await card_tools.execute_tool(wid, cid, "read_card", outline["next"], cards)
+    assert stale["error"]["code"] == "stale" and stale.get("data") is None
 
 
 @pytest.mark.asyncio
@@ -305,3 +332,87 @@ async def test_draft_receipt_no_run_marker_keeps_baseline(work):
         assert r.get("ok") is True, r
         assert "需求文档·草稿（行号）" in r["data"], \
             "无轮标记时不省基线"
+
+
+@pytest.mark.asyncio
+async def test_repeated_large_draft_edit_keeps_versioned_original(work, monkeypatch):
+    from outbound_probe import OutboundRecorder, frame_finish, frame_text, frame_tool, sse
+    from src.api import routes
+    from src.storage import model_override
+
+    wid, root = work["work_id"], work["work_card_id"]
+    card = await card_store.create_card(wid, "改稿卡", "用户直接创建", parent=root,
+                                        card_type="sub_project", skip_kick=True)
+    cid = card["meta"]["card_id"]
+    chapter = "### 甲章\n第一条\n第二条\n" + "原文" * 3300
+    doc = chapter + "\n### 乙章\n后续章节"
+    await card_store.update_card(wid, cid, {"requirements_draft": doc}, "预置草稿")
+    model_override.put_row(wid, cid, {"model": "ds-v41-flash-eco-amr"}, src="manual")
+    monkeypatch.setenv("OPENDESIGN_API_KEY", "stub-key-not-used")
+
+    def reply(index, body):
+        if index in (0, 1):
+            assert "edit_requirements" in {
+                tool["function"]["name"] for tool in body["tools"]}
+            text = ("第一条", "第二条")[index]
+            return sse(frame_tool(f"draft_{index}", "edit_requirements",
+                                  {"old_string": text, "new_string": text + "已修订"}),
+                       frame_finish())
+        return sse(frame_text("草稿已更新。"), frame_finish("stop"))
+
+    recorder = OutboundRecorder(reply).install(monkeypatch)
+    await routes._run_message(wid, cid, "更新草稿的第一条和第二条", None, source_kind="human")
+    assert len(recorder.requests) == 3
+    first_text, second_text = [msg["content"] for msg in recorder.requests[-1]["body"]["messages"]
+                               if msg["role"] == "tool"]
+    first, second = json.loads(first_text), json.loads(second_text)
+    assert "需求文档·草稿（行号）" in first
+    assert second["draft_base_version"] == first["draft_version"]
+    assert (second["at_line"], second["before"], second["after"]) == (3, "第二条", "第二条已修订")
+    assert "原文" * 100 not in second_text
+    receipt_bytes = len(second_text.encode("utf-8"))
+    expected = chapter.replace("第一条", "第一条已修订").replace("第二条", "第二条已修订")
+    print(f"Repeated large draft edit: chapter={len(expected.encode('utf-8'))} B, sent={receipt_bytes} B")
+    assert receipt_bytes < 2000
+
+    cards = await _cards(wid)
+    cursor = anchor = second["draft_read"]
+    assert (anchor["para_start"], anchor["para_end"]) == (1, 4)
+    pages = []
+    while cursor:
+        result = await card_tools.execute_tool(wid, cid, "read_card", cursor, cards, perm_gate=True)
+        assert result["ok"], result
+        page = result["data"]
+        assert page["version"] == second["draft_version"]
+        pages.append(page["content"])
+        cursor = page["next"]
+        assert len(pages) < 6
+    assert len(pages) > 1
+    assert "".join(pages) == expected
+    other = await card_tools.execute_tool(wid, root, "read_card", anchor, cards, perm_gate=True)
+    assert other["error"]["code"] == "denied"
+    await card_store.update_card(wid, cid, {"requirements_draft": doc}, "草稿另存")
+    stale = await card_tools.execute_tool(wid, cid, "read_card", anchor, cards, perm_gate=True)
+    assert stale["error"]["code"] == "stale"
+
+
+@pytest.mark.asyncio
+async def test_draft_receipt_repeats_section_after_intervening_edit(work):
+    wid, cid = work["work_id"], work["work_card_id"]
+    doc = "### 甲章\n第一条\n第二条\n" + "原文" * 3300 + "\n### 乙章\n后续章节"
+    await card_store.update_card(wid, cid, {"requirements_draft": doc}, "预置草稿")
+    cards = await _cards(wid)
+    token = card_tools._TOOL_RUN_ID.set("intervening-draft-rewrite")
+    try:
+        first = await card_tools.execute_tool(wid, cid, "edit_requirements",
+            {"old_string": "第一条", "new_string": "第一条已修订"}, cards)
+        assert first["ok"], first
+        changed = doc.replace("第一条", "第一条已修订").replace("原文", "并改", 1)
+        await card_store.update_card(wid, cid, {"requirements_draft": changed}, "其他入口修改草稿")
+        second = await card_tools.execute_tool(wid, cid, "edit_requirements",
+            {"old_string": "第二条", "new_string": "第二条已修订"}, cards)
+        assert second["ok"], second
+        assert "draft_base_version" not in second["data"]
+        assert "并改" in second["data"]["需求文档·草稿·改动块"]
+    finally:
+        card_tools._TOOL_RUN_ID.reset(token)

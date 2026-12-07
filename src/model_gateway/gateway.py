@@ -32,9 +32,11 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import replace
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Literal, Optional
 
 from ..infra.errors import ErrorCode, ModelError
 from ..infra.logging import get_logger
@@ -313,12 +315,30 @@ class _LaneSemaphore:
         return self._n <= 0
 
 
+def turn_messages(
+    user_prompt: str, turn_tail: list[dict[str, Any]] | None,
+    turn_once: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Order current-turn messages before the adapter projects them."""
+    once = turn_once or []
+    system = [msg for msg in once if isinstance(msg, dict) and msg.get("role") == "system"]
+    other = [msg for msg in once if not isinstance(msg, dict) or msg.get("role") != "system"]
+    user = [{"role": "user", "content": user_prompt}] if user_prompt else []
+    return system + user + other + (turn_tail or [])
+
+
+_SESSION_ROUTE_MAX = 4096
+_SESSION_ROUTE_TTL = 600
+
+
 class ModelGateway:
     """统一模型调用入口（兼容壳）。对外契约与旧单体逐字一致。"""
 
     def __init__(self, config: dict[str, Any], stats: Optional[RuntimeStats] = None) -> None:
         self.config = config
         self.stats = stats if stats is not None else RuntimeStats()
+        self._recent_session_routes: OrderedDict[tuple[str, str, str], tuple[str, float]] = OrderedDict()
+        self._session_route_lock = threading.Lock()
         # [并发调度 2026-10-19] 每个模型一把信号量：同时最多 N 个调用在跑，
         # 其余排队等（不失败、不丢活）。N 见 config.models.yaml 的 concurrency 段。
         # [双循环 2026-11-04 → runner 分槽环 11-05] 曾按 (model,loop) 分槽
@@ -373,12 +393,21 @@ class ModelGateway:
         used = total - sem._value
         return max(0.0, min(1.0, used / total))
 
-    def pick_from(self, models: list, mode: str = "spread") -> str:
-        """从候选模型里挑**当前占用率最低**的一个（智能路由）。
+    def _remember_session_route(self, session: tuple[str, str, str], seat: str) -> None:
+        with self._session_route_lock:
+            self._recent_session_routes[session] = (seat, time.monotonic())
+            self._recent_session_routes.move_to_end(session)
+            if len(self._recent_session_routes) > _SESSION_ROUTE_MAX:
+                self._recent_session_routes.popitem(last=False)
+
+    def pick_from(self, models: list, mode: str = "spread", *,
+                  session: tuple[str, str, str] | None = None) -> str:
+        """按线路容量和选路模式挑选候选模型。
 
         [2026-10-20 用户令] 不是哈希分散——哈希只保证"分散"，不保证"不撞"：
         某个端点已经满了，哈希选中的卡还是会排队，旁边空着的不去用。
-        这里按实时余量选；并列时用 crc32 打破平局（同卡稳定）。
+        自动分散优先复用同一会话近期成功的线路，有空位才复用。
+        其余在有余量的候选间轮询。
         全满 ⇒ 仍然返回一个（调用方排队，不失败）。
         """
         cands = [str(m) for m in (models or []) if m]
@@ -393,6 +422,12 @@ class ModelGateway:
                     return m
             return cands[0]      # 全满 ⇒ 第一个（排队）
         free = [m for m in cands if self.load_of(m) < 1.0]
+        if session is not None:
+            with self._session_route_lock:
+                recent = self._recent_session_routes.get(session)
+            if (recent is not None and time.monotonic() - recent[1] <= _SESSION_ROUTE_TTL
+                    and recent[0] in free and recent[0] in self._models):
+                return recent[0]
         pool = free or cands
         self._rr = (getattr(self, "_rr", 0) + 1) % len(pool)
         return pool[self._rr]
@@ -402,12 +437,6 @@ class ModelGateway:
     # ------------------------------------------------------------------
     def _build_runtime(self, config: dict[str, Any]) -> LlmRuntime:
         runtime = LlmRuntime(stats=self.stats)
-        if os.environ.get("MOCK_LLM") == "1":
-            # MockAdapter 注册在 **vendor 路由键**上（与真实适配器同一路由面）；
-            # 罐头内容里的模型名取**配置键**（与旧 MockGateway 逐字一致）。
-            key_by_wire = {str(mc.get("model") or k): k for k, mc in self._models.items()}
-            runtime.register_adapter(list(self._by_vendor.keys()), MockAdapter(key_by_wire))
-            return runtime
         # wb-cli 路由（WorkBuddy CLI 传输）：模型 entry 的 provider=="wb-cli"
         # （models.yaml providers 里 protocol: wb-cli 编译而来）⇒ 该 vendor
         # 名下所有模型走 WbCliAdapter，不进 OpenAICompat。
@@ -428,12 +457,19 @@ class ModelGateway:
                        if any(self._models[n].get("provider") == protocol for n in names)]
             for protocol in (RESPONSES_API_KEY_PROTOCOL, SIWC_PROTOCOL)
         }
+        self._openai_compat_vendors = [
+            v for v in self._by_vendor
+            if v != MAVIS_VENDOR and v not in wbcli_vendors and v not in devincli_vendors
+            and not any(v in vendors for vendors in response_vendors.values())
+        ]
+        if os.environ.get("MOCK_LLM") == "1":
+            # 用和正式适配器相同的 vendor 键，按 wire 模型名回读模拟配置。
+            key_by_wire = {str(mc.get("model") or k): k for k, mc in self._models.items()}
+            runtime.register_adapter(list(self._by_vendor.keys()), MockAdapter(key_by_wire))
+            return runtime
         # 其余共用一个适配器实例（各厂差异进 facts/dialects），注册键 = vendor。
         runtime.register_adapter(
-            [v for v in self._by_vendor
-             if v != MAVIS_VENDOR and v not in wbcli_vendors
-             and v not in devincli_vendors
-             and not any(v in vendors for vendors in response_vendors.values())],
+            self._openai_compat_vendors,
             OpenAICompatAdapter(CompatAdapterOptions(options=self._facts_for)),
         )
         # [调用来源 2026-11-19] 声明文本协议的 vendor 集（wb-cli/devin-cli）：
@@ -564,27 +600,17 @@ class ModelGateway:
         *,
         stream: bool,
         reasoning_effort: Optional[str] = None,
+        tool_choice: Literal["required"] | None = None,
     ) -> GenerateOptions:
         mc = self.config["models"][model_name]
+        vendor = _vendor_of(mc)
+        if tool_choice is not None and vendor not in self._openai_compat_vendors:
+            raise ValueError("tool_choice is only supported on OpenAI-compatible chat routes")
         wire_model = str(mc.get("model") or model_name)
         messages: list[dict[str, Any]] = []
         if prior_messages:
             messages.extend(prior_messages)
-        # 宿主当轮指令放在用户输入之前。其他 once 消息保留各自原有位置。
-        once = turn_once or []
-        messages.extend(msg for msg in once
-                        if isinstance(msg, dict) and msg.get("role") == "system")
-        # [工具轮去假 user 2026-10-21] **只有真的有用户发言才拼 user 消息**。
-        # 工具轮的 prior 末尾是 role=tool（工具结果），模型据此直接续写即可——
-        # 原来无条件拼一条 user，逼得调用方编「工具结果已返回。」塞进用户位，
-        # 模型会把它当成"用户说的话"（实测每轮思考都在念它）。
-        # dsh 与 WorkBuddy 均无此占位；协议也不要求末尾必须是 user。
-        if user_prompt:
-            messages.append({"role": "user", "content": user_prompt})
-        messages.extend(msg for msg in once
-                        if not isinstance(msg, dict) or msg.get("role") != "system")
-        if turn_tail:
-            messages.extend(turn_tail)
+        messages.extend(turn_messages(user_prompt, turn_tail, turn_once))
         # 对实际出站模型求值，连兜底换路也从原消息重新投影。
         for index, msg in enumerate(messages):
             if not isinstance(msg, dict):
@@ -611,7 +637,7 @@ class ModelGateway:
                 for t in tools
             )
         return GenerateOptions(
-            provider=_vendor_of(mc),
+            provider=vendor,
             model=wire_model,
             messages=tuple(messages),
             system=system_prompt,
@@ -620,6 +646,11 @@ class ModelGateway:
             max_tokens=max_tokens,
             stream=stream,
             reasoning_effort=reasoning_effort,
+            tool_choice=tool_choice,
+            prompt_cache_format=("alibaba" if mc.get("prompt_cache_format") == "alibaba"
+                                 and _vendor_of(mc) == "aliyun"
+                                 and os.environ.get("ALIYUN_EXPLICIT_CACHE") == "1"
+                                 else None),
         )
 
     def _retry_params(self, model_name: str) -> tuple[int, int]:
@@ -652,15 +683,22 @@ class ModelGateway:
         if os.environ.get("MOCK_LLM") == "1":
             return "mock"
         mc = self._models.get(model_name) or {}
-        provider = str(mc.get("provider") or _vendor_of(mc))
-        return "declared_text" if provider in self._declared_text_vendors else "native"
+        return "declared_text" if _vendor_of(mc) in self._declared_text_vendors else "native"
 
-    def supports_hop_budget(self, primary: str, fallbacks: list[str] | None) -> bool:
-        """仅接入整条候选链均经过 HTTP 发送闸的回合。"""
+    def supports_hop_budget(self, primary: str, fallbacks: list[str] | None = None) -> bool:
+        """仅接入所选模型会经过 HTTP 发送闸的回合。"""
+        model = self._models.get(primary)
         return (os.environ.get("MOCK_LLM") != "1"
-                and all(name in self._models
-                        and _vendor_of(self._models[name]) not in self._declared_text_vendors
-                        for name in _dedup_chain(primary, fallbacks)))
+                and model is not None
+                and _vendor_of(model) not in self._declared_text_vendors)
+
+    def _require_model(self, model_name: str) -> None:
+        if model_name in self._models:
+            return
+        error = ModelError(ErrorCode.MODEL_CALL_FAILED,
+                           f"指定模型 {model_name or '（未配置）'} 不在当前网关目录")
+        error.reason = "deterministic"
+        raise error
 
     def cache_route(self, model_name: str) -> dict[str, str]:
         """请求缓存的线路身份与适配器应回报的实际发送字段。"""
@@ -776,18 +814,9 @@ class ModelGateway:
         fallbacks: list[str] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """调用模型；``fallbacks`` = **同层**兜底链（层内依次尝试，绝不跨层）。
-
-        [层内兜底 2026-10-21 · 用户令] 「不是原来那套用一个模型兜所有底，而是按照
-        层级策略，每一个层级内互相兜底」⇒ 首选重试耗尽就换同层下一个，
-        层内全挂才如实上抛，不会落到 system.default_model 那种全局兜底。
-
-        单模型的全部逻辑（重试/续写/统计）原样留在 ``_call_once``，本函数只加一层
-        「换人」循环——这样两条路径的行为差异只有「换哪个模型」。
-        """
-        chain = _dedup_chain(model_name, fallbacks)
-        last: ModelError | None = None
-        # [批七·成本台账] 本跳活账：同层换座/重试都记进同一任务身份；
+        """调用指定模型。同一路由重试由 _call_once 负责；fallbacks 仅兼容旧传参。"""
+        self._require_model(model_name)
+        # [批七·成本台账] 本跳的重试都记进同一任务身份；
         # 物理尝试在 send_stream 实际发送边界入账，终帧/用量在流末补记。
         # ledger_task＝上游（runner/宿主）给的可信任务身份，pop 出来不
         # 往 _call_once 透传。
@@ -800,25 +829,13 @@ class ModelGateway:
                 "card_id": kwargs.get("card_id") or "",
                 "caller": kwargs.get("caller") or "",
                 "trace_id": kwargs.get("trace_id") or ""}) as _led:
-            for idx, mname in enumerate(chain):
-                try:
-                    res = await self._call_once(mname, *args,
-                                                ledger=_led, **kwargs)
-                    # [层内兜底] 把**实际成功的模型**带回去：切过人之后日志/界面
-                    # 必须记「真跑的是谁」，不能还写着首选（否则排查又被误导）。
-                    if isinstance(res, dict):
-                        res.setdefault("model_used", mname)
-                    return res
-                except _SendGuardRejected as exc:
-                    raise exc.error from None
-                except ModelError as exc:
-                    last = exc
-                    if idx + 1 >= len(chain) or getattr(exc, "reason", "") == OPENCODE_USAGE_LIMIT:
-                        break
-                    logger.warning("[model] 层内兜底：%s 失败 ⇒ 换 %s（%s）",
-                                   mname, chain[idx + 1], str(exc))
-        raise last if last is not None else ModelError(
-            ErrorCode.MODEL_CALL_FAILED, f"模型 {model_name} 调用失败")
+            try:
+                res = await self._call_once(model_name, *args, ledger=_led, **kwargs)
+            except _SendGuardRejected as exc:
+                raise exc.error from None
+            if isinstance(res, dict):
+                res.setdefault("model_used", model_name)
+            return res
 
     async def _call_once(
         self,
@@ -1102,20 +1119,18 @@ class ModelGateway:
         hop_budget: Any = None,
         **kwargs: Any,
     ) -> AsyncIterator[dict[str, Any]]:
-        """流式调用；``fallbacks`` = **同层**兜底链。
-
-        [层内兜底 2026-10-21] 与 ``call`` 同一语义，但多一条硬约束：
-        **一旦已经吐过增量就不再换模型**——否则用户会看到半句话接另一个模型的
-        开头，等于把同一轮输出两遍。只有「一个字都还没出就失败」才换下一个。
-
-        [批五·同跳预算 COST_HOP_RETRY_BUDGET] ``hop_budget`` 在场时：本跳
-        所有重试＋层内换座共用同一尝试额度（领用在发送边界）；余额耗尽
-        ⇒ 停止换座如实上抛失败，预算对象记满账目供对账。
-        """
-        chain = _dedup_chain(model_name, fallbacks)
-        last: ModelError | None = None
+        """流式调用指定模型。同一路由的尝试共用预算；fallbacks 仅兼容旧传参。"""
+        self._require_model(model_name)
+        # Session IDs also reach the adapter on synthesis calls. Only ordinary
+        # card hops are evidence for where to route the next main request.
+        session_id = kwargs.get("session_id")
+        caller = str(kwargs.get("caller") or "")
+        session = ((work_id, card_id, session_id)
+                   if work_id and card_id and session_id
+                   and re.fullmatch(r"turn:[^:]+:r\d+(?::tools)?", caller)
+                   else None)
         # [批七·成本台账] 本跳活账（同 call() 口径）：发送边界/终帧/用量
-        # 沿 contextvar 入账；已吐正文后不再换座的语义不动。
+        # 沿 contextvar 入账。
         from ..infra import cost_ledger as _cl
         _led_task = dict(kwargs.pop("ledger_task", None) or {})
         _led_task.setdefault("outer_retry", _cl.OUTER_RETRY.get())
@@ -1124,40 +1139,17 @@ class ModelGateway:
                 "work_id": work_id or "", "card_id": card_id or "",
                 "caller": kwargs.get("caller") or "",
                 "trace_id": kwargs.get("trace_id") or ""}) as _led:
-            for idx, mname in enumerate(chain):
-                emitted = False
-                try:
-                    async for ev in self._stream_once(
-                            mname, *args,
-                            work_id=work_id, card_id=card_id,
-                            hop_budget=hop_budget,
-                            budget_next_seat=idx + 1 < len(chain),
-                            ledger=_led,
-                            **kwargs):
-                        if "chunk_type" in ev:
-                            emitted = True
-                        elif isinstance(ev, dict):
-                            ev.setdefault("model_used", mname)   # 终帧：实际使用的模型
-                        yield ev
-                    return
-                except _SendGuardRejected as exc:
-                    raise exc.error from None
-                except ModelError as exc:
-                    last = exc
-                    # 预算用尽 ⇒ 换座也没额度出站，如实失败（账目在预算对象里）。
-                    # [批五·裁定穿透] 确定性拒绝（auth/deterministic）不换座——
-                    # 同一裁定在下一座同样成立（401/insufficient_balance 实录）。
-                    if (emitted or idx + 1 >= len(chain)
-                            or getattr(exc, "reason", "") == OPENCODE_USAGE_LIMIT) or (
-                            hop_budget is not None
-                            and (hop_budget.remaining() <= 0
-                                 or getattr(exc, "reason", "")
-                                 in HopBudget.NO_RESEND_REASONS)):
-                        break
-                    logger.warning("[model] 层内兜底（流式）：%s 失败 ⇒ 换 %s（%s）",
-                                   mname, chain[idx + 1], str(exc))
-        raise last if last is not None else ModelError(
-            ErrorCode.MODEL_CALL_FAILED, f"模型 {model_name} 流式调用失败")
+            try:
+                async for event in self._stream_once(
+                        model_name, *args, work_id=work_id, card_id=card_id,
+                        hop_budget=hop_budget, ledger=_led, **kwargs):
+                    if isinstance(event, dict) and "chunk_type" not in event:
+                        event.setdefault("model_used", model_name)
+                        if session is not None and event.get("terminal_received") is True:
+                            self._remember_session_route(session, model_name)
+                    yield event
+            except _SendGuardRejected as exc:
+                raise exc.error from None
 
     async def _stream_once(
         self,
@@ -1175,6 +1167,7 @@ class ModelGateway:
         turn_once: list[dict[str, Any]] | None = None,
         reasoning_effort: str | None = None,
         *,
+        tool_choice: Literal["required"] | None = None,
         on_chunk: Any = None,
         on_transport: Any = None,
         on_model_phase: Any = None,
@@ -1184,7 +1177,6 @@ class ModelGateway:
         card_id: str = "",
         before_send: Any = None,
         hop_budget: Any = None,
-        budget_next_seat: bool = False,
         ledger: Any = None,
         session_id: str = "",
     ) -> AsyncIterator[dict[str, Any]]:
@@ -1226,11 +1218,16 @@ class ModelGateway:
             # 〔返工·按尝试归账〕同 _call_once：首事件/首正文每 attempt 重置。
             _obs.reset_attempt_timings(_trace)
             _think_sp = _make_think_splitter()
-            options = self._build_options(
-                model_name, system_prompt, user_prompt, temperature, max_tokens,
-                tools, prior_messages, turn_tail, turn_once, stream=True,
-                reasoning_effort=reasoning_effort,
-            )
+            try:
+                options = self._build_options(
+                    model_name, system_prompt, user_prompt, temperature, max_tokens,
+                    tools, prior_messages, turn_tail, turn_once, stream=True,
+                    reasoning_effort=reasoning_effort,
+                    tool_choice=tool_choice,
+                )
+            except ValueError:
+                _obs.call_end(_trace)
+                raise
             transport_facts: dict[str, Any] = {}
             ledger_attempt = {"seat": model_name, "trace_id": _trace,
                               "gateway_attempt": attempt + 1}
@@ -1275,7 +1272,7 @@ class ModelGateway:
             if hop_budget is not None:
                 # [批五·发送边界扣账] attempt_gate 在适配器 client.send
                 # 前原子领用；余额不足抛 HopBudgetExhausted（控制结果，
-                # 不进重试/换座——在 _SendGuardRejected 之前传播）。
+                # 不进模型重试——在 _SendGuardRejected 之前传播）。
                 options = replace(
                     options,
                     attempt_gate=(lambda seat=model_name: hop_budget.gate(seat)))
@@ -1392,7 +1389,7 @@ class ModelGateway:
                 raise
             except (HopBudgetExhausted, HopBudgetUnverified):
                 # [批五] 预算闸拒：可上抛的控制结果——不进本座重试，
-                # 不算模型失败；外层换座/重发见预算账目自行收口。
+                # 不算模型失败；外层重发按预算账目收口。
                 from ..infra import cost_ledger as _cl
                 _cl.note_control("budget_exhausted", ledger=ledger,
                                  seat=model_name)
@@ -1411,7 +1408,7 @@ class ModelGateway:
                     raise _opencode_usage_error(model_name, exc.retry_after_ms) from None
                 # [批五·已发增量保护] 本尝试已吐可见正文/思考后断流 ⇒
                 # 按原跳收口：已输出内容与回执保住，绝不从头发第二次
-                # （两段输出会都进流）。换座/外层重发同判 exc.emitted。
+                # （两段输出会都进流）。外层重发同判 exc.emitted。
                 if hop_budget is not None and _emitted:
                     _obs.call_end(_trace)
                     _err = ModelError(
@@ -1422,8 +1419,7 @@ class ModelGateway:
                     _err.retry_after_ms = exc.retry_after_ms
                     _err.emitted = True
                     raise _err from None
-                if _budget_retry_ok(attempt, max_attempts, exc.reason,
-                                    hop_budget, budget_next_seat):
+                if _budget_retry_ok(attempt, max_attempts, exc.reason, hop_budget):
                     # [批五·裁定穿透] Retry-After 优先于固定退避——只在
                     # 预算试点内生效；关态逐字同旧（固定 backoff）。
                     _ra = (float(exc.retry_after_ms or 0) / 1000.0
@@ -1436,8 +1432,8 @@ class ModelGateway:
                     ErrorCode.MODEL_CALL_FAILED,
                     f"模型 {model_name} 流式重试 {max_attempts} 次后仍失败: {exc.message}",
                 )
-                # [批五·裁定穿透] 失败类与退避随错误对象上传——换座与
-                # 外层同位置重发据此执行同一裁定（确定性拒绝不重发）。
+                # [批五·裁定穿透] 失败类与退避随错误对象上传，
+                # 外层同位置重发据此执行同一裁定。
                 _err.reason = exc.reason
                 _err.retry_after_ms = exc.retry_after_ms
                 _err.emitted = _emitted
@@ -1453,7 +1449,7 @@ class ModelGateway:
                 # TRANSPORT（"API request/stream failed"）——结构化裁定与
                 # Retry-After 沿 __cause__ 链取回：内层有非通用类别时
                 # 以内层为准（insufficient_balance 被包成 TRANSPORT 的
-                # 实案：不重发不换座）。
+                # 实案：按确定性拒绝处理）。
                 _cause = getattr(exc, "__cause__", None)
                 if _cause is not None:
                     if _ra_ms is None:
@@ -1478,8 +1474,7 @@ class ModelGateway:
                     _err.retry_after_ms = _ra_ms
                     _err.emitted = True
                     raise _err from exc
-                if _budget_retry_ok(attempt, max_attempts, _reason,
-                                    hop_budget, budget_next_seat):
+                if _budget_retry_ok(attempt, max_attempts, _reason, hop_budget):
                     _ra = (float(_ra_ms or 0) / 1000.0
                            if hop_budget is not None else 0.0)
                     await asyncio.sleep(max(backoff, _ra))
@@ -1495,32 +1490,15 @@ class ModelGateway:
                 raise _err from exc
 
 
-def _budget_retry_ok(attempt: int, max_attempts: int, reason: str,
-                     hop_budget: Any, budget_next_seat: bool) -> bool:
-    """本次失败后要不要在本座再试一次（预算模式感知）。
-
-    关态（``hop_budget is None``）⇒ 逐字同旧：``attempt < max_attempts-1``。
-    开态附加两条：
-      - 确定性拒绝（auth/deterministic）不自动重发——同一请求注定同一拒绝；
-      - 有合规下座时把**最后一次**尝试留给它（额度 2 ⇒ A→B，3 ⇒ A→A→B）。
-    """
+def _budget_retry_ok(attempt: int, max_attempts: int, reason: str, hop_budget: Any) -> bool:
+    """预算模式下仅当同一模型还有额度且失败可重试时重发。"""
     if attempt >= max_attempts - 1:
         return False
     if hop_budget is None:
         return True
     if reason in HopBudget.NO_RESEND_REASONS:
         return False
-    return hop_budget.remaining() > (1 if budget_next_seat else 0)
-
-
-def _dedup_chain(primary: str, fallbacks: list[str] | None) -> list[str]:
-    """``[首选] + 同层兜底``，去重去空、保持顺序。"""
-    out = [str(primary)] if str(primary or "").strip() else []
-    for m in (fallbacks or []):
-        m = str(m or "").strip()
-        if m and m not in out:
-            out.append(m)
-    return out
+    return hop_budget.remaining() > 0
 
 
 def _make_think_splitter():
@@ -1538,7 +1516,7 @@ class ModelCallFailure(Exception):
         super().__init__(message)
         self.message = message
         self.reason = reason
-        # [批五·裁定穿透] Retry-After 随结构化失败传过内层/换座/外层重发。
+        # [批五·裁定穿透] Retry-After 随结构化失败传到外层重发。
         self.retry_after_ms = retry_after_ms
 
 

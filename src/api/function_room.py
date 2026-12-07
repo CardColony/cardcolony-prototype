@@ -29,7 +29,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..storage import function_store, work_store
-from ..storage import session_ops
 
 logger = logging.getLogger(__name__)
 
@@ -530,51 +529,3 @@ def summary(work_id: str, function_id: str) -> dict[str, Any]:
 # 不存在),且观点簿已随 record_verdict 退役——「事件→观点」这半条不再有
 # 落点。此段仅作设计留档,不要据此以为职能有自动唤醒。
 # ===========================================================================
-
-def requirements_approved(work_id: str, card_id: str) -> bool:
-    """本卡的需求文档是否是**正稿**（requirements_state == "approved"）。
-
-    [需求文档生命周期 2026-10-28 · 用户令] 改前判据是「总裁决策簿里有本卡条目」
-    （`requirements_curated`）——那是「总裁策展过」的代理指标。用户定下流程后，
-    真正的判据是**有没有正稿**：
-        使命 → 写草稿 → 评审 → 通过才成**正稿** → 才能派工/点火
-    所以子卡自己写草稿、评审通过，同样可以点火；反之总裁在决策簿写过条目、
-    但需求文档没有正稿，也不能点火（否则等于按不存在的需求开工）。
-
-    读不到 ⇒ 放行（判不出时不误杀；宁可放过，由卡自己汇报卡在哪）。
-    """
-    try:
-        from ..storage import card_store  # noqa: PLC0415
-        card = card_store._meta_of(work_id, card_id) or {}
-        return str(card.get("requirements_state") or "") == "approved"
-    except Exception:  # noqa: BLE001
-        return True
-
-
-def _notify_activation_blocked(work_id: str, card_id: str,
-                               meta: dict[str, Any]) -> None:
-    """激活被拒 ⇒ 给上级卡投一条提示（落会话块，**不唤醒**）。
-
-    [通信收拢 2026-10-28] 改前走 `card_db.append_inbox`（收件箱 + 水位），
-    而收件箱已取消（消息落会话块才是唯一可见面）。本函数在 sync 上下文里
-    （`auto_driver.kick` 不是 async），故用 `_spawn_tracked` 起一个后台协程。
-    """
-    parent = str(meta.get("parent") or "")
-    if not parent:
-        return
-
-    async def _deliver() -> None:
-        from ..storage import session_facade
-        title = str(meta.get("title") or card_id)
-        await session_facade.append_card_message(
-            work_id, parent, from_card=card_id,
-            text=f"【激活被拒】子卡 {card_id}《{title}》没有需求文档"
-                 f"(总裁未策展),无法激活开工。请总裁用 curate_face 为它"
-                 f"策展需求文档,策展后它会自动开工。",
-            msg_type="msg_notify")
-
-    try:
-        from . import message_runner as _mr
-        _mr._spawn_tracked(_deliver(), work_id=work_id, card_id=parent)
-    except Exception as exc:  # noqa: BLE001 提示失败不挡闸本身
-        logger.warning("[auto] 激活提示投递失败 card=%s: %s", card_id, exc)

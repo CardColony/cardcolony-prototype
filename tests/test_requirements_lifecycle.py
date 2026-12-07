@@ -1,20 +1,17 @@
 # -*- coding: utf-8 -*-
-"""需求文档生命周期：草稿 → 评审 → 正稿 → 才能派工。
+"""需求文档生命周期：草稿 → 评审 → 正稿。派工独立按权限执行。
 
 [2026-10-28 用户令 · 第一手]
 - 「worker 卡，不需要走评审；只有子卡的需求文档需要评审」
-- 「子卡的需求文档不是正稿的情况下，取消它的派工权限」
 - 「需求文档可以分成草稿和正稿两版，草稿随便改，不对外暴露，正稿必须经过评审」
 - 流程：使命 → 写草稿 → 评审 → 正稿 → 按正稿执行 → 冲突改草稿 → 再评审
 
 钉住：
 T1 草稿只有本卡看得到（不进 read_card / 不进别的卡上下文），正稿才是公共读
-T2 没有正稿 ⇒ 派工两件（create_card / create_worker_card）不在工具面；
-   direct 不在闸内（2026-11-04 用户令：指挥已有子树不算开新工，
-   且没正稿的卡本就不会有子卡可指）
+T2 未定稿的有权子卡也能建卡和派工
 T3 评审对象是草稿：没有草稿 ⇒ 拒绝开评审
 T4 全员通过 ⇒ 草稿转正稿、草稿清空、状态 approved
-T5 有正稿 ⇒ 派工两件回到工具面
+T5 草稿转正保持原有派工工具面
 T6 worker 卡不在这条流程里（没有需求文档、不评审）
 """
 from __future__ import annotations
@@ -24,7 +21,7 @@ import pytest
 from src.api import card_tools, function_room, review_runner
 from src.storage import card_store, function_store, review_store, work_store
 
-GATED = ("create_card", "create_worker_card")
+DISPATCH_TOOLS = {"create_card", "create_worker_card"}
 
 
 def _use_repo_catalog(monkeypatch) -> None:
@@ -53,13 +50,15 @@ def _face(wid, cid):
 # ---------------------------------------------------------------- T2 / T5
 
 @pytest.mark.asyncio
-async def test_no_approved_requirements_means_no_dispatch(sandbox, monkeypatch):
+async def test_dispatch_tools_available_without_approved_requirements(sandbox, monkeypatch):
     wid, root, sub = await _seed(monkeypatch)
     names = _face(wid, sub)
-    for t in GATED:
-        assert t not in names, f"没有正稿却拿到了派工工具 {t}"
-    # 汇报、同步与「指挥已有子树」不受影响（direct 2026-11-04 移出闸）
+    assert DISPATCH_TOOLS <= names
     assert "report_up" in names and "sync" in names and "direct" in names
+    result = await card_tools.execute_tool(
+        wid, sub, "create_card", {"title": "实施子卡", "mission": "核对页面导出功能和验收坐标"},
+        card_tools._collect_card_meta(wid), perm_gate=True)
+    assert result["ok"], result
 
 
 # ---------------------------------------------------------------- T1
@@ -151,6 +150,8 @@ async def test_all_approved_promotes_draft_to_final(sandbox, monkeypatch):
         {"focus": "需求", "brief": "评审需求草稿"}, cards)
     assert opened.get("ok") is not False, opened
     assert card_store._meta_of(wid, sub).get("requirements_state") == "in_review"
+    tools_before = _face(wid, sub)
+    assert DISPATCH_TOOLS <= tools_before
 
     rid = await review_store.ensure_review_card(wid, sub, "子卡")
 
@@ -185,10 +186,7 @@ async def test_all_approved_promotes_draft_to_final(sandbox, monkeypatch):
     assert "R1 支持导出" in str(body.get("requirements") or ""), "草稿要转成正稿"
     assert not str(meta.get("requirements_draft") or "").strip(), "转正后草稿要清空"
 
-    # T5 有正稿 ⇒ 派工三件回到工具面
-    names = _face(wid, sub)
-    for t in GATED:
-        assert t in names, f"已有正稿却仍拿不到 {t}"
+    assert _face(wid, sub) == tools_before
 
 
 # ---------------------------------------------------------------- T7

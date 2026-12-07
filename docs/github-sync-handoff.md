@@ -124,6 +124,7 @@ git push https://github.com/CardColony/cardcolony-base.git HEAD:master
 --exclude='./-p' --exclude='./.tmp' --exclude='./$null' --exclude='./-'
 --exclude='./bin' --exclude='./bin/*' --exclude='*/bin' --exclude='*/bin/*'
 --exclude='./components/shell/web/node_modules' --exclude='./components/shell/web/node_modules/*'
+--exclude='./test/shell/node_modules' --exclude='./test/shell/node_modules/*'   # 第二处 node_modules，漏过一次 4894 文件
 --exclude='./components/shell/web/dist' --exclude='./components/shell/web/dist/*'
 --exclude='*__pycache__*' --exclude='*.pyc' --exclude='*.exe'
 --exclude='./nul' --exclude='./components/shell/web/nul'
@@ -132,6 +133,7 @@ git push https://github.com/CardColony/cardcolony-base.git HEAD:master
 --exclude='./components/shell/web/evidence.txt'
 --exclude='./components/harness/_*.txt'      # 草稿 17 个
 --exclude='*_spike*' --exclude='./robocopy*.log' --exclude='./Temprobocopy*.log'
+--exclude='./time_std*.bin'                   # time 命令重定向事故（29 字节时间戳，混进过一次提交）
 ```
 
 ### 绝不能排除的（有过误伤教训）
@@ -159,6 +161,12 @@ git push https://github.com/CardColony/cardcolony-base.git HEAD:master
 5. **测试落盘混入**：`test/memory/mark/D;\AI_station\...` 这种路径编码目录是某次测试对
    真实 store 跑出的落盘，混进过提交。灌入后查 `git ls-files | grep -E 'D;'`，应为零。
 6. **`file changed as we read it` 警告**：活系统在写证据导致，非致命，可继续。
+7. **`nul` 不止根目录有**：子目录、甚至 evidence 树副本里都长（`contracts/record/nul`、
+   `evidence/card_007/.../mut-c1/.../nul`）。灌入后用 `fd -HI '^nul$'` 全树扫，别只扫根。
+   evidence 树副本内的 nul 一样删——git 在 Windows 上物理无法索引它，没有第二个选择。
+8. **evidence 树副本是合法巨物**：root-acceptance 类证据会把整棵源码树拷进 evidence
+   （单批 7000+ 文件），体量暴涨是正常的；但副本里的 `nul`/`node_modules` 仍按上面规则剔。
+   evidence 内嵌套的小 `tmp/`（几十 K 的 .raw/.stdout 探针输出）是证据本体，**保留**。
 
 ## 五、网络抖动
 

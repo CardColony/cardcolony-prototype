@@ -99,6 +99,8 @@ class OcServer:
     #: **当前占着这个进程的 session id**（空 ⇒ 空闲 ⇒ 可派活）。
     #: **一进程一槽**（与 WorkBuddy 的 CLI 池同构 ⇒ 进程级隔离）。
     busy_session: str = ""
+    pool_index: int = -1
+    credential_alias: str = ""
 
     @property
     def base_url(self) -> str:

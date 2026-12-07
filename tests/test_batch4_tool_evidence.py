@@ -990,7 +990,7 @@ async def test_e2e_search_then_readback(sandbox, monkeypatch, tmp_path):
 
 async def test_e2e_evidence_wire_reduces_repeat_read_bytes(
         sandbox, monkeypatch, tmp_path):
-    """同回合两次同区间读取：开组第一份变引用 ⇒ 续跳结果总字节下降。
+    """同回合两次同区间读取，开组由新回执引用早先的完整原文。
 
     关/开两组跑同一脚本逐请求对照；真实 handler 每次照常执行（读两次）。
     """
@@ -1061,15 +1061,17 @@ async def test_e2e_evidence_wire_reduces_repeat_read_bytes(
           "续跳工具结果字符 off/on:", off_b, on_b)
     assert on_b < off_b, f"开组续跳结果字节应下降：on={on_b} off={off_b}"
     assert rec_body_has_ref(on, 2)
+    earlier = on.requests[1]["body"]["messages"]
+    assert on.requests[2]["body"]["messages"][:len(earlier)] == earlier
 
 
 def rec_body_has_ref(rec, idx) -> bool:
-    """第一份变宿主引用：引用了**第二份结果的宿主 tool_call_id**＋不再重复。"""
+    """第二份结果引用第一份的宿主 tool_call_id。"""
     body = rec.requests[idx]["body"] or {}
     tools = [m for m in body.get("messages") or []
              if m.get("role") == "tool"]
     if len(tools) < 2:
         return False
-    keep_id = str(tools[1].get("tool_call_id") or "")
-    first = str(tools[0].get("content") or "")
-    return bool(keep_id) and keep_id in first and "不再重复" in first
+    keep_id = str(tools[0].get("tool_call_id") or "")
+    later = str(tools[1].get("content") or "")
+    return bool(keep_id) and keep_id in later and "不再重复" in later

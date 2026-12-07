@@ -18,6 +18,10 @@ from test_coordination import _appoint_kwargs, _mk_card, _seeded_work
 AGENT = coordination_store.PROJECT_AGENT_ID
 
 
+def _reply_without_instruction(prose):
+    return f"**本轮正式发令（系统记录）**\n\n本轮未发出指令。\n\n{prose}"
+
+
 @pytest.fixture(autouse=True)
 def isolate_harness_policies(tmp_path, monkeypatch):
     monkeypatch.setenv("ECO_POLICIES_PATH", str(tmp_path / "harness_policies.json"))
@@ -116,14 +120,20 @@ async def test_project_chat_serializes_native_tools_at_provider_boundary(sandbox
         response = await asyncio.wait_for(send, 5)
     assert response.status_code == 200, response.text
     assert len(sent) == 2 and all(body["model"] == "k3.1-pro" for body in sent)
+    first, followup = sent
+    assert followup["messages"][:len(first["messages"])] == first["messages"]
+    assert followup["tools"] == first["tools"]
+    assert sum(m.get("content", "").startswith("统筹计划板（当前快照")
+               for m in followup["messages"]) == 1
     assert [x["type"] for x in event_stream.journal_of(wid, sid)] == [
         "user_message", "run_start", "round_start", "assistant_text", "tool_call", "tool_result",
         "round_start", "assistant_text", "done", "turn_end",
     ]
-    assert [x["data"]["text"] for x in event_stream.token_journal_of(wid, sid)
-            if x["type"] == "content_chunk"] == ["正在读取", "已查到接口回读验收卡。"]
+    assert not [x for x in event_stream.token_journal_of(wid, sid) if x["type"] == "content_chunk"]
     messages = (await client.get(endpoint)).json()["messages"]
-    assert [msg["content"] for msg in messages] == ["查一下接口回读验收。", "已查到接口回读验收卡。"]
+    assert [msg["content"] for msg in messages] == [
+        "查一下接口回读验收。", _reply_without_instruction("已查到接口回读验收卡。"),
+    ]
     event_stream._journals.pop(event_stream._key(wid, sid), None)
     items = (await client.get(flow + "/timeline", params={"session": sid, "view": "brief"})).json()["items"]
     assert [x["type"] for x in items] == ["user_message", "assistant_text", "tool_call", "tool_result", "assistant_text"]
@@ -215,7 +225,9 @@ async def test_project_chat_uses_card_tool_slot_for_a_large_batch(sandbox, monke
     assert all(page[:3200] in result["content"] for page, result in zip(pages, batch_results))
     repeat_results = [m for m in wire.requests[3]["body"]["messages"] if m["role"] == "tool"]
     assert wire.joined(3).count(pages[0][:3200]) == 1
-    assert f"与下文 {repeat_results[-1]['tool_call_id']} 完全相同" in wire.joined(3)
+    assert f"与上文 {batch_results[0]['tool_call_id']} 完全相同" in repeat_results[-1]["content"]
+    previous_request = wire.requests[2]["body"]["messages"]
+    assert wire.requests[3]["body"]["messages"][:len(previous_request)] == previous_request
     saved = await session_facade.read(wid, coordination_store.PROJECT_CHAT_SESSION)
     assert sum(pages[0][:3200] in block["content"] for block in saved if block["actor"] == "tool") == 2
     next_page = json.loads(batch_results[0]["content"])["next"]
@@ -263,7 +275,7 @@ async def test_project_chat_can_stop_and_send_again(sandbox, monkeypatch, client
         hold.set()
     assert (await client.post(endpoint, json={**payload, "content": "继续。"})).status_code == 200
     assert [msg["content"] for msg in (await client.get(endpoint)).json()["messages"]] == [
-        "暂停本轮。", "继续。", "继续回复。",
+        "暂停本轮。", "继续。", _reply_without_instruction("继续回复。"),
     ]
 
 
@@ -290,7 +302,9 @@ async def test_project_chat_updates_only_the_plan_objective(sandbox, monkeypatch
                                      "allocated": {}, "objective": objective}
         assert saved == replayed
         assert "总目标 objective 须为非空文字" in invalid
-        assert objective in kwargs["turn_tail"][1]["content"]
+        current_plan, = [message["content"] for message in kwargs["prior_messages"]
+                         if message["content"].startswith("当前计划与巡检设置\n")]
+        assert objective in current_plan
         return {"content": "已更新统筹总目标。"}, kwargs["model_name"]
 
     monkeypatch.setattr(model_service, "call_main", model)
@@ -383,6 +397,17 @@ async def test_project_chat_can_plan_and_direct_with_a_formal_receipt(sandbox, m
     reply = (await client.get(path)).json()["messages"][-1]["content"]
     assert action["receipt_id"] in reply and action["msg_id"] in reply and "已接纳" in reply
     assert actions[reviewer]["receipt_id"] in reply
+    assert "本轮正式发令（系统记录）" in reply
+
+    async def recall(system, user, **kwargs):
+        return {"content": f"上一轮的发令回执为 `{action['receipt_id']}`。"}, kwargs["model_name"]
+
+    monkeypatch.setattr(model_service, "call_main", recall)
+    response = await client.post(path, json={"assignment_id": aid, "expected_rev": 1,
+                                             "content": "回看上一轮回执。"})
+    assert response.status_code == 200, response.text
+    reply = (await client.get(path)).json()["messages"][-1]["content"]
+    assert "本轮未发出指令" in reply and action["receipt_id"] in reply
 
     response = await client.post(path_panel, json={"assignment_id": aid, "expected_rev": 1,
                                                    "op": "set_mode", "mode": "observe"})
@@ -418,7 +443,7 @@ async def test_project_chat_continues_after_eighth_tool_round(sandbox, monkeypat
     assert response.status_code == 200, response.text
     assert calls == 10
     messages = (await client.get(chat)).json()["messages"]
-    assert messages[-1]["content"] == "九张卡的接口查证完毕。"
+    assert messages[-1]["content"] == _reply_without_instruction("九张卡的接口查证完毕。")
 
 
 @pytest.mark.parametrize("entry", ["chat", "inspection"])
@@ -434,7 +459,10 @@ async def test_plan_edit_refreshes_project_round_without_applying_a_stale_write(
 
     async def model(system, user, **kwargs):
         await kwargs["before_send"]()
-        sent.append(kwargs["turn_tail"][-1]["content"])
+        messages = (kwargs.get("prior_messages") or []) + (kwargs.get("turn_tail") or [])
+        snapshot, = [message["content"] for message in messages
+                     if message["content"].startswith("统筹计划板（当前快照")]
+        sent.append(snapshot)
         if len(sent) == 1:
             await coordination_store.board_apply(wid, AGENT, assignment_id=aid, expected_rev=1,
                 changes=[{"op": "update", "item_id": "check", "next_result": "新的验收结果"}],
@@ -516,7 +544,8 @@ async def test_project_chat_restores_accepted_messages_without_journal(sandbox, 
     key = event_stream._key(wid, sid)
     event_stream._journals.pop(key, None)
     assert not event_stream.journal_of(wid, sid)
-    expected = ["失败一", "失败二", "发送一", "回复发送一", "发送二", "回复发送二"]
+    expected = ["失败一", "失败二", "发送一", _reply_without_instruction("回复发送一"),
+                "发送二", _reply_without_instruction("回复发送二")]
     assert [m["content"] for m in (await client.get(chat)).json()["messages"]] == expected
     page = (await client.get(timeline, params={"session": sid, "tail": 4})).json()
     assert page["has_earlier"] and [m["data"]["content"] for m in page["items"]] == expected[2:]
@@ -524,7 +553,9 @@ async def test_project_chat_restores_accepted_messages_without_journal(sandbox, 
     assert [m["data"]["content"] for m in earlier["items"]] == expected[:2]
 
 
-async def test_project_chat_reports_an_accepted_instruction_with_unconfirmed_delivery(sandbox, monkeypatch, client):
+@pytest.mark.parametrize("false_success", [False, True])
+async def test_project_chat_reports_an_accepted_instruction_with_unconfirmed_delivery(
+        sandbox, monkeypatch, client, false_success):
     wid, _, _ = await _seeded_work(monkeypatch)
     target = await _mk_card(wid, "接口责任卡")
     appt = (await coordination_store.configure_project_agent(wid, _appoint_kwargs()["models"]))["appointment"]
@@ -542,6 +573,9 @@ async def test_project_chat_reports_an_accepted_instruction_with_unconfirmed_del
         }}]}, kwargs["model_name"]
 
     async def broken_handoff(*args, **kwargs):
+        if false_success:
+            return {"ok": True, "receipt_id": "rcp_4232193771d8", "msg_id": "cmsg-0123456789ab",
+                    "target_card": target, "woke": True}
         raise RuntimeError("投递阶段错误")
 
     monkeypatch.setattr(model_service, "call_main", model)
@@ -552,8 +586,41 @@ async def test_project_chat_reports_an_accepted_instruction_with_unconfirmed_del
     assert response.status_code == 200, response.text
     messages = (await client.get(endpoint + "/chat")).json()["messages"]
     assert "已受理，仍在等待补投或确认收件" in messages[-1]["content"]
+    assert "rcp_4232193771d8" not in messages[-1]["content"]
     action, = (await client.get(endpoint)).json()["actions"]
     assert action["status"] == "待投" and not action["msg_id"]
+
+
+async def test_project_chat_does_not_publish_unverified_receipts_from_prose(sandbox, monkeypatch, client):
+    wid, _, _ = await _seeded_work(monkeypatch)
+    target = await _mk_card(wid, "待推进责任卡")
+    appt = (await coordination_store.configure_project_agent(wid, _appoint_kwargs()["models"]))["appointment"]
+    first, final = "rcp_4232193771d8", "rcp_c3159b634536"
+
+    async def model(system, user, **kwargs):
+        assert kwargs["stream_content"] is False
+        if user:
+            return {"content": f"已向 {target} 发令。回执：{first}。", "tool_calls": [
+                {"name": "coord_read_card", "arguments": {"card_id": target}},
+            ]}, kwargs["model_name"]
+        return {"content": f"已向 {target} 发令。回执：{final}。"}, kwargs["model_name"]
+
+    monkeypatch.setattr(model_service, "call_main", model)
+    endpoint = f"/api/works/{wid}/coordination/agent"
+    chat = endpoint + "/chat"
+    response = await client.post(chat, json={"assignment_id": appt["assignment_id"], "expected_rev": 0,
+                                             "content": f"请介入 {target} 的停工。"})
+    assert response.status_code == 200, response.text
+    assert not (await client.get(endpoint)).json()["actions"]
+    assert not [b for b in await session_facade.read(wid, target) if b["actor"] == f"card:{AGENT}"]
+    reply = (await client.get(chat)).json()["messages"][-1]["content"]
+    assert "本轮未发出指令" in reply and "无法核实的发令回执" in reply
+    timeline = (await client.get(f"/api/works/{wid}/cards/{AGENT}/timeline", params={
+        "session": coordination_store.PROJECT_CHAT_SESSION,
+    })).json()["items"]
+    prose = [entry["data"]["content"] for entry in timeline if entry["type"] == "assistant_text"]
+    assert len(prose) == 2
+    assert all(first not in text and final not in text and "已向" not in text for text in prose)
 
 
 async def test_inspection_handoff_then_archive_and_sync_final_decision(sandbox, monkeypatch, client):
@@ -1303,7 +1370,9 @@ async def test_hourly_inspection_replays_one_durable_slot_with_both_targets(sand
     assert len(fact_store.store().query(wid, types=[trigger])) == 1
     runs = coordination_store.list_runs(wid)
     assert len(runs) == 1
-    assert not coordination_store.panel(wid, AGENT)["pending"]
+    pending = coordination_store.panel(wid, AGENT)["pending"]
+    assert [entry["kind"] for entry in pending] == ["unjudged_batch"]
+    assert "尚无" in pending[0]["reason"]
     # Replay a slot whose action has already reached the observer.
     coordination_watcher._last_clock_slot.clear()
     coordination_watcher.tick(wid, project_only=True)
@@ -1328,6 +1397,165 @@ async def test_hourly_inspection_replays_one_durable_slot_with_both_targets(sand
     stamp += 3600
     coordination_watcher.tick(wid, project_only=True)
     assert event_log.read(wid, stream) == slots
+
+
+async def test_clock_can_queue_a_deduplicated_owner_turn_without_weak_observation(sandbox, monkeypatch):
+    wid, _, _ = await _seeded_work(monkeypatch)
+    target = await _mk_card(wid, "交付责任卡")
+    appt = (await coordination_store.configure_project_agent(wid, _appoint_kwargs()["models"]))["appointment"]
+    aid = appt["assignment_id"]
+    allowed = {target}
+    await coordination_store.save_plan(wid, AGENT, assignment_id=aid, expected_rev=appt["rev"],
+        plan={"objective": "让正式入口能读回交付结果", "items": [
+            {"item_id": "readback", "title": "完成正式入口读回", "owner_card": target}]})
+    stamp = int(datetime.now(timezone.utc).timestamp()) // 3600 * 3600 + 10
+    monkeypatch.setattr(coordination_policy, "time", SimpleNamespace(time=lambda: stamp))
+    monkeypatch.setattr(coordination_watcher, "now", lambda: stamp)
+    monkeypatch.setattr(coordination_watcher, "_last_clock_slot", {})
+    dispatches = []
+    monkeypatch.setattr(coordination_watcher, "_spawn_strong_turn", lambda *args: dispatches.append(args))
+    args = {"op": "save", "id": "lead", "trigger": coordination_policy.CLOCK_EVENT, "every": "1h",
+            "card_ids": [target], "check": "依当期计划决定如何推进", "coordinator_turn": True}
+    fact = event_log.append_sync(wid, target, {"type": "worker_done", "data": {"result": "缺少目标页读回结果"}})
+    ref = f"event:{wid}:{target}:{fact['seq']}"
+    assert card_db.read_sync(wid, lambda conn: conn.execute(
+        "SELECT count(*) FROM coordination_seen WHERE assignment_id=? AND card_id=? AND seq=?",
+        (aid, target, fact["seq"])).fetchone()[0], -1) == 0
+    with pytest.raises(ValueError, match="coordinator_turn"):
+        coordination_policy.handle(wid, aid, {**args, "trigger": "card_idle"}, allowed)
+    with pytest.raises(ValueError, match="coordinator_turn"):
+        coordination_policy.handle(wid, aid, {**args, "coordinator_turn": "true"}, allowed)
+    coordination_policy.handle(wid, aid, args, allowed)
+    from src.api import model_config
+    monkeypatch.setattr(model_config, "load", lambda: {"models": {appt["models"]["strong"]: {}}})
+
+    calls, plans, wakes = [], [], []
+
+    async def deliver(work_id, card_id, *args, **kwargs):
+        assert work_id == wid and kwargs["admission"]()
+        wakes.append(card_id)
+        return True
+
+    async def model(system, user, **kwargs):
+        await kwargs["before_send"]()
+        assert kwargs["caller"] == "coordination_strong" and kwargs["model_name"] == appt["models"]["strong"]
+        if not kwargs.get("tools"):
+            assert kwargs["prior_messages"] is None and "缺少目标页读回结果" not in user
+            assert "让正式入口能读回交付结果" in user and "readback" in str(kwargs["turn_tail"])
+            plans.append(user)
+            return {"content": "先确认当前可用功能，再查交付是否推进。"}, kwargs["model_name"]
+        assert "coord_submit_instruction" in {tool["name"] for tool in kwargs["tools"]}
+        calls.append(user)
+        if len(calls) == 1:
+            assert target in user and args["check"] in user
+            assert "先确认当前可用功能" in json.dumps(kwargs["prior_messages"], ensure_ascii=False)
+            return {"tool_calls": [{"name": "coord_read_events", "arguments": {"card_id": target}}]}, kwargs["model_name"]
+        if len(calls) == 2:
+            material = kwargs["prior_messages"][-1]["content"]
+            events = json.loads(material.split("\n", 1)[1])["events"]
+            cited = next(e["ref"] for e in events if e["seq"] == fact["seq"])
+            assert cited == ref
+            return {"tool_calls": [{"name": "coord_submit_instruction", "arguments": {
+                "target_card": target, "item_id": "readback", "evidence_refs": [cited],
+                "instruction": "使用正式页面回读当前交付。", "acceptance": "能按原会话读回结果。"
+            }}]}, kwargs["model_name"]
+        assert "已向" in kwargs["prior_messages"][-1]["content"]
+        return {"content": json.dumps({"outcome": "intervened", "observed": "责任卡缺少目标页读回结果。",
+            "decision": "已请责任卡沿现有事项补上用户侧读回。", "next_check": "核对目标页实际读回的结果。"},
+            ensure_ascii=False)}, kwargs["model_name"]
+
+    monkeypatch.setattr(model_service, "call_main", model)
+    monkeypatch.setattr(message_runner, "deliver_now", deliver)
+
+    async def slot():
+        coordination_watcher.tick(wid, project_only=True)
+        await policy_runner.drain()
+        runs = coordination_store.list_runs(wid, active_only=True)
+        return next(run["run_id"] for run in runs if run["phase"] == "waiting")
+
+    stamp += 3600
+    run_id = await slot()
+    assert (wid, AGENT, aid, "scheduled_coordination", run_id) in dispatches
+    run = await coordination_watcher.run_owned_turn(wid, AGENT, aid, "scheduled_coordination", run_id)
+    assert run["status"] == "parsed" and run["run_id"] == run_id
+    assert len(plans) == 1 and len(calls) == 3 and wakes == [target]
+    action, = coordination_runner.board_summary(wid, AGENT)["actions"]
+    assert action["receipt_id"] == run["receipt_id"] and action["status"] == "已唤醒"
+    assert action["execution_evidence"] == []
+    coordination_watcher._last_clock_slot.clear()
+    coordination_watcher.tick(wid, project_only=True)
+    await policy_runner.drain()
+    assert len(coordination_store.list_runs(wid)) == 1
+    assert not coordination_store.panel(wid, AGENT)["pending"]
+    assert card_db.read_sync(wid, lambda c: c.execute(
+        "SELECT count(*) FROM coordination_observations WHERE kind='weak_observation'").fetchone()[0], -1) == 0
+    assert (await coordination_watcher.run_owned_turn(wid, AGENT, aid, "scheduled_coordination", run_id))["status"] == "skipped"
+    directive, = [b for b in await session_facade.read(wid, target) if b["actor"] == f"card:{AGENT}"]
+    assert action["msg_id"] in directive["content"] and "使用正式页面回读当前交付。" in directive["content"]
+
+    stamp += 3600
+    next_run = await slot()
+    assert next_run != run_id
+    coordination_policy.handle(wid, aid, {"op": "save", "id": "lead", "active": False}, allowed)
+    assert (await coordination_watcher.run_owned_turn(wid, AGENT, aid, "scheduled_coordination", next_run))["status"] == "skipped"
+    assert coordination_store.get_run(wid, next_run)["phase"] == "archived"
+    assert len(plans) == 1 and len(calls) == 3 and wakes == [target]
+    assert not coordination_store.panel(wid, AGENT)["pending"]
+
+
+@pytest.mark.parametrize("source,conclusion,add_owner,expected", [
+    ("coord_read_card", {"outcome": "continue", "observed": "卡面已写完成。",
+                         "decision": "维持原安排。", "next_check": "查正式用户读回。"}, False, "unparsed"),
+    ("coord_read_events", {}, False, "unparsed"),
+    ("coord_read_events", {"outcome": "continue", "observed": "读回回执已登记。",
+                           "decision": "维持现有安排。", "next_check": "核对正式用户读回。"}, True, "unparsed"),
+    ("coord_read_events", {"outcome": "continue", "observed": "读回回执已登记。",
+                           "decision": "维持现有安排。", "next_check": "核对正式用户读回。"}, False, "parsed"),
+])
+async def test_scheduled_management_requires_activity_and_a_conclusion(sandbox, monkeypatch, source, conclusion,
+                                                                      add_owner, expected):
+    wid, _, _ = await _seeded_work(monkeypatch)
+    target = await _mk_card(wid, "负责用户页的卡")
+    appt = (await coordination_store.configure_project_agent(wid, _appoint_kwargs()["models"]))["appointment"]
+    aid = appt["assignment_id"]
+    stamp = int(datetime.now(timezone.utc).timestamp()) // 3600 * 3600 + 10
+    monkeypatch.setattr(coordination_policy, "time", SimpleNamespace(time=lambda: stamp))
+    monkeypatch.setattr(coordination_watcher, "now", lambda: stamp)
+    monkeypatch.setattr(coordination_watcher, "_last_clock_slot", {})
+    monkeypatch.setattr(coordination_watcher, "_spawn_strong_turn", lambda *args: False)
+    owners = [target]
+    if add_owner:
+        owners.append(await _mk_card(wid, "另一条未查的线"))
+    coordination_policy.handle(wid, aid, {
+        "id": "manage", "op": "save", "trigger": coordination_policy.CLOCK_EVENT, "every": "1h",
+        "check": "核对用户页实际产物", "card_ids": owners, "coordinator_turn": True,
+    }, set(owners))
+    event_log.append_sync(wid, target, {"type": "worker_done", "data": {"result": "可核对回执"}})
+    tools_requested = []
+
+    async def model(system, user, **kwargs):
+        await kwargs["before_send"]()
+        if not kwargs["tools"]:
+            return {"content": "依原计划核对用户操作。"}, kwargs["model_name"]
+        if not tools_requested:
+            tools_requested.append(source)
+            return {"tool_calls": [{"name": source, "arguments": {"card_id": target}}]}, kwargs["model_name"]
+        return {"content": json.dumps(conclusion, ensure_ascii=False) if conclusion else ""}, kwargs["model_name"]
+
+    monkeypatch.setattr(model_service, "call_main", model)
+    stamp += 3600
+    coordination_watcher.tick(wid, project_only=True)
+    await policy_runner.drain()
+    waiting, = coordination_store.list_runs(wid, active_only=True)
+    run_id = waiting["run_id"]
+    result = await coordination_watcher.run_owned_turn(wid, AGENT, aid, "scheduled_coordination", run_id)
+    assert result["status"] == expected and tools_requested == [source]
+    if add_owner:
+        assert owners[1] in result["detail"]["error"]
+        notes = await coordination_runner.read_user_chat(wid, AGENT)
+        assert owners[1] in notes[-1]["content"] and "核查未完成" in notes[-1]["content"]
+    assert coordination_store.get_run(wid, run_id)["phase"] == "archived"
+    assert not coordination_runner.board_summary(wid, AGENT)["actions"]
 
 
 async def test_native_reports_group_by_explicit_item_across_policies(sandbox, monkeypatch):

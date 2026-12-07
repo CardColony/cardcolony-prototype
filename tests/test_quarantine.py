@@ -658,8 +658,10 @@ async def test_new_protocols_through_runner(work, monkeypatch, shape, seat, expe
         prior = json.dumps(requests[1], ensure_ascii=False)
         assert all(tag not in prior for tag in ("<invoke>", "<调用>", "<function_calls>"))
         if shape == "function_calls":
-            assert "审计现状第1行" in prior and "审计现状第6行" in prior
-            assert "审计现状第7行" not in prior
+            read_result, = tool_results
+            text = read_result["content"]
+            assert "审计现状第1行" in text and "审计现状第6行" in text
+            assert "审计现状第7行" not in text
         elif shape == "quoted_tool_tag":
             first, second = [m["content"] for m in tool_results]
             assert "审计现状第1行" in first and "审计现状第5行" in first

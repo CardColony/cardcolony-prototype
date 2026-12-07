@@ -9,7 +9,9 @@
 | 文件 | 内容 |
 |---|---|
 | `visual-spec.md` | 视觉规范：深浅双主题令牌、色板语义、字体、间距、圆角、阴影、动效 |
-| `pages-and-interactions.md` | 页面骨架、两视图结构、左列表/画布/对话页、全部交互与状态机 |
+| `pages-and-interactions.md` | 页面骨架、两视图结构、左列表/画布/对话页、交互总览与状态机 |
+| `interactions-full.md` | **交互规格全书**：逐条覆盖每个交互/动效/功能点——触发→行为→动效→边界，全部时长/缓动/阈值为源码实测值（单击双击 230ms 判定、拖拽 6px 阈值、镜头 680ms 飞行/3.6s 防抖/12s 回跟随、连线脉冲语义表、spawn 生长序列…） |
+| `coordination-page.md` | 项目统筹页：计划板/运行设置/巡检记录三签、巡检子会话、CAS 版本口径（实测自真实现，非 mock） |
 | `assets/logo.svg` | CardColony 品牌标（顶栏 22px 用） |
 | `assets/icons/` | 图标 SVG 集：类型 7 枚 + 左栏 9 枚（16px 视窗、currentColor 描边） |
 | `assets/slices/` | UI 元素切图 PNG（@2x）：整页 + 各元素/状态裁片 |

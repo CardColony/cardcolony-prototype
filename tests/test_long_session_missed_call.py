@@ -1771,8 +1771,6 @@ async def test_remediation_uses_adapter_transport_evidence(work, sandbox, monkey
                             {"request": SimpleNamespace(method=b"CONNECT")})
                 await trace("http11.send_request_body.complete", {})
                 raise httpx.ConnectError("no connection", request=request)
-            if outcome == "stream_error" and body["model"] == wire_model:
-                raise httpx.ConnectError("first seat unavailable", request=request)
         sent_bodies.append(body)
         # 模拟 httpcore 完整写出请求体。MockTransport 本身没有底层 socket trace。
         await trace("http11.send_request_body.started", {"request": request})
@@ -1796,6 +1794,19 @@ async def test_remediation_uses_adapter_transport_evidence(work, sandbox, monkey
     await routes._run_message(wid, root, "执行任务", source_kind="human",
                               source={"task": _task_record(target)})
     action = row()
+    if outcome == "terminal":
+        # Compare the real adapter's two request bodies with the ordinary card's
+        # execution evidence. An unchanged set is not duplicated on every hop.
+        accounts = [data for kind, data in events if kind == "hop_accounting"]
+        assert len(accounts) == len(sent_bodies) == 2
+        previous = None
+        for account, body in zip(accounts, sent_bodies):
+            names = sorted(tool["function"]["name"] for tool in body.get("tools", ()))
+            if names == previous:
+                assert account["offered_tools_unchanged"] is True and "offered_tools" not in account
+            else:
+                assert account["offered_tools"] == names and account["offer_holder"].startswith("turn:")
+            previous = names
     ledger = [json.loads(line) for line in
               (sandbox.logs / "tool_dispatch_ledger.jsonl").read_text(encoding="utf-8").splitlines()]
     records = [e for e in ledger if e.get("action_id") == action["action_id"]]
@@ -1807,10 +1818,8 @@ async def test_remediation_uses_adapter_transport_evidence(work, sandbox, monkey
         assert intervention_runner._reconcile_remediation(wid, action) == "stale"
     else:
         assert len(sent_bodies) == 2 and len(sends) == 1
-        expected_seat, expected_model = ((fallback, fallback_wire) if outcome == "stream_error"
-                                         else (seat, wire_model))
-        assert sends[0]["request_model"] == sent_bodies[1]["model"] == expected_model
-        assert sends[0]["model_used_entry"] == expected_seat
+        assert sends[0]["request_model"] == sent_bodies[1]["model"] == wire_model
+        assert sends[0]["model_used_entry"] == seat
         assert len(jumps) == int(outcome == "terminal")
         assert action["state"] == {
             "in_flight_stop": "unverified", "terminal": "delivered", "stream_error": "sent"
@@ -1819,8 +1828,8 @@ async def test_remediation_uses_adapter_transport_evidence(work, sandbox, monkey
         last = [data for kind, data in events if kind == "hop_accounting"][-1]
         assert last["failed"] and last["executor_attempts"] == 0
         assert last["requested_model"] == seat
-        assert last["model_used_entry"] == fallback and last["request_model"] == fallback_wire
-        assert last["api_base"] == "https://fallback.test/v1"
+        assert last["model_used_entry"] == seat and last["request_model"] == wire_model
+        assert last["api_base"] == "https://audit.test/v1"
         assert last["response_model"] == "failed-reply-model"
 
 

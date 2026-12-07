@@ -248,7 +248,7 @@ async def test_http_stop_is_forced(sandbox):
 # [halt 事件化 2026-11-01 · 裁定《机制判断归harness》第一刀]
 # 钉三件事：
 #   ① halt/unhalt 各落一条事件进目标卡事件日志（append_sync，含归因）；
-#   ② 内存标记清空后按 work 惰性重放重建（重启语义：磁盘补内存）；
+#   ② 内存标记清空后按卡惰性重放重建（重启语义：磁盘补内存）；
 #   ③ 对本来没停的卡 unhalt 不造「解除」假象（无事件、返回 False）。
 
 async def test_halt_writes_durable_events(sandbox):
@@ -286,6 +286,29 @@ async def test_rebuild_respects_last_unhalt(sandbox):
     control._HALTED.clear()
     control._HALTED_LOADED.clear()
     assert control.is_halted(wid, leaf) is not None
+
+
+async def test_cold_halt_lookup_reads_only_target_card(sandbox, monkeypatch):
+    from src.storage import event_log
+
+    wid, root, mid, leaf = await _tree()
+    control.halt(wid, leaf, reason="重启前按停", by="user")
+    path = event_log.event_path(wid, leaf)
+    path.write_bytes(b'\xff\n' + path.read_bytes() +
+                     b'{"type":"tool_result","data":{"type":"card_unhalted"}}\n')
+    control._HALTED.clear()
+    control._HALTED_LOADED.clear()
+    mapped = []
+    mmap_ro = event_log._mmap_ro
+
+    def trace_mapping(candidate):
+        mapped.append(candidate)
+        return mmap_ro(candidate)
+
+    monkeypatch.setattr(event_log, "_mmap_ro", trace_mapping)
+    assert control.is_halted(wid, leaf)["reason"] == "重启前按停"
+    assert control.is_halted(wid, leaf)["reason"] == "重启前按停"
+    assert mapped == [path]
 
 
 async def test_unhalt_on_calm_card_writes_nothing(sandbox):

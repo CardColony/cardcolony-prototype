@@ -3673,6 +3673,7 @@ class CoordinationOpRequest(BaseModel):
     # [2026-11-23 · 计划板] 面板结构化条目编辑：与强模型 coord_plan_board
     # 同一保存入口（单事务整批校验＋版本推进）；changes=[{op:add|update,…}]
     changes: Optional[list] = None
+    approach: Optional[str] = None
     reason: str = ""
 
 
@@ -3807,7 +3808,7 @@ async def post_project_coordination(work_id: str, req: CoordinationOpRequest):
             return await _cs.board_apply(
                 work_id, card_id, assignment_id=req.assignment_id,
                 expected_rev=req.expected_rev, changes=req.changes,
-                reason=req.reason or "面板编辑", by="user")
+                reason=req.reason or "面板编辑", by="user", approach=req.approach)
         else:
             return _err(400, f"项目统筹不支持操作 {req.op!r}")
     except Exception as exc:  # noqa: BLE001 统一转 HTTP
@@ -4316,7 +4317,6 @@ async def _run_message(work_id: str, card_id: str, content: str,
         # 人插话 ⇒ 自动轮让位（原版 agent/inbox/inserted 的 competingQueued）
         goal_driver.notify_human_input(work_id, card_id)
     outcome = "ok"
-    waiting = False
     # [harness 第 1 步 2026-10-28] 出参槽：让 finally 里的 turn_end 也能拿到
     # 本轮的轮次数（异常/取消路径没有返回值，但 turn_end 三条路径都要发）。
     _stats: dict[str, Any] = {}
@@ -4346,7 +4346,6 @@ async def _run_message(work_id: str, card_id: str, content: str,
         failed = True
         raise
     else:
-        waiting = isinstance(result, dict) and result.get("end_reason") == "waiting_dispatch"
         # [turn_end 事实修正 2026-11-02] 模型失败被 `handle_error` 吞进
         # `state.error`、以 ``_err(5xx)`` **正常返回**——不抛异常 ⇒ 上面的
         # except 永远抓不到它。返回体的 status_code 才是结局：5xx ⇒ error
@@ -4406,7 +4405,7 @@ async def _run_message(work_id: str, card_id: str, content: str,
         # [立刻停止 2026-10-21] 解登记本轮协程（传 task 只解自己，防误删后续回合）
         control.unbind_turn_task(work_id, sid, _turn_task)
         event_stream.reset_stream_context(_stream_ctx_token)
-        if failed or waiting:
+        if failed:
             serial_gate.release(work_id, sid)
         # [goal 域 2026-10-20 · 照抄 dsh] **idle 事件**：成功/异常/取消三条路径
         # 都报一次。这就是「自动模式会不断唤醒」的落点——不再依赖回合尾部的
@@ -4504,12 +4503,12 @@ async def _run_message(work_id: str, card_id: str, content: str,
     # 执行锁：本卡还要继续跑目标 ⇒ **保留**（「一张卡的整个目标生命周期」持有，
     # 满足 U6/U8「一张子卡跑完再下一张」）；否则释放，让排队者前进。
     try:
-        keep = not waiting and auto_driver.will_continue(work_id, card_id)
+        keep = auto_driver.will_continue(work_id, card_id)
     except Exception as exc:  # noqa: BLE001 判据异常不得吃掉回合结果
         logger.warning("[auto] 回合末执行锁判定异常 work=%s card=%s: %s",
                        work_id, card_id, exc)
         keep = False
-    if not keep and not waiting:
+    if not keep:
         serial_gate.release(work_id, sid)
     # [worker 完工未报兜底 2026-11-10 · 用户令「执行卡做完不汇报太严重」]
     # 闸「这卡真安静下来了」才补：will_continue 判否（不续跑）＋本轮没起
@@ -4648,6 +4647,7 @@ async def _run_message_inner(work_id: str, card_id: str, content: str,
     _msg_prefix = ""
 
     # b. 先取历史（此时不含本条）
+    prepare_started = time.perf_counter()
     # [2026-10-27 · 用户令「我要的结果是上下文读 sqlite，否则一定是混乱的源头」
     #  + 「凝练之后，读取的历史上下文，要只读未凝练的部分」]
     # 读**原文库**。已凝块不进历史区由**投影层**承担（project_history_messages 按
@@ -4665,13 +4665,14 @@ async def _run_message_inner(work_id: str, card_id: str, content: str,
         # [缓存板 2026-11-12] 历史视图归板（写时维护）；这里的 prior 只服务
         # pair_id 判重等尾部扫描——重发必在近窗，读末尾 400 块即够，
         # 不再把全量原文扛进回合。
-        prior = _origin.read_recent_blocks(work_id, _hist_card, 400)
+        prior = await asyncio.to_thread(_origin.read_recent_blocks, work_id, _hist_card, 400)
     else:
         # [venue] 历史按**上下文锚**取（评审席拿的是被评子卡的历史），追加块排在其后。
-        prior = _origin.read_blocks(work_id, _hist_card, 0)
+        prior = await asyncio.to_thread(_origin.read_blocks, work_id, _hist_card, 0)
     if state.prior_extra:
         prior = list(prior) + list(state.prior_extra)
     state.prior = prior
+    history_ready = time.perf_counter()
 
     # c. 追加用户消息
     # [T10-3-3] 后端二次判定（最终仲裁，3-5）：请求携带的 pair_id 已存在且其后无回复条
@@ -4685,7 +4686,7 @@ async def _run_message_inner(work_id: str, card_id: str, content: str,
         # [消息底座能力对齐 · 件5] 事件流有判据时**以事件流为准**：被 revoke 的
         # 旧回复不算回复 ⇒ 重发可复用原 pair_id 而不重复追加提问块。事件流无
         # 判据（存量卡未迁移／无事件文件）→ 回落既有会话块口径，逐字不变。
-        ev_verdict = _has_valid_reply(work_id, sid, client_pair_id)
+        ev_verdict = await asyncio.to_thread(_has_valid_reply, work_id, sid, client_pair_id)
         if ev_verdict is None:
             def _pair_scan(scan_list: list) -> bool:
                 """倒扫 pair_id 命中+其后无回复 ⇒ True（复用口径逐字不变）。"""
@@ -4704,7 +4705,7 @@ async def _run_message_inner(work_id: str, card_id: str, content: str,
             if not reuse_client_pair and _cb.enabled():
                 # [缓存板 2026-11-12] 板模式下 prior 只有近 400 块——旧 pair
                 # 重发（罕见）会漏判 ⇒ 全量补扫一次兜底，判据不变。
-                _full = _origin.read_blocks(work_id, _hist_card, 0)
+                _full = await asyncio.to_thread(_origin.read_blocks, work_id, _hist_card, 0)
                 if state.prior_extra:
                     _full = list(_full) + list(state.prior_extra)
                 if len(_full) > len(prior):
@@ -4713,6 +4714,7 @@ async def _run_message_inner(work_id: str, card_id: str, content: str,
                     reuse_client_pair = _pair_scan(prior)
         else:
             reuse_client_pair = not ev_verdict
+    dedupe_ready = time.perf_counter()
     if reuse_client_pair:
         pair_id = client_pair_id
         state.pair_id = pair_id
@@ -4728,6 +4730,11 @@ async def _run_message_inner(work_id: str, card_id: str, content: str,
                 # 续轮消息：带 GoalMessageSource，这是 roundsStarted 的唯一推进口
                 _block["source"] = dict(source)
             await session_facade.append(work_id, sid, _block)
+            logger.info(
+                "[T10] 发信准备 work=%s session=%s pair_id=%s history_ms=%.1f dedupe_ms=%.1f append_ms=%.1f",
+                work_id, sid, pair_id, (history_ready - prepare_started) * 1000,
+                (dedupe_ready - history_ready) * 1000, (time.perf_counter() - dedupe_ready) * 1000,
+            )
             if source and source.get("kind") == "goal":
                 from ..goal import driver as _goal_driver
                 from ..goal.service import get_service as _goal_service

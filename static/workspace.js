@@ -2830,8 +2830,13 @@ const ACTIVE_STAGES = ["started", "viewpoints", "synthesize", "tools", "cards", 
       return true;
     }
     if (isCoordination) {
+      const moduleUrl = "/static/esm/coordination_chat.js?v=10";
       try {
-        const { mountCoordination } = await import("/static/esm/coordination_chat.js?v=9");
+        const { mountCoordination } = await import(moduleUrl).catch(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          // A failed import can be cached for this URL within the current page.
+          return import(`${moduleUrl}&retry=1`);
+        });
         coordinationConversation = mountCoordination({
           wid: WORK_ID, flow: EventFlow,
           setWritable(value) {
@@ -2841,7 +2846,18 @@ const ACTIVE_STAGES = ["started", "viewpoints", "synthesize", "tools", "cards", 
         });
         if (coordinationConversation.send) switchComposer(coordinationConversation.key);
       } catch (error) {
-        notify(`统筹加载失败：${error.message}`, "error");
+        console.error("统筹加载失败", error);
+        const failure = document.createElement("div");
+        failure.className = "sys-error";
+        failure.setAttribute("role", "alert");
+        failure.textContent = "统筹页面加载失败。";
+        const reload = document.createElement("button");
+        reload.type = "button";
+        reload.className = "retry-btn";
+        reload.textContent = "重新加载";
+        reload.addEventListener("click", () => location.reload());
+        failure.append(reload);
+        document.getElementById("chatArea").append(failure);
       }
       return true;
     }

@@ -1373,8 +1373,22 @@
           "session_id",
           "tool_calls",
           "fallbacks",
-          "elapsed_sec"
+          "elapsed_sec",
+          "credential_alias",
+          "billing"
         ],
+        "payload": []
+      }
+    },
+    "wb_exec_cost": {
+      "label": "编程执行计费",
+      "group": "执行",
+      "source": "wb_exec/bridge",
+      "channel": "card",
+      "triggerable": false,
+      "fields": {
+        "part": ["executor", "model", "decision"],
+        "optional": ["pinned", "free_checks", "usage"],
         "payload": []
       }
     },
@@ -1407,7 +1421,8 @@
           "model"
         ],
         "optional": [
-          "session_id"
+          "session_id",
+          "credential_alias"
         ],
         "payload": []
       }
@@ -1453,7 +1468,7 @@
         "part": [
           "executor"
         ],
-        "optional": [],
+        "optional": ["model", "credential_alias"],
         "payload": [
           "reason",
           "error"

@@ -386,24 +386,20 @@ def pick(role: str, *, work_id: Optional[str] = None,
     if work_id and card_id:
         from ..storage import model_override as _mo
         row = _mo.get_row(work_id, card_id)
-        if row is None:
-            row = _policy_row(work_id, card_id)
-            try:
-                _mo.put_row(work_id, card_id, row, src="default")   # 自愈填行
-            except Exception as exc:  # noqa: BLE001 写表失败不影响本次选择
-                logger.warning("模型配置表写入失败 work=%s card=%s: %s",
-                               work_id, card_id, exc)
-        got = _row_value(role, row)
-        if got is not None:
-            if _still_available(got):
-                return got
-            # 表里那个模型已经不在当前模型目录（换过 models.yaml / 测试替身）
-            # ⇒ 按当前策略回落，**不改表**（人的选择留着，等他自己改或补回目录）
-            logger.warning("模型配置表里的模型已不可用，按默认策略回落 "
-                           "work=%s card=%s role=%s model=%s",
-                           work_id, card_id, role, got)
-            return _policy_value(role, work_id, card_id)
-        # 行里没有这个角色的例外、也没有主模型（极端）⇒ 现算兜底，不落表
+        # 目录是否已加载该模型由调用边界判断。读配置只能返回卡上选定的值，
+        # 不能因为目录过期或模型下线而替卡重新选模型。
+        if row is not None:
+            selected = _row_value(role, row) or _row_value("default", row)
+            if selected:
+                return selected
+        # 真正还没选择模型时只分配一次，保留老卡可能已经登记的执行体或角色设置。
+        explicit = row or {}
+        initial = {**_policy_row(work_id, card_id), **explicit}
+        try:
+            _mo.put_row(work_id, card_id, initial, src=str(explicit.get("src") or "default"))
+        except Exception as exc:  # noqa: BLE001 旧表补行失败不影响本次初始选择
+            logger.warning("模型配置表写入失败 work=%s card=%s: %s", work_id, card_id, exc)
+        return _row_value(role, initial) or ""
 
     # 无卡（全局后台动作：凝练/压缩等）⇒ 按默认策略现算，不落表
     return _policy_value(role, work_id, card_id)
@@ -428,31 +424,20 @@ def new_project_default() -> str:
     return str(system.get("default_model") or _first_model_key() or "")
 
 
-def _still_available(v: Any) -> bool:
-    """表里的值是否还在当前模型目录里。目录取不到（gateway 未就绪）⇒ 不判。"""
-    try:
-        names = model_names()
-    except Exception:  # noqa: BLE001
-        return True
-    if not names:
-        return True
-    items = v if isinstance(v, list) else [v]
-    return any(str(x) in names for x in items)
-
-
 def _row_value(role: str, row: dict) -> Any:
-    """从表的一行里取该角色的值：bindings[role] 优先，其次该行主模型。"""
+    """主回合取卡面模型，另有明确角色配置的入口取其角色模型。"""
     if not isinstance(row, dict):
         return None
+    m = row.get("model")
+    main = m.strip() if isinstance(m, str) else ""
+    if role == "default" and main:
+        return main
     b = row.get("bindings")
     if isinstance(b, dict):
         v = b.get(role)
         if v not in (None, "", []):
             return _norm(v)
-    m = row.get("model")
-    if isinstance(m, str) and m.strip():
-        return m.strip()
-    return None
+    return main or None
 
 
 def _policy_value(role: str, work_id: Optional[str],
@@ -487,12 +472,7 @@ def _policy_value(role: str, work_id: Optional[str],
 
 
 def _policy_row(work_id: str, card_id: str) -> dict:
-    """按默认策略生成**表里的一行**：主模型 ＋ 层内兜底链 ＋ 三席池（若有）。
-
-    [层内兜底 2026-10-21 · 用户令] 「按照层级策略，每一个层级内互相兜底」——
-    所以这一行必须把**整层的候选链**记下来（首选在前，其余按 models.yaml 顺序），
-    不能像改前那样挑一个写进去、把池里其他成员丢掉（丢了就无从兜底）。
-    """
+    """按默认策略生成表中的主模型和单独配置的三席池。"""
     row: dict[str, Any] = {}
     main = _policy_value("default", work_id, card_id)
     if isinstance(main, list):
@@ -500,9 +480,6 @@ def _policy_row(work_id: str, card_id: str) -> dict:
         chosen = _choose_from_pool(pool, work_id, card_id)
         if chosen:
             row["model"] = chosen
-            rest = [x for x in pool if x != chosen]
-            if rest:
-                row["fallbacks"] = rest
     elif main:
         row["model"] = str(main)
     pool = _policy_value("viewpoint", work_id, card_id)
@@ -547,7 +524,7 @@ def seed_project(work_id: str, card_ids: Optional[list[str]] = None) -> int:
 
 
 def _choose_from_pool(pool: list[str], work_id: Optional[str],
-                      card_id: Optional[str]) -> str:
+                      card_id: Optional[str], *, session_id: str = "") -> str:
     """池里挑一个：上层（depth ≤ 1）主备顺序优先；深层（depth ≥ 2）按实时占用分散。
 
     gateway 拿不到（未初始化/测试）⇒ crc32 分散（同卡稳定、跨卡分散）。
@@ -563,7 +540,10 @@ def _choose_from_pool(pool: list[str], work_id: Optional[str],
         gw = getattr(_ms, "_gateway", None)   # 只读已有实例，不构造（见 _gateway_config 注）
         if gw is not None:
             mode = "primary" if depth <= 1 else "spread"
-            picked = gw.pick_from(list(pool), mode=mode)
+            if work_id and card_id and session_id:
+                picked = gw.pick_from(pool, mode=mode, session=(work_id, card_id, session_id))
+            else:
+                picked = gw.pick_from(pool, mode=mode)
             if picked:
                 return picked
     except Exception:  # noqa: BLE001 gateway 不可用 ⇒ 退回静态分散
@@ -574,11 +554,11 @@ def _choose_from_pool(pool: list[str], work_id: Optional[str],
 
 
 def pick_one(role: str, *, work_id: Optional[str] = None,
-             card_id: Optional[str] = None) -> str:
+             card_id: Optional[str] = None, session_id: str = "") -> str:
     """单值口：池按深度选一个。所有「只接受一个模型名」的调用方用它。"""
     v = pick(role, work_id=work_id, card_id=card_id)
     if isinstance(v, list):
-        return _choose_from_pool(v, work_id, card_id)
+        return _choose_from_pool(v, work_id, card_id, session_id=session_id)
     return str(v)
 
 
@@ -600,46 +580,9 @@ def _layer_pool(work_id: Optional[str], card_id: Optional[str]) -> list[str]:
 
 def fallback_chain(role: str = "default", *, work_id: Optional[str] = None,
                    card_id: Optional[str] = None) -> list[str]:
-    """**候选链**：``[首选, 同层兜底…]``。运行时唯一取模型的口。
-
-    [层内兜底 2026-10-21 · 用户令] 「模型还是需要一个 fallback 机制，但不是原来那套
-    用一个模型兜所有底，而是按照层级策略，每一个层级内互相兜底」。
-    ⇒ 兜底只发生在**同一个层**里（depth_2 三个模型互相兜），绝不跨层，
-      更不会落到 system.default_model 那种全局兜底。
-
-    来源：表里那一行的 ``model`` + ``fallbacks``（建卡时按层池写好）。
-    行里没有 ``fallbacks``（老行）⇒ 按当前层池现算并**补回表里**（自愈，一次）。
-    人手动换过主模型 ⇒ 兜底仍是该层其余成员（**位置决定层**，人只改首选）。
-    """
+    """兼容旧调用，结果只含选定模型。"""
     primary = pick_one(role, work_id=work_id, card_id=card_id)
-    if not primary:
-        return []
-    if str(role) != "default":
-        # 三席/凝练/折叠等角色：语义不是「主备」，不套层内兜底
-        return [primary]
-
-    rest: list[str] = []
-    if work_id and card_id:
-        from ..storage import model_override as _mo
-        row = _mo.get_row(work_id, card_id) or {}
-        rest = [str(x) for x in (row.get("fallbacks") or []) if str(x).strip()]
-        if not rest:
-            rest = [m for m in _layer_pool(work_id, card_id) if m != primary]
-            if rest:
-                try:
-                    newrow = dict(row)
-                    newrow["fallbacks"] = rest
-                    _mo.put_row(work_id, card_id, newrow,
-                                src=str(row.get("src") or "default"))
-                except Exception as exc:  # noqa: BLE001 补链失败不影响本次调用
-                    logger.warning("补层内兜底链失败 work=%s card=%s: %s",
-                                   work_id, card_id, exc)
-
-    out = [primary]
-    for m in rest:
-        if m not in out and _still_available(m):
-            out.append(m)
-    return out
+    return [primary] if primary else []
 
 
 def layer_fallbacks(model_name: str, *, work_id: Optional[str] = None,
@@ -667,8 +610,10 @@ def layer_fallbacks(model_name: str, *, work_id: Optional[str] = None,
 
 
 def default_model(*, work_id: Optional[str] = None,
-                  card_id: Optional[str] = None) -> str:
+                  card_id: Optional[str] = None, session_id: str = "") -> str:
     """「这张卡/项目的默认模型」＝ pick_one("default")。保留旧签名（多处消费）。"""
+    if session_id:
+        return pick_one("default", work_id=work_id, card_id=card_id, session_id=session_id)
     return pick_one("default", work_id=work_id, card_id=card_id)
 
 
@@ -721,11 +666,7 @@ def _as_pool(v: Any) -> list[str]:
 
 
 def tiers() -> dict[str, list[str]]:
-    """当前分层配置，统一成 ``{层: [模型…]}``——**列表顺序就是兜底顺序**。
-
-    第一项是首选，后面依次是「首选挂了换它」。设置界面与 ``layer_fallbacks``
-    都读这一份，所以界面上看到的顺序就是运行时的尝试顺序。
-    """
+    """各层用于初始分配的模型池，保留设置界面的列表顺序。"""
     raw = _gateway_config().get("tiers") or {}
     out: dict[str, list[str]] = {}
     for k in TIER_LEVELS:
@@ -742,7 +683,7 @@ def tiers() -> dict[str, list[str]]:
 
 
 def save_tiers(new_tiers: dict[str, Any]) -> dict[str, Any]:
-    """保存分层（含层内兜底顺序）并重算已有项目的默认行。
+    """保存分层分配策略并重算已有项目的默认行。
 
     校验：每个模型名必须在当前模型目录里（不许发明模型）。
     「表存结果」的代价是规则变了旧行不会自己变 ⇒ 保存后立刻 reseed 一次，
@@ -784,9 +725,8 @@ def save_tiers(new_tiers: dict[str, Any]) -> dict[str, Any]:
 
 
 def _row_key(row: dict) -> tuple:
-    """比较两行是否等价（主模型 ＋ 兜底链 ＋ 角色例外）。"""
+    """比较两行的主模型与角色模型。"""
     return (str(row.get("model") or ""),
-            tuple(str(x) for x in (row.get("fallbacks") or [])),
             json.dumps(row.get("bindings") or {}, sort_keys=True, ensure_ascii=False))
 
 
@@ -817,25 +757,17 @@ def reseed_tables(work_id: str = "", *, dry_run: bool = False) -> dict[str, Any]
             if row.get("src") == "manual":
                 continue
             new_row = _policy_row(wid, cid)
-            # [保留原首选 2026-10-21] 重算**只补/改兜底链，不轻易换主模型**：
-            # 原主模型只要还在这一层的池里就留着——否则每保存一次分层，
-            # 那些按「实时占用分散」选出来的卡就会无意义地跳来跳去。
+            # 现有主模型仍符合新分层时保留分配结果。
             old_model = str(row.get("model") or "")
             pool = _layer_pool(wid, cid)
             if old_model and (not pool or old_model in pool):
                 new_row["model"] = old_model
-                rest = [m for m in pool if m != old_model]
-                if rest:
-                    new_row["fallbacks"] = rest
-                else:
-                    new_row.pop("fallbacks", None)
             if _row_key(row) == _row_key(new_row):
                 continue
             changed += 1
             items.append({"work_id": wid, "card_id": cid,
                           "from": row.get("model") or "",
-                          "to": new_row.get("model") or "",
-                          "fallbacks": new_row.get("fallbacks") or []})
+                          "to": new_row.get("model") or ""})
             if not dry_run:
                 _mo.put_row(wid, cid, new_row, src="default")
     return {"scanned": scanned, "changed": changed, "items": items, "dry_run": dry_run}
@@ -895,8 +827,7 @@ def validate_override(override: dict) -> list[str]:
 def model_names() -> set[str]:
     """当前 gateway 已编译的模型键集（供 resolve_model 校验）。
 
-    从 gateway.config.models 同源读——随 reload_gateway 重建 gateway 后更新；
-    「选模型」与「调用」同一份 config，选出的模型名必然可调用。
+    从 gateway.config.models 同源读，随 reload_gateway 重建 gateway 更新。
     """
     models_cfg = (_gateway_config().get("models")) or {}
     return set(models_cfg.keys())

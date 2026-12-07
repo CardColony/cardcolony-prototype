@@ -2,7 +2,7 @@
 """按当前默认策略重算项目模型配置表里 **src=default** 的行。
 
 [为什么需要重算]
-「表存结果」的代价：默认策略（分层/兜底链）变了，已填的行不会自动跟着变。
+分层分配策略变更后，可重算沿用默认策略的已有卡片。
 人手动改过的行（src=manual）**一律不动**。
 
 实现在 ``model_config.reseed_tables()``——设置界面「保存分层」后调的是同一个函数，
@@ -33,9 +33,7 @@ def main() -> int:
 
     res = model_config.reseed_tables(args.work, dry_run=args.dry_run)
     for it in res.get("items") or []:
-        fb = it.get("fallbacks") or []
-        tail = f"  （层内兜底 {fb}）" if fb else ""
-        print(f"{it['work_id']}/{it['card_id']}: {it['from'] or '(空)'} -> {it['to'] or '(空)'}{tail}")
+        print(f"{it['work_id']}/{it['card_id']}: {it['from'] or '(空)'} -> {it['to'] or '(空)'}")
 
     verb = "将改" if args.dry_run else "已改"
     print(f"\n扫过 {res.get('scanned', 0)} 行，{verb} {res.get('changed', 0)} 行"

@@ -462,6 +462,32 @@ def _iter_lines(path: Path) -> Iterable[str]:
         return
 
 
+_STOP_EVENT = re.compile(rb'"type"\s*:\s*"card_(?:halted|unhalted)"')
+
+
+def latest_card_stop_event(work_id: str, card_id: str) -> dict[str, Any] | None:
+    """Read only this card's last stop or resume event, ignoring malformed rows."""
+    raw = _mmap_ro(event_path(work_id, card_id))
+    if raw is None:
+        return None
+    with raw:
+        position = len(raw)
+        while (suffix := raw.rfind(b'halted"', 0, position)) >= 0:
+            start = raw.rfind(b"\n", 0, suffix) + 1
+            end = raw.find(b"\n", suffix)
+            position = start
+            end = end if end >= 0 else len(raw)
+            if not _STOP_EVENT.search(raw, start, end):
+                continue
+            try:
+                row = _loads(raw[start:end])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(row, dict) and row.get("type") in ("card_halted", "card_unhalted"):
+                return row
+    return None
+
+
 def read(work_id: str, card_id: str, from_seq: int = 0) -> list[dict[str, Any]]:
     """读 ``seq >= from_seq`` 的记录（含 revoke 控制记录；文件序＝seq 升序）。"""
     path = event_path(work_id, card_id)

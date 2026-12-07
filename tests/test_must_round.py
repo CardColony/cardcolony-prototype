@@ -85,14 +85,10 @@ async def test_c_has_function_untouched(typed_registry, work):
 
 
 async def test_d_non_root_untouched(typed_registry, work):
-    """场景 D：非根卡（sub_project）+ auto=1 + 无职能 + rounds=0 ⇒
-    不吃**必须轮**；但它另有「无正稿 ⇒ 摘派工」的需求闸（card_tools.py:9058
-    用户令），新卡 requirements_state 未批 ⇒ create_card 本就不在面。
-    必须轮只作用于根卡，这里钉的是 sub_project 不该因 rounds=0 再被摘一层。
-    """
+    """自动子卡的首轮保有建卡派工，根卡的必须轮照常受限。"""
     wid, root = work["work_id"], work["work_card_id"]
     names = await _faces(wid, root, auto=1, rounds=0, sub=True)
-    assert "create_card" not in names  # 需求闸（非必须轮）
+    assert {"create_card", "create_worker_card"} <= names
     assert "create_function" not in names  # 建职能是根卡口
 
 

@@ -225,6 +225,10 @@ def normalize_usage(raw: Optional[dict[str, Any]], adapter: str = "") -> dict[st
             cached = details.get("cached_tokens")
         out["input_total"] = total
         out["cache_read"] = cached
+        created = _get("cache_creation_input_tokens")
+        if created is None and isinstance(details, dict):
+            created = details.get("cache_creation_input_tokens")
+        out["cache_write"] = created
         if total is not None and cached is not None:
             out["net_input"] = int(total) - int(cached)
         elif total is not None:

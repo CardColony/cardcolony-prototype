@@ -60,15 +60,11 @@ def test_tool_descriptions_describe_workflow_not_permission():
 
 
 def test_requirements_lifecycle_is_described_as_flow():
-    """需求文档生命周期已实现 ⇒ 提示词必须**按流程**写出来（不是写"你可以"）。
-
-    [2026-10-28] 草稿/评审/正稿已在代码里（edit_requirements 写草稿 →
-    open_review → 全员 approve 转正稿 → 才派工）。提示词要讲这条顺序，
-    否则模型不知道往下走要先过评审。
-    """
+    """提示词讲清需求定稿流程，并明确派工与评审可以并行。"""
     t = prompts.BASE_PROMPT
     for kw in ("草稿", "评审", "正稿"):
         assert kw in t, f"提示词没写需求文档的「{kw}」环节——流程没告知"
     # 关键动作要写出来：开评审、全员通过、转正稿
     for kw in ("open_review", "全员通过", "转成**正稿**"):
         assert kw in t, f"提示词没写「{kw}」——流程不完整"
+    assert "评审与派工可并行" in t

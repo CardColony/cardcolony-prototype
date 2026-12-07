@@ -35,7 +35,7 @@ def _tail_texts(out):
 
 
 def test_regions_moved_out_of_system():
-    """两区不再进 system_prompt；tail 各一条 assistant 消息、带来源标记。"""
+    """两区各有一条宿主消息，仍在当轮 tail 并带来源标记。"""
     out = cr.compose_model_context(_ctx(), profile="main")
     sp = out["system_prompt"]
     assert "## 卡片清单" not in sp and "## 直接子卡" not in sp
@@ -47,7 +47,7 @@ def test_regions_moved_out_of_system():
     assert "## 卡片清单" in cl[0] and "card_002 · 子" in cl[0]
     assert "## 直接子卡（活性·使命·现状）" in cs[0]
     assert "**活性**：已暂停" in cs[0]
-    assert all(m["role"] == "assistant" for m in out["turn_tail"])
+    assert all(m["role"] == "system" for m in out["turn_tail"])
 
 
 def test_tail_order_facts_before_injections():

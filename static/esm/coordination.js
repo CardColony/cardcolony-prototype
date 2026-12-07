@@ -108,12 +108,12 @@ export async function renderCardRegion(mount, onChange, endpoint) {
   const editablePlan = (plan) => Object.fromEntries(
     Object.entries(plan || {}).filter(([key]) => key !== "items"));
   const pendingLabels = { user_wake: "点名唤醒已排队", weak_wake: "等待强模型接手",
-    unjudged_batch: "巡检未完成" };
+    scheduled_coordination: "定时统筹已排队", unjudged_batch: "巡检未完成" };
   const pendingTxt = (p.pending || []).map((entry) => {
     const reason = entry.reason ? ` · ${esc(entry.reason)}` : "";
     return `· ${esc(pendingLabels[entry.kind] || "待处理事项")}（${fmtTs(entry.at)}）${reason}`;
   }).join("\n") || "（无待办）";
-  const wakeLabels = { user_wake: "用户点名", weak_wake: "巡检提请" };
+  const wakeLabels = { user_wake: "用户点名", weak_wake: "巡检提请", scheduled_coordination: "定时统筹" };
   const turnLabels = { parsed: "已完成", unparsed: "结果未通过", error: "失败", skipped: "已跳过" };
   const lastTurn = wakeLabels[p.last_turn?.trigger] ? `最近回合 ${esc(wakeLabels[p.last_turn.trigger])} · ${esc(turnLabels[p.last_turn.status] || p.last_turn.status)} · ${fmtTs(p.last_turn.at)}<br>` : "";
   // [历史唯一定位 2026-11-21 · 用户令] 版本史条目带修订记录主键

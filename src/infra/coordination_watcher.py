@@ -44,6 +44,7 @@ import os
 import re
 import sqlite3
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -424,6 +425,8 @@ async def enqueue_harness_inspection(work_id: str, target: str, policy_id: str, 
         if (not sources or not sources <= allowed or fact.get("policy_id") != policy_id
                 or fact.get("assignment_id") != aid or fact.get("saved_at") != then.get("saved_at")):
             return "inspect:stale"
+        if then.get("coordinator_turn") and not fact.get("scheduled_at"):
+            return "inspect:stale"
     else:
         subject = fact.get(then.get("subject", "card"))
         if subject not in allowed:
@@ -438,6 +441,7 @@ async def enqueue_harness_inspection(work_id: str, target: str, policy_id: str, 
               "inspection_ids": [policy_id], "policy_signature": then["signature"], "fact": fact}
     batch_id = f"harness_{action_id}"
     queued_at = _iso(now())
+    coordinator_turn = scheduled and then.get("coordinator_turn") is True
 
     def write(conn: sqlite3.Connection) -> str:
         coordination_store._ensure(conn)
@@ -446,6 +450,24 @@ async def enqueue_harness_inspection(work_id: str, target: str, policy_id: str, 
                                    " WHERE assignment_id=? AND state='active'", (aid,)).fetchone()
         if not appointment or appointment["control_seq"] != appt["control_seq"]:
             return ""
+        if coordinator_turn:
+            # The durable run is the slot receipt, including after its pending entry is consumed.
+            slot = (work_id, aid, policy_id, then["saved_at"], fact["scheduled_at"])
+            run_id = "run_" + uuid.uuid5(uuid.NAMESPACE_URL, coordination_store._dumps(slot)).hex
+            created = conn.execute(
+                "INSERT OR IGNORE INTO coordination_runs (run_id,assignment_id,phase,trigger,created_at,updated_at)"
+                " VALUES (?,?,'waiting','scheduled_coordination',?,?)",
+                (run_id, aid, queued_at, queued_at)).rowcount
+            if created:
+                pending = coordination_store._loads(appointment["pending"], [])
+                pending.append({"kind": "scheduled_coordination", "at": queued_at, "run_id": run_id,
+                                "request_id": run_id, "scheduled_at": fact["scheduled_at"],
+                                "clock_ref": coord, "reason": then["message"], "source_cards": sorted(sources),
+                                "control_seq": appt["control_seq"],
+                                "policy_bindings": {policy_id: coordination_policy.binding(then)}})
+                conn.execute("UPDATE coordination_appointments SET pending=? WHERE assignment_id=?",
+                             (coordination_store._dumps(pending), aid))
+            return run_id
         seen = conn.execute("INSERT OR IGNORE INTO coordination_seen VALUES (?,?,?,?,?,?)",
                             (work_id, target, aid, card, seq, queued_at)).rowcount
         if not seen:
@@ -488,7 +510,10 @@ async def enqueue_harness_inspection(work_id: str, target: str, policy_id: str, 
     queued = await card_db.run_write(work_id, write)
     if not queued:
         return "inspect:stale"
-    _maybe_dispatch(work_id, target, aid)
+    if coordinator_turn:
+        _spawn_strong_turn(work_id, target, aid, "scheduled_coordination", queued)
+    else:
+        _maybe_dispatch(work_id, target, aid)
     return queued
 
 
@@ -792,7 +817,7 @@ def _maybe_dispatch(work_id: str, plan_card_id: str, assignment_id: str) -> None
 _running_turns: set[tuple[str, str]] = set()
 _dispatching: set[tuple[str, str]] = set()
 _STRONG_REASONS = ("review_due", "appoint", "user_wake", "direct_node", "weak_wake")
-_PROJECT_STRONG_REASONS = ("weak_wake", "user_wake")
+_PROJECT_STRONG_REASONS = ("scheduled_coordination", "weak_wake", "user_wake")
 
 
 async def run_owned_turn(work_id: str, plan_card_id: str, assignment_id: str,
@@ -817,8 +842,13 @@ async def run_owned_turn(work_id: str, plan_card_id: str, assignment_id: str,
                     and coordination_store.wake_key(p) == request_id), None)
     if pending is None:
         return {"status": "skipped"}
+    if trigger == "scheduled_coordination":
+        from . import policy_runner
+
+        if policy_runner._off():
+            return {"status": "harness_paused"}
     reason = None
-    if trigger in ("weak_wake", "direct_node"):
+    if trigger in ("weak_wake", "direct_node", "scheduled_coordination"):
         if plan_card_id != coordination_store.PROJECT_AGENT_ID or pending.get("run_id"):
             reason = coordination_runner.authorized_wake_reason(work_id, appt, pending)
         if reason is None:

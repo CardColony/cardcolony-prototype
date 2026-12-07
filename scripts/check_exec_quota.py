@@ -485,6 +485,11 @@ def main() -> int:
     print(f"=== 探测各执行体的免费模型 / 额度状态（{now_iso()}）===")
     reports: dict[str, dict] = {}
 
+    from src.api.wb_exec import config, quota_state
+    managed = config.load().quota_routing
+    previous = quota_state.load()
+    previous_reports = previous.get("reports") or {}
+    previous_free = previous.get("free_models") or {}
     for tag, root, db in (
             ("wb-cn", pathlib.Path(os.environ.get("USERPROFILE", "")) / ".workbuddy",
              pathlib.Path(os.environ.get("USERPROFILE", "")) / ".workbuddy" / "workbuddy.db"),
@@ -493,35 +498,52 @@ def main() -> int:
     ):
         rep = probe_workbuddy(tag, root)
         rep["spend"] = probe_spend(tag, db)
-        reports[tag] = rep
+        verified = previous_reports.get(tag) or {}
+        # Windows 桌面缓存不能替代 WSL 执行体账号的实际探测结果。
+        reports[tag] = verified if tag == "wb-intl" and verified.get("source") == "wsl_acp_new_account" else rep
         print(f"\n--- {tag} ---")
         print(f"  免费促销：{rep.get('free_promotions')}")
         print(f"  Pro Only（该账号用不了）：{rep.get('pro_only')}")
         print(f"  最便宜可用档：{rep.get('cheapest_usable')}")
         print(f"  真实扣费：{rep.get('spend', {}).get('by_model')}")
 
-    print("\n--- wb-oc（opencode · 走 opencode 本身，内置 provider）---")
-    oc = probe_opencode()
-    reports["wb-oc"] = oc
-    if not oc.get("ok"):
+    if managed:
+        # 这些端点的额度由持有 Key 槽的正常任务验证。定时任务读目录和账单，
+        # 避免只取第一个 Key 的探针覆盖整个池，也避免试跑计费未核实的档位。
+        print("\n--- OpenCode、Command Code、Devin · 沿用已核实的档位记录 ---")
+    else:
+        print("\n--- wb-oc（opencode · 走 opencode 本身，内置 provider）---")
+    oc = {} if managed else probe_opencode()
+    reports["wb-oc"] = previous_reports.get("wb-oc", {}) if managed else oc
+    if not managed and not oc.get("ok"):
         print(f"  探测失败：{oc.get('error')}")
     for m, v in (oc.get("models") or {}).items():
         print(f"  {m:<32} {v.get('kind','?'):<7} {v.get('ms',0):>6}ms  {str(v.get('msg'))[:70]}")
 
     # ------------------------------------------------------------ 写状态文件
-    from src.api.wb_exec import quota_state
-
     exhausted: dict[str, dict] = {}
     for tag in ("wb-cn", "wb-intl"):
         rep = reports.get(tag) or {}
-        # 免费促销**已到期** ⇒ 该档不再算免费（但它不是"额度用完"，先只记录不屏蔽）
+        active = set()
+        expired = {}
+        now = datetime.now(timezone.utc)
         for pm in rep.get("free_promotions") or []:
-            vu = str(pm.get("validUntil") or "")
-            if vu and vu < now_iso()[:10]:
-                for m in pm.get("modelIds") or []:
-                    exhausted[f"{tag}:{m}"] = {
-                        "reason": f"免费促销已于 {vu[:10]} 到期",
-                        "at": now_iso(), "kind": "promo_expired"}
+            try:
+                end = datetime.fromisoformat(pm["validUntil"])
+                start = datetime.fromisoformat(pm["validFrom"])
+                local = timezone(timedelta(hours=8))
+                end = end if end.tzinfo else end.replace(tzinfo=local)
+                start = start if start.tzinfo else start.replace(tzinfo=local)
+                if end <= now:
+                    expired.update((m, pm["validUntil"]) for m in pm.get("modelIds") or [])
+                elif start <= now:
+                    active.update(pm.get("modelIds") or [])
+            except (KeyError, TypeError, ValueError):
+                continue
+        for model, end in expired.items():
+            if model not in active:
+                exhausted[f"{tag}:{model}"] = {
+                    "reason": f"免费促销已于 {end} 到期", "at": now_iso(), "kind": "promo_expired"}
     # ★ **只有上游明确说"额度用完了"才标记**（2026-11-04 修正）：
     #   早先这里是"HTTP 403/429 或文案含 unavailable" ⇒ **裸直连的 400**
     #   （Zen 免费档只允许从 opencode 内部调 ⇒ 裸直连必被拒）也被当成
@@ -541,10 +563,11 @@ def main() -> int:
         m for m, v in (oc.get("models") or {}).items() if v.get("kind") == "ok")
 
     # ---- command-code（2026-11-04 加）：逐个真调免费档
-    print("\n--- wb-cc（command-code · 真调免费档）---")
-    cc = probe_command_code()
-    reports["wb-cc"] = cc
-    if not cc.get("ok"):
+    if not managed:
+        print("\n--- wb-cc（command-code · 真调免费档）---")
+    cc = {} if managed else probe_command_code()
+    reports["wb-cc"] = previous_reports.get("wb-cc", {}) if managed else cc
+    if not managed and not cc.get("ok"):
         print(f"  探测失败：{cc.get('error')}")
     for m, v in (cc.get("models") or {}).items():
         print(f"  {m:<44} {v.get('kind','?'):<7} {v.get('ms',0):>6}ms  "
@@ -557,11 +580,18 @@ def main() -> int:
                 "at": now_iso(), "kind": "free_tier_limit"}
     free_models["wb-cc"] = sorted(
         m for m, v in (cc.get("models") or {}).items() if v.get("kind") == "ok")
+    for tag in ("wb-oc", "wb-cc"):
+        sampled = ((oc if tag == "wb-oc" else cc).get("models") or {})
+        untouched = set(previous_free.get(tag) or ()) - set(sampled)
+        free_models[tag] = sorted(set(free_models[tag]) | untouched)
 
     # ---- Devin（真调一次）
-    print("\n--- wb-devin（真调一次免费档）---")
-    dv = probe_devin()
-    reports["wb-devin"] = dv
+    if not managed:
+        print("\n--- wb-devin（真调一次免费档）---")
+    dv = {} if managed else probe_devin()
+    reports["wb-devin"] = previous_reports.get("wb-devin", {}) if managed else dv
+    if "wb-devin" in previous_free:
+        free_models["wb-devin"] = previous_free["wb-devin"]
     for m, v in (dv.get("models") or {}).items():
         print(f"  {m:<24} {v.get('kind','?'):<7} {v.get('ms',0):>6}ms  "
               f"{str(v.get('msg'))[:70]}")
@@ -569,7 +599,7 @@ def main() -> int:
             exhausted[f"wb-devin:{m}"] = {
                 "reason": f"上游报额度用完：{str(v.get('msg'))[:120]}",
                 "at": now_iso(), "kind": "free_tier_limit"}
-    if not dv.get("models"):
+    if not managed and not dv.get("models"):
         print(f"  （未探测：{dv.get('error') or dv.get('note') or '无模型'}）")
 
     # [热更新 2026-11-13] 本轮**真调过**的 (executor:model) 范围。
@@ -577,6 +607,8 @@ def main() -> int:
     # （人工让路 / 已从清单下架的档）原样保留 ⇒ 不再被定时巡检整表冲空。
     covered: set[str] = set()
     for tag in ("wb-cn", "wb-intl", "wb-oc", "wb-cc", "wb-devin"):
+        if managed and tag in ("wb-oc", "wb-cc", "wb-devin"):
+            continue
         rep = reports.get(tag) or {}
         for m in (rep.get("models") or {}):
             covered.add(f"{tag}:{m}")

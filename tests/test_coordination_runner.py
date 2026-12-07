@@ -2063,7 +2063,34 @@ async def test_qa_verdict_failure_not_masked_by_done(sandbox, monkeypatch):
     assert r["verdict"] == "failed" and "未跑通" in r["conclusion"]
 
 
-async def test_qa_real_dispatch_and_failed_verdict(sandbox, monkeypatch):
+@pytest.fixture
+async def isolated_qa_turns(sandbox, monkeypatch):
+    """真实派驻、入场授权和轮锁照走，测试自己提供结论，结束前收回所有已派的回合。"""
+    from src.api import message_runner
+
+    spawned = []
+    admitted = []
+    original_spawn = message_runner._spawn_tracked
+
+    def track(coro, **kwargs):
+        task = original_spawn(coro, **kwargs)
+        spawned.append(task)
+        return task
+
+    async def qa_model(work_id, card_id, *args, **kwargs):
+        assert kwargs["source"]["kind"] == "deploy"
+        admitted.append((work_id, card_id))
+        return {"content": ""}
+
+    monkeypatch.setattr(message_runner, "_spawn_tracked", track)
+    monkeypatch.setattr(routes, "_run_message_inner", qa_model)
+    yield
+    for task in spawned:
+        await message_runner.await_spawned(task)
+    assert admitted, "QA 模型替身没有经过正式派驻起轮入口"
+
+
+async def test_qa_real_dispatch_and_failed_verdict(sandbox, monkeypatch, isolated_qa_turns):
     """[QA 真实派驻] 不替换派驻入口：正式建 qa_card＋差事账，
     回传失败结论后从原事项回读失败（done 不冒充通过）。"""
     wid, cards, fids = await _seeded_work(monkeypatch)
@@ -2075,15 +2102,6 @@ async def test_qa_real_dispatch_and_failed_verdict(sandbox, monkeypatch):
     aid = await _appointed(monkeypatch, wid, fids, pc, mode="live",
                            observe={"scope": "work"},
                            instruct={"scope": "cards", "ids": [dev]})
-
-    # 只拦背景唤起（不起模型回合），正式建卡/落账照走
-    from src.api import message_runner as mr
-    started = []
-
-    async def _no_wake(work_id, card_id, **kw):
-        started.append((work_id, card_id))
-        return True
-    monkeypatch.setattr(mr, "deliver_now", _no_wake)
 
     qa = await coordination_runner.coordination_qa_request(
         wid, pc, assignment_id=aid, rev=0, item_id="i1",
@@ -2110,7 +2128,7 @@ async def test_qa_real_dispatch_and_failed_verdict(sandbox, monkeypatch):
 
 # ---------------------------------------------------------------- T20 三条返工反例
 
-async def test_qa_formal_report_bridge(sandbox, monkeypatch):
+async def test_qa_formal_report_bridge(sandbox, monkeypatch, isolated_qa_turns):
     """[反例①] 正式 report 回执（失败）按差事编号回原事项——不是测试直调。"""
     wid, cards, fids = await _seeded_work(monkeypatch)
     pc = await _mk_card(wid, "正式回执计划")
@@ -2119,11 +2137,6 @@ async def test_qa_formal_report_bridge(sandbox, monkeypatch):
         parent=pc, skip_kick=True)
     dev = dev_repo["meta"]["card_id"]
     aid = await _appointed(monkeypatch, wid, fids, pc, mode="live")
-    from src.api import message_runner as mr
-
-    async def _no_wake(work_id, card_id, **kw):
-        return True
-    monkeypatch.setattr(mr, "deliver_now", _no_wake)
     qa = await coordination_runner.coordination_qa_request(
         wid, pc, assignment_id=aid, rev=0, item_id="i1", target_card=dev,
         acceptance="逐条验收集成测试", evidence_refs=[])
@@ -2146,7 +2159,7 @@ async def test_qa_formal_report_bridge(sandbox, monkeypatch):
     assert rec2["verdict"] == "failed"
 
 
-async def test_qa_concurrent_dispatch_one_card(sandbox, monkeypatch):
+async def test_qa_concurrent_dispatch_one_card(sandbox, monkeypatch, isolated_qa_turns):
     """[反例②] 同时派同一项 QA：建卡前原子占坑，只创建一张卡。"""
     wid, cards, fids = await _seeded_work(monkeypatch)
     pc = await _mk_card(wid, "并发QA计划")
@@ -2155,11 +2168,6 @@ async def test_qa_concurrent_dispatch_one_card(sandbox, monkeypatch):
         parent=pc, skip_kick=True)
     dev = dev_repo["meta"]["card_id"]
     aid = await _appointed(monkeypatch, wid, fids, pc, mode="live")
-    from src.api import message_runner as mr
-
-    async def _no_wake(work_id, card_id, **kw):
-        return True
-    monkeypatch.setattr(mr, "deliver_now", _no_wake)
     made = []
 
     # 统计真实建卡次数（不替换入口本身）
@@ -2236,7 +2244,7 @@ async def test_replayed_expert_answer_revokes_evidence(sandbox, monkeypatch):
 
 # ---------------------------------------------------------------- T21 QA 链路收口三反例
 
-async def test_qa_reserve_failure_retry_reclaims(sandbox, monkeypatch):
+async def test_qa_reserve_failure_retry_reclaims(sandbox, monkeypatch, isolated_qa_turns):
     """[反例①] 建卡前失败 ⇒ status=failed，同键重试可重新领取并建卡。"""
     wid, cards, fids = await _seeded_work(monkeypatch)
     pc = await _mk_card(wid, "领取重试计划")
@@ -2245,11 +2253,6 @@ async def test_qa_reserve_failure_retry_reclaims(sandbox, monkeypatch):
         parent=pc, skip_kick=True)
     dev = dev_repo["meta"]["card_id"]
     aid = await _appointed(monkeypatch, wid, fids, pc, mode="live")
-    from src.api import message_runner as mr
-
-    async def _no_wake(*a, **kw):
-        return True
-    monkeypatch.setattr(mr, "deliver_now", _no_wake)
     orig_create = card_store.create_card
     state = {"fail": True}
     made = []
@@ -2285,7 +2288,7 @@ async def test_qa_reserve_failure_retry_reclaims(sandbox, monkeypatch):
     assert len(rows) == 1 and rows[0]["status"] == "dispatched"
 
 
-async def test_qa_report_binds_turn_deployment(sandbox, monkeypatch):
+async def test_qa_report_binds_turn_deployment(sandbox, monkeypatch, isolated_qa_turns):
     """[反例②] 同职能两项差事：正式回执按回合绑定编号挂第一项。"""
     wid, cards, fids = await _seeded_work(monkeypatch)
     pc = await _mk_card(wid, "双差事计划")
@@ -2294,11 +2297,6 @@ async def test_qa_report_binds_turn_deployment(sandbox, monkeypatch):
         parent=pc, skip_kick=True)
     dev = dev_repo["meta"]["card_id"]
     aid = await _appointed(monkeypatch, wid, fids, pc, mode="live")
-    from src.api import message_runner as mr
-
-    async def _no_wake(*a, **kw):
-        return True
-    monkeypatch.setattr(mr, "deliver_now", _no_wake)
     qa1 = await coordination_runner.coordination_qa_request(
         wid, pc, assignment_id=aid, rev=0, item_id="i1",
         target_card=dev, acceptance="第一项验收标准", evidence_refs=[])
@@ -2324,7 +2322,7 @@ async def test_qa_report_binds_turn_deployment(sandbox, monkeypatch):
     assert not bad.get("ok")
 
 
-async def test_qa_explanation_not_treated_as_pass(sandbox, monkeypatch):
+async def test_qa_explanation_not_treated_as_pass(sandbox, monkeypatch, isolated_qa_turns):
     """[反例③] 正文只写「验收通过的标准」⇒ 未验证，不误判通过。"""
     wid, cards, fids = await _seeded_work(monkeypatch)
     pc = await _mk_card(wid, "显式结论计划")
@@ -2333,11 +2331,6 @@ async def test_qa_explanation_not_treated_as_pass(sandbox, monkeypatch):
         parent=pc, skip_kick=True)
     dev = dev_repo["meta"]["card_id"]
     aid = await _appointed(monkeypatch, wid, fids, pc, mode="live")
-    from src.api import message_runner as mr
-
-    async def _no_wake(*a, **kw):
-        return True
-    monkeypatch.setattr(mr, "deliver_now", _no_wake)
     qa = await coordination_runner.coordination_qa_request(
         wid, pc, assignment_id=aid, rev=0, item_id="i1",
         target_card=dev, acceptance="明确验收标准", evidence_refs=[])
@@ -2368,17 +2361,12 @@ async def _qa_child(monkeypatch, wid, pc, title="对象"):
     return d["meta"]["card_id"]
 
 
-async def test_qa_resume_after_card_created(sandbox, monkeypatch):
+async def test_qa_resume_after_card_created(sandbox, monkeypatch, isolated_qa_turns):
     """[反例①] 建卡成功、差事写入失败 ⇒ 同键续办只保留一张卡。"""
     wid, cards, fids = await _seeded_work(monkeypatch)
     pc = await _mk_card(wid, "卡后中断计划")
     dev = await _qa_child(monkeypatch, wid, pc)
     aid = await _appointed(monkeypatch, wid, fids, pc, mode="live")
-    from src.api import message_runner as mr
-
-    async def _no_wake(*a, **kw):
-        return True
-    monkeypatch.setattr(mr, "deliver_now", _no_wake)
     orig = card_tools._h_create_deploy_card
     made = []
 
@@ -2408,17 +2396,12 @@ async def test_qa_resume_after_card_created(sandbox, monkeypatch):
     assert len(rows) == 1 and rows[0]["deployment_id"]
 
 
-async def test_qa_resume_after_register_before_record(sandbox, monkeypatch):
+async def test_qa_resume_after_register_before_record(sandbox, monkeypatch, isolated_qa_turns):
     """[反例②] 卡+差事账已建、登记前取消 ⇒ 按 qa_id 找回原卡原差事。"""
     wid, cards, fids = await _seeded_work(monkeypatch)
     pc = await _mk_card(wid, "登记前中断计划")
     dev = await _qa_child(monkeypatch, wid, pc)
     aid = await _appointed(monkeypatch, wid, fids, pc, mode="live")
-    from src.api import message_runner as mr
-
-    async def _no_wake(*a, **kw):
-        return True
-    monkeypatch.setattr(mr, "deliver_now", _no_wake)
     orig = card_tools._h_create_deploy_card
     first = {}
 
@@ -2451,17 +2434,12 @@ async def test_qa_resume_after_register_before_record(sandbox, monkeypatch):
     assert len(qa_cards) == 1
 
 
-async def test_qa_verdict_enum_not_fooled_by_substring(sandbox, monkeypatch):
+async def test_qa_verdict_enum_not_fooled_by_substring(sandbox, monkeypatch, isolated_qa_turns):
     """[反例③] 结论：未通过。正式入口仍返回 503 ⇒ failed（不是通过）。"""
     wid, cards, fids = await _seeded_work(monkeypatch)
     pc = await _mk_card(wid, "枚举结论计划")
     dev = await _qa_child(monkeypatch, wid, pc)
     aid = await _appointed(monkeypatch, wid, fids, pc, mode="live")
-    from src.api import message_runner as mr
-
-    async def _no_wake(*a, **kw):
-        return True
-    monkeypatch.setattr(mr, "deliver_now", _no_wake)
     qa = await coordination_runner.coordination_qa_request(
         wid, pc, assignment_id=aid, rev=0, item_id="i1",
         target_card=dev, acceptance="枚举结论识别", evidence_refs=[])
@@ -2493,7 +2471,7 @@ async def _inject_at(monkeypatch, wid, func, target, *, inject_at):
     return orig
 
 
-async def test_qa_real_register_failure_resume(sandbox, monkeypatch):
+async def test_qa_real_register_failure_resume(sandbox, monkeypatch, isolated_qa_turns):
     """[真实中断点①] 卡已建、写差事账失败 ⇒ 同键重试最终 1 卡 1 账 1 次起轮。"""
     wid, cards, fids = await _seeded_work(monkeypatch)
     pc = await _mk_card(wid, "写账中断计划")
@@ -2533,7 +2511,7 @@ async def test_qa_real_register_failure_resume(sandbox, monkeypatch):
     assert len(wakes) == 1
 
 
-async def test_qa_real_activate_failure_resume(sandbox, monkeypatch):
+async def test_qa_real_activate_failure_resume(sandbox, monkeypatch, isolated_qa_turns):
     """[真实中断点②] 差事已写入、激活失败 ⇒ 同键续办不重建账，一次起轮。"""
     wid, cards, fids = await _seeded_work(monkeypatch)
     pc = await _mk_card(wid, "激活中断计划")
@@ -2670,18 +2648,13 @@ async def test_qa_recovery_admits_original_deployment_once(sandbox, monkeypatch,
     assert len(starts) == 1 and len(tasks) == (2 if interruption == "gate_cancel" else 1)
 
 
-async def test_qa_verdict_texts_full_enum(sandbox, monkeypatch):
+async def test_qa_verdict_texts_full_enum(sandbox, monkeypatch, isolated_qa_turns):
     """[结论回归] 三条文本：未通过+503=failed；通过率尚未统计=unverified；
     文本 verdict=passed ⇒ passed。"""
     wid, cards, fids = await _seeded_work(monkeypatch)
     pc = await _mk_card(wid, "结论文本计划")
     dev = await _qa_child(monkeypatch, wid, pc)
     aid = await _appointed(monkeypatch, wid, fids, pc, mode="live")
-    from src.api import message_runner as mr
-
-    async def _no_wake(*a, **kw):
-        return True
-    monkeypatch.setattr(mr, "deliver_now", _no_wake)
     qa = await coordination_runner.coordination_qa_request(
         wid, pc, assignment_id=aid, rev=0, item_id="i1",
         target_card=dev, acceptance="三条结论文本", evidence_refs=[])

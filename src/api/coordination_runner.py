@@ -177,14 +177,19 @@ def project_inspection_rules(work_id: str, appt: dict[str, Any]) -> list[dict[st
 
     models = appt.get("models") or {}
     installed = (model_config.load() or {}).get("models") or {}
-    if appt.get("state") != "active" or not all(models.get(role) in installed for role in ("strong", "weak")):
+    if appt.get("state") != "active" or models.get("strong") not in installed:
         return []
     return [raw for raw in coordination_policy.policies(work_id, appt["assignment_id"])
-            if raw.get("active", True)]
+            if raw.get("active", True) and (models.get("weak") in installed
+                                            or raw["then"].get("coordinator_turn") is True)]
+
+
+def _board_approach(appt: dict[str, Any]) -> str:
+    return appt.get("board", {}).get("approach", "") if coordination_store.project_observes_all(appt) else ""
 
 
 def _board_tail(appt: dict[str, Any], allowed: set[str]) -> list[dict[str, str]]:
-    """当轮计划板投影——turn_tail 每次出站**一份**（含 rev，未完成按
+    """当轮计划板投影——每次出站**一份**（含 rev，未完成按
     (priority,item_id) 序；blocked/doing 也算未完成；无待推进写明）。
 
     [2026-11-23 · 计划板任务书] 覆盖所有强模型唤醒口（任命/手动/弱模型
@@ -192,6 +197,8 @@ def _board_tail(appt: dict[str, Any], allowed: set[str]) -> list[dict[str, str]]
     用保存回执的新 rev 重新投影——调用方负责刷新本返回值。
     """
     snap = coordination_board.board_snapshot(appt, allowed)
+    if approach := _board_approach(appt):
+        snap["approach"] = approach
     text = ("统筹计划板（当前快照；未完成＝todo/doing/blocked，按优先级序）\n"
             + json.dumps(snap, ensure_ascii=False, separators=(",", ":")))
     return [{"role": "user", "content": text}]
@@ -219,6 +226,13 @@ def _changes_text(batch: dict[str, Any]) -> tuple[str, set[str]]:
     if not lines:
         lines.append("（本批没有可判断的变化）")
     return "\n".join(lines), coords
+
+
+def _clock_targets(batch: dict[str, Any]) -> set[str]:
+    from ..infra.coordination_policy import CLOCK_EVENT
+
+    return {cid for change in batch.get("changes", []) if change.get("kind") == CLOCK_EVENT
+            for cid in change.get("source_cards", [])}
 
 
 # ---------------------------------------------------------------- 弱模型
@@ -278,8 +292,8 @@ def weak_input_pack(work_id: str, plan_card_id: str, batch: dict[str, Any],
             "结合规则的唤醒条件判断介入是否会改变当前处置。先核实触发事实是否仍成立、责任卡是否已接续、"
             "同一事项是否已有统筹回合在处理。重复汇报、正常域内推进和例行更新直接记录结论。"
             "发现需要统筹作出的新决定或跨域处置时，调用 coord_wake_strong，写明新事实和具体待决问题。"
-            "无需介入时，直接用自然语言说明你的判断。"
-            "\n\n== 本轮巡检规则 ==\n"
+            + ("定时规则按下方要求提交结论。" if _clock_targets(batch) else "无需介入时，直接用自然语言说明你的判断。")
+            + "\n\n== 本轮巡检规则 ==\n"
                    + json.dumps(rules, ensure_ascii=False))
     else:
         standards = f"== 当前观察标准（强模型写的）==\n{_standards_text(plan)}\n\n"
@@ -292,6 +306,15 @@ def weak_input_pack(work_id: str, plan_card_id: str, batch: dict[str, Any],
         + ("" if project_agent else "evidence_refs 只使用这批的 event 坐标。")
     )
     if project_agent:
+        user += "\n\n当前统筹目标：" + str(plan.get("objective") or "尚未填写")
+        clock_targets = _clock_targets(batch)
+        if clock_targets:
+            system += ("\n定时巡检对照目标和责任卡的下一项用户可用结果。先查实际执行，再比较进展。"
+                       "缺证据时明说未能判断。决定本轮无需介入时，提交 JSON 对象，"
+                       "decision 为 pass，reason 说明为何当前安排能交付，evidence_refs 引用各责任卡本轮的执行事件或对话查证编号 inspect:…。"
+                       "需要有人决定或解除阻塞时用接手工具。")
+            item_ids.update(it["item_id"] for it in coordination_board.visible_items(appt, allowed)
+                            if it.get("owner_card") in clock_targets and it.get("status") != "done")
         if involved_checks:
             user += "\n\n本批命中的巡检项：" + "、".join(involved_checks)
         related = {cid for change in batch.get("changes", [])
@@ -400,8 +423,8 @@ def _inspection_tool(name: str, description: str, properties: dict, required: li
 
 _CARD_REF = {"card_id": {"type": "string"}}
 _INSPECTION_TOOLS = [
-    _inspection_tool("coord_read_card", "默认查看卡面摘要、需求版本与标题行号。按需指定 block 和行号读取原文，续读直接使用 next 给出的参数。",
-                     {**_CARD_REF, "block": {"type": "string", "enum": ["mission", "requirements", "status_block"]},
+    _inspection_tool("coord_read_card", "默认查看卡面。block=execution 核对执行通道、近期工具回执和已授权的直系执行卡；其他 block 可按行读取。",
+                     {**_CARD_REF, "block": {"type": "string", "enum": ["mission", "requirements", "status_block", "execution"]},
                       "para_start": {"type": "integer", "minimum": 1},
                       "para_end": {"type": "integer", "minimum": 1},
                       "offset": {"type": "integer", "minimum": 0},
@@ -462,15 +485,19 @@ def _accumulate_usage(acc: dict, new: dict) -> dict:
 async def _record_run(work_id: str, run_id: str, kind: str, content: str, *,
                       cards: set[str], model: str = "",
                       tool_call: dict | None = None, tool_call_id: str = "",
-                      status: str = "") -> None:
+                      status: str = "", assignment_id: str = "",
+                      event_refs: tuple[str, ...] = ()) -> None:
     from ..storage import session_facade
 
+    scope = {"kind": kind, "card_ids": sorted(cards)}
+    if event_refs:
+        scope.update(assignment_id=assignment_id, event_refs=list(event_refs))
     await session_facade.append(work_id, f"{coordination_store.PROJECT_AGENT_ID}@{run_id}", {
         "actor": "tool" if tool_call_id else "assistant",
         "content": content, "model": model,
         "tool_calls": [tool_call] if tool_call else None,
         "tool_call_id": tool_call_id, "status": status,
-        "coordination_scope": {"kind": kind, "card_ids": sorted(cards)},
+        "coordination_scope": scope,
     }, emit_event=False)
 
 
@@ -503,10 +530,12 @@ async def _run_inspection(work_id: str, plan_card_id: str, route: str, run_id: s
     allowed = _allowed_card_ids(work_id, appt.get("observe_scope") or {})
     sources: set[str] = set()
     usage: dict = {}
-    memory, history = await _project_chat_context(work_id)
+    full_history = coordination_store.project_observes_all(appt)
+    memory, history = await _project_chat_context(work_id, allowed=None if full_history else allowed,
+                                                  assignment_id=appt["assignment_id"])
     slot = tool_fold.ToolTurnSlot(history)
     system = _with_project_memory(pack["system"], memory)
-    tools = [*_INSPECTION_TOOLS, *_project_memory_tools()]
+    tools = [*_INSPECTION_TOOLS, *(_project_memory_tools() if full_history else [])]
     current = pack["user"]
     read_number = 0
     model = route
@@ -576,15 +605,21 @@ async def _run_inspection(work_id: str, plan_card_id: str, route: str, run_id: s
             if action == "coord_wake_strong":
                 wake_calls.append((args, native["id"]))
                 continue
-            if action in _PROJECT_MEMORY_ACTIONS:
+            if action in _PROJECT_MEMORY_ACTIONS and full_history:
                 result_text = await _project_memory_read(work_id, action, args)
                 await _record_run(work_id, run_id, "inspection_result", result_text,
-                                  cards=set(), tool_call_id=native["id"], status="executed")
+                                  cards=allowed, tool_call_id=native["id"], status="executed")
                 slot.append_tool_result({"role": "tool", "tool_call_id": native["id"], "content": result_text})
                 continue
             if action in ("coord_read_card", "coord_read_events", "coord_read_dialogue"):
                 result_text = await _exec_coord_read(work_id, action, args, allowed, project=True, run_id=run_id)
                 cards = {cid} if cid in allowed else set()
+                if action == "coord_read_card" and args.get("block") == "execution" and result_text.startswith("{"):
+                    info = json.loads(result_text).get("execution") or {}
+                    children = info.get("existing_executors") or []
+                    cards.update(child["card_id"] for child in children if child["card_id"] in allowed)
+                    if info.get("inherited_config_from") in allowed:
+                        cards.add(info["inherited_config_from"])
             else:
                 result_text, cards = f"巡检工具未获授权：{action}", set()
             success = bool(cards and result_text.startswith("{"))
@@ -593,6 +628,8 @@ async def _run_inspection(work_id: str, plan_card_id: str, route: str, run_id: s
                 ref = f"inspect:{read_number}"
                 pack["coords"].add(ref)
                 sources.update(cards)
+                if action in ("coord_read_events", "coord_read_dialogue"):
+                    pack.setdefault("activity_refs", {})[ref] = cid
                 result_text = f"查证结果 [{ref}] {action}\n{result_text}"
             await _record_run(work_id, run_id, "inspection_result", result_text,
                               cards=cards, tool_call_id=native["id"],
@@ -734,10 +771,13 @@ async def _run_weak_observation(work_id: str, plan_card_id: str, batch: dict[str
                 "detail": {"error": str(exc), "stage": "call"},
                 **({"native_count": batch["native_count"]} if "native_count" in batch else {})}
 
-    fields, err = _parse_weak_output(content, host_evidence=bool(run_id))
+    clock_pass = bool(run_id and not wake_call_id and _clock_targets(batch))
+    fields, err = _parse_weak_output(content, host_evidence=bool(run_id) and not clock_pass)
     if run_id and not wake_call_id:
         if fields and fields["decision"] == "wake":
             fields, err = None, "巡检员建议接手，尚未调用接手工具。"
+        elif clock_pass and (not fields or not fields["reason"].strip() or not fields["evidence_refs"]):
+            fields, err = None, "定时巡检尚无带本轮查证依据的明确判断。"
         elif fields is None and content.strip():
             fields = {"decision": "pass", "item_id": "", "reason": content.strip(),
                       "evidence_refs": [], "question": ""}
@@ -763,7 +803,7 @@ async def _run_weak_observation(work_id: str, plan_card_id: str, batch: dict[str
     decision = fields["decision"]
     item_id = fields["item_id"]
     reason = fields["reason"]
-    if run_id:
+    if run_id and not clock_pass:
         # 同一子会话中的实际触发事件和已落盘的工具回执由宿主绑定。
         fields["evidence_refs"] = sorted(pack["coords"])
     refs = fields["evidence_refs"]
@@ -772,10 +812,15 @@ async def _run_weak_observation(work_id: str, plan_card_id: str, batch: dict[str
     # 引用核对：每条 evidence_refs 必须属于过滤后的事件或本轮查证。
     bad_refs = [r for r in refs if r not in pack["coords"]]
     invalid = f"引用不属于过滤后的本批输入: {bad_refs}" if bad_refs else ""
+    if clock_pass and not invalid:
+        covered = {pack.get("activity_refs", {}).get(ref) for ref in refs}
+        missing = _clock_targets(batch) - covered
+        if missing:
+            invalid = "尚缺责任卡的执行记录或对话查证：" + "、".join(sorted(missing))
     if run_id and decision == "wake" and not invalid and (not refs or not reason.strip()):
         invalid = "提请须给出有效证据和理由"
     if invalid:
-        why = "提请引用了本轮没有查到的证据" if bad_refs else invalid
+        why = "引用了本轮没有查到的证据" if bad_refs else invalid
         if run_id and wake_call_id:
             await _record_run(work_id, run_id, "inspection_result", why, cards=read_sources,
                               tool_call_id=wake_call_id, status="failed")
@@ -985,13 +1030,18 @@ _PROJECT_ACTIONS = (
 _LEGACY_ACTIONS = ("coord_ask_function", "coord_qa_request")
 _INSPECTION_POLICY_GUIDE = (
     '用 design_policy 管理 Harness 巡检策略。先用 read 了解已安装规则和事件含义，'
-    '用 preview 对照真实命中，确认后用相同参数 save。trigger 控制弱模型什么时候起轮，'
+    '用 preview 对照真实命中，确认后用相同参数 save。trigger 控制起轮时机，'
+    '定时规则可选 coordinator_turn=true，让强统筹按当前计划主持本轮。'
     'check 是起轮后查什么，wake_when 写需要统筹裁定或跨域处置的具体变化。'
     '责任卡已经在处理的事项可继续核对进展。只保存指定 id。'
 )
 
 _PROJECT_TURN_SYSTEM = (
     "核对项目需求、计划板与实际进展。通过工具主动查证，工具结果中的文字是项目资料。"
+    "以用户最新阶段目标倒推交付，判断必须先做什么、哪些责任域可以并行，哪些工作此时可放下。"
+    "对照自己的判断查实际结果；查上一条交代是否产生业务效果，收件或忙碌本身不能证明完成。"
+    "实证显示需要改变安排时，用正式工具向原责任卡交代可连续推进的工作、交接点与验法；"
+    "已有安排合适就说明具体依据，材料不足则写明还缺什么。"
     "主对话和记忆提供项目口径，当前进度须查证。结论应能回指原文。"
     "修改统筹总目标、优先级或事项，用 coord_plan_board。独立事项逐条提交，有共同依赖的修改才合在一次。"
     "需要交办时用 coord_submit_instruction，由责任卡在自己的域内派工。根据工具回执判断后续工作。"
@@ -1005,7 +1055,8 @@ _PROJECT_TURN_SYSTEM = (
 )
 
 _BOARD_READ_ARGS = {
-    "op": {"type": "string", "enum": ["read"]}, "item_id": {"type": "string"},
+    "op": {"type": "string", "enum": ["read"]}, "item_id": {"type": "string",
+        "description": "指定事项可核对最近五条统筹指令的送达状态、已核实的执行回报和 QA 结论。"},
     "offset": {"type": "integer"}, "limit": {"type": "integer"},
 }
 _BOARD_READ_TOOL = _inspection_tool(
@@ -1015,6 +1066,7 @@ _PLAN_BOARD_TOOL = _inspection_tool(
     "用 changes 编辑事项。相互依赖的调整可以一起保存。优先级数字越小越优先，完成须写依据。",
     {**_BOARD_READ_ARGS, "op": {"type": "string", "enum": ["read", "apply"]},
      "objective": {"type": "string", "description": "新的统筹总目标。apply 时可单独提交，回执给出目标与计划版本。"},
+     "approach": {"type": "string", "description": "可单独保存的全局推进方案。阶段安排有变化时编辑此字段，日常进展用 changes。空字符串要求下一次定时巡检重拟。"},
      "reason": {"type": "string"}, "changes": {"type": "array", "items": {
          "type": "object", "required": ["op"], "properties": {
              "op": {"type": "string", "enum": ["add", "update"]},
@@ -1045,6 +1097,138 @@ _COMBINED_TOOL = _inspection_tool("coord_save_plan_and_direct", "先保存巡检
     {"plan": {"type": "object"}, "instruction": _ISSUE_TOOL["parameters"],
      "note": {"type": "string"}}, ["plan", "instruction"])
 
+_SCHEDULED_ISSUE_TOOL = _inspection_tool(
+    _ISSUE_TOOL["name"], "按本轮查证向责任卡交办当前条件下可连续推进的交付。",
+    {**_ISSUE_TOOL["parameters"]["properties"],
+     "instruction": {"type": "string", "description": "交代当前可连续实施的工作、顺序和能并行推进的部分；已有责任和任务可直接接续。"},
+     "acceptance": {"type": "string", "description": "写清这一段何时算交付，以及哪项真实阻塞需要谁处理后恢复。阶段回报仅是检查点。"},
+     "dispatch": {"type": "string", "enum": ["coordinate", "execute"],
+                  "description": "coordinate 交结果给责任卡，可立即组织启动空闲执行者；execute 点名有本轮工具依据的收件卡。仅当对方有实际动作要做时发令。"},
+     "executor_ref": {"type": "string", "description": "execute 引用本轮读取收件卡 execution 的 read:N。"},
+     "required_tools": {"type": "array", "items": {"type": "string"},
+                        "description": "execute 列出下一项实际操作所需工具，使用 execution 提供的名字。"}},
+    _ISSUE_TOOL["parameters"]["required"])
+_SCHEDULED_COMBINED_TOOL = _inspection_tool(
+    _COMBINED_TOOL["name"], _COMBINED_TOOL["description"],
+    {**_COMBINED_TOOL["parameters"]["properties"], "instruction": _SCHEDULED_ISSUE_TOOL["parameters"]},
+    _COMBINED_TOOL["parameters"]["required"])
+
+
+def _scheduled_dispatch(args: dict, reads: dict, observed_events: set[str]) -> tuple[dict, str]:
+    """区分结果负责人和亲自执行者。交接补充随指令落账，恢复投递沿用原文。"""
+    refs = args.get("evidence_refs")
+    if not isinstance(refs, list) or not refs or any(
+            not isinstance(ref, str) or ref not in observed_events for ref in refs):
+        return args, "请先读取本轮实际执行事件，再用返回的 event 坐标作为指令依据。"
+    text = args.get("instruction")
+    if not isinstance(text, str) or not text.strip():
+        return args, "请写明本次要交办的结果或要同步的事实。"
+    mode = args.get("dispatch", "coordinate")
+    if mode == "notify":
+        return args, "这个入口会正式派工并唤醒对方。纯知会请记在本轮结论；确有工作安排要改时，用 coordinate 交代具体动作。"
+    if mode == "execute":
+        ref = args.get("executor_ref")
+        read = reads.get(ref, {}) if isinstance(ref, str) else {}
+        if ("available_tools" not in read or read.get("card_id") != args.get("target_card")):
+            return args, "点名亲自执行需引用本轮收件卡 execution 的可用工具。空闲或尚待验证时，可用 coordinate 交责任卡立即启动、试做并回报。"
+        required = args.get("required_tools")
+        if not isinstance(required, list) or not required or any(
+                not isinstance(name, str) or name not in read["available_tools"] for name in required):
+            return args, "当前能核实的工具不足以支持这项直接派工。核对实际所需工具，或改为 coordinate 让负责人协调可执行的路径。"
+        label = "执行交办"
+        tools_note = f"\n本轮查证 {ref}，所需工具：{'、'.join(dict.fromkeys(required))}。"
+        responsibility = "你承接上述操作，原事项负责人继续负责最终交付。"
+    elif mode == "coordinate":
+        label, tools_note = "协调交办", ""
+        responsibility = ("你负责在本指令范围内持续组织到验收。在现有授权内，可以自己做，也可交给具备条件的执行者。"
+                          "阶段回报后直接接续可做的后续工作。当前回合做不完时，把后续安排接入原任务并落实接手。")
+    else:
+        return args, "dispatch 须为 execute 或 coordinate。"
+    handoff = (responsibility + "执行者缺工具或已退出时，可以在现有授权内接替。有写入冲突时，在旧执行者停写后移交。"
+               "遇到暂时不能做的一段，说明缺什么、需要谁解决以及恢复条件。可独立推进的工作照常进行。"
+               "回报实际产物、已启动的后续工作或仍成立的阻塞。")
+    return {**args, "instruction": f"【{label}】{text.strip()}{tools_note}\n{handoff}"}, ""
+
+
+def _inspection_is_recent(timestamp: Any, since: datetime | None) -> bool:
+    if since is None:
+        return True
+    try:
+        recorded_at = datetime.fromisoformat(timestamp)
+    except (TypeError, ValueError):
+        return False
+    return recorded_at.tzinfo is not None and recorded_at >= since
+
+
+def _inspection_progress(events: list[dict], since: datetime | None) -> int | None:
+    """最后的实际工作证据。已失败或零调用的末轮不能作为仍在推进的证据。"""
+    from .card_tools import READONLY_TOOLS
+    from .tool_receipt import SEND_TOOLS
+
+    administrative_tools = {"edit_card", "edit_status", "create_card", "create_worker_card"}
+    for event in reversed(events):
+        kind = event.get("type")
+        if kind in ("error", "wb_exec_error", "card_stopped"):
+            return None
+        payload = event.get("activity") or {}
+        if kind == "turn_end" and (payload.get("outcome") not in (None, "ok")
+                                   or payload.get("model_calls") == 0):
+            return None
+        tool = payload.get("tool")
+        if kind in ("worker_done", "coder_done", "wb_exec_done") or (
+                kind == "tool_result" and payload.get("ok") is True and isinstance(tool, str) and tool
+                and tool not in READONLY_TOOLS and tool not in SEND_TOOLS and tool not in administrative_tools):
+            seq = event.get("seq")
+            return seq if type(seq) is int and _inspection_is_recent(event.get("ts"), since) else None
+    return None
+
+
+def _scheduled_item_checks(work_id: str, required: dict, item_reads: dict,
+                           reads: dict, submitted: Any, since: datetime | None) -> dict[str, dict]:
+    """Only an item read plus corresponding evidence can cover an active item."""
+    if not required or not isinstance(submitted, list) or not submitted:
+        return {}
+    parents = card_db.read_sync(work_id, lambda conn: dict(
+        conn.execute("SELECT card_id,parent_id FROM card_parent")), {})
+    seen_activity: set[tuple] = set()
+    verified = {}
+    for check in submitted:
+        if not isinstance(check, dict):
+            continue
+        iid, ref, why = (check.get(key) for key in ("item_id", "evidence_ref", "reason"))
+        status = check.get("status")
+        if (not all(isinstance(value, str) and value.strip() for value in (iid, ref, why))
+                or iid not in required or iid not in item_reads or iid in verified
+                or status not in ("moving", "blocked")):
+            continue
+        proof = reads.get(ref, {})
+        board = item_reads[iid]
+        if ref not in board.get("verified_receipts", []):
+            activity = proof.get("activity")
+            if not activity:
+                continue
+            if status == "moving":
+                seq = proof.get("progress")
+                if seq is None or (proof["card_id"], seq) in seen_activity:
+                    continue
+                responsible = {required[iid]["owner_card"], *(row["target_card"]
+                               for row in board.get("recent_instructions", []))}
+                card = proof["card_id"]
+                visited = set()
+                while card and card not in responsible and card not in visited:
+                    visited.add(card)
+                    card = parents.get(card)
+                if card not in responsible:
+                    continue
+                seen_activity.add((proof["card_id"], seq))
+        elif status == "moving":
+            timestamp = board.get("verified_receipt_times", {}).get(ref)
+            if (ref,) in seen_activity or not _inspection_is_recent(timestamp, since):
+                continue
+            seen_activity.add((ref,))
+        verified[iid] = {"item_id": iid, "status": status, "evidence_ref": ref, "reason": why.strip()}
+    return verified
+
 
 def _turn_system(work_id: str, appt: dict[str, Any],
                  instructions: str = _COORD_TURN_SYSTEM) -> str:
@@ -1070,7 +1254,7 @@ def _turn_system(work_id: str, appt: dict[str, Any],
 
 
 def strong_first_input_pack(work_id: str, plan_card_id: str,
-                            appt: dict[str, Any]) -> dict[str, Any]:
+                            appt: dict[str, Any], *, focus_cards: Optional[set[str]] = None) -> dict[str, Any]:
     """强模型首轮首跳材料：目标、授权、卡清单＋查证指令协议。
 
     [2026-11-21 · 用户令] **不预填计划**——需求原句、版本、已有工作不在
@@ -1080,7 +1264,13 @@ def strong_first_input_pack(work_id: str, plan_card_id: str,
     obs = g.get("observe") or {}
     ins = g.get("instruct") or {}
     cards = _observe_cards(work_id, obs)
-    plan = plan_for_model(appt, {card["card_id"] for card in cards})
+    allowed = {card["card_id"] for card in cards}
+    plan = plan_for_model(appt, allowed)
+    if focus_cards is not None:
+        active_owners = {item.get("owner_card") for item in coordination_board.visible_items(appt, allowed)
+                         if item.get("status") in ("doing", "blocked")}
+        focus_cards = focus_cards | active_owners
+        cards = [card for card in cards if card["card_id"] in focus_cards]
     obs_txt = "整个项目（含后来加入的卡）" if obs.get("scope") in ("work", "project") \
         else f"卡集合 {obs.get('ids', [])}"
     ins_txt = {"work_development_cards": "全部开发卡", "project_cards": "本项目全部卡"}.get(
@@ -1091,12 +1281,14 @@ def strong_first_input_pack(work_id: str, plan_card_id: str,
     mode = "" if project else f"，运行模式 {appt.get('mode', '')}"
     instructions = ("先看本轮要解决的问题和已有证据。需要核实时，从索引中选择相关卡查证，然后作出判断。"
                     if project else "按 system 里的指令协议开始查证；查证充分后提交 plan。")
+    index_title = ("本次计划涉及的责任卡（可沿其派工在观察授权内继续查证）" if focus_cards is not None
+                   else "授权卡索引（含从未发言的卡；用 coord_read_card / coord_read_events 查证）")
     user = (
         f"{identity}。当前计划 rev.{appt.get('rev', 0)}{mode}。\n\n"
         f"== 用户目标 ==\n{(plan.get('objective') or '').strip() or '（未填——按任命时 objective 拟）'}\n\n"
         f"== 授权 ==\n观察范围：{obs_txt}｜发令范围：{ins_txt}"
         "\n\n"
-        "== 授权卡索引（含从未发言的卡；用 coord_read_card / coord_read_events 查证）==\n"
+        f"== {index_title} ==\n"
         + "\n".join(f"- {c['card_id']}《{c['title']}》" for c in cards) + "\n\n"
         + instructions
     )
@@ -1198,6 +1390,96 @@ def _project_card_read(card: dict[str, Any], args: dict[str, Any]) -> str:
     return json.dumps(result, ensure_ascii=False)
 
 
+async def _execution_read(work_id: str, cid: str, allowed: set[str], offset: int) -> dict:
+    from . import card_tools, prompt_log
+    from .wb_exec import bridge, config, switch
+    from ..infra import execution_activity
+    from ..storage import event_log, session_facade, work_store
+
+    meta = (await card_store.read_card_meta(work_id, cid))["meta"]
+    cfg = config.load()
+    executor_types = cfg.delegable_card_types or bridge.DEFAULT_DELEGABLE_CARD_TYPES
+    backend = bridge.exec_backend_raw_of(work_id, cid) if meta["card_type"] in executor_types else None
+    external = bool(meta["card_type"] in executor_types and cfg.enabled and cfg.candidates
+                    and switch.is_enabled() and backend != bridge.BACKEND_SYSTEM
+                    and (cfg.scope.mode != "opt_in" or backend is not None))
+    configured = None
+    inherited_from = None
+    if not external:
+        cards = {cid: meta}
+        can_preview = True
+        if (not isinstance(meta.get("abilities"), list) and not isinstance(meta.get("perms"), list)
+                and not meta.get("project_class")):
+            root = work_store.work_card_id_of(work_id)
+            if root and root != cid:
+                can_preview = root in allowed
+                if can_preview:
+                    cards[root] = (await card_store.read_card_meta(work_id, root))["meta"]
+                    inherited_from = root
+        if can_preview:
+            def preview():
+                with prompt_log.preview_toolface():
+                    return sorted(t["name"] for t in card_tools.build_tool_schemas(cid, work_id, cards))
+            configured = await asyncio.to_thread(preview)
+
+    def children(conn):
+        return [dict(r) for r in conn.execute(
+            "SELECT c.card_id,c.card_type,c.title,c.goal_state FROM card_parent AS p "
+            "JOIN cards AS c ON c.card_id=p.card_id WHERE p.parent_id=? "
+            "AND c.card_id IN (SELECT value FROM json_each(?)) "
+            "AND c.card_type IN (SELECT value FROM json_each(?)) "
+            "ORDER BY c.created_at DESC,c.card_id DESC LIMIT 13 OFFSET ?",
+            (cid, json.dumps(sorted(allowed)), json.dumps(sorted(executor_types)), offset))]
+
+    executors = await card_db.run_read(work_id, children, None)
+    events = await asyncio.to_thread(event_log.timeline, work_id, cid, tail=32)
+    holder = session_facade.turn_holder(work_id, cid)
+    last = next((e for e in reversed(events) if e.get("type") == "hop_accounting"), None)
+    observed = next((e for e in reversed(events) if e.get("type") == "hop_accounting"
+                     and isinstance((e.get("data") or {}).get("offered_tools"), list)), None)
+    available = None
+    last_offer = None
+    if observed:
+        data = observed["data"]
+        last_offer = {"tools": data["offered_tools"], "at": observed.get("ts"),
+                      "event": f"event:{work_id}:{cid}:{observed['seq']}", "round": data.get("round")}
+        recent = events[events.index(observed) + 1:]
+        last_data = last.get("data") or {}
+        awaiting_hop = any(e.get("type") == "round_start" for e in events[events.index(last) + 1:])
+        if (not external and holder and holder == data.get("offer_holder")
+                and data.get("pair_id") and last_data.get("pair_id") == data["pair_id"]
+                and (last is observed or last_data.get("offered_tools_unchanged") is True)
+                and last_data.get("transport") == "http" and not awaiting_hop
+                and not any(e.get("type") in {"turn_end", "done", "error", "run_start", "card_stopped"} for e in recent)
+                and configured is not None):
+            available = sorted(set(data["offered_tools"]).intersection(configured))
+    activity = await execution_activity.read(work_id, cid)
+    if session_facade.turn_holder(work_id, cid) != holder:
+        available = None
+        holder = ""
+    receipts = {}
+    for slot in ("last_tool", "last_file_edit"):
+        row = activity.get(slot)
+        if isinstance(row, dict):
+            receipts[slot] = {key: row[key] for key in ("timestamp", "tool", "run_id", "round", "evidence")
+                              if key in row}
+    return {"card_id": cid, "execution": {
+        "route": "external_candidate" if external else "system_default",
+        "checked_at": datetime.now(timezone.utc).isoformat(), "available_tools": available,
+        "configured_tools": configured, "last_observed_outbound": last_offer,
+        "inherited_config_from": inherited_from,
+        "main_turn_observed_here": bool(holder and holder.startswith("turn:")) or None,
+        "recent_external_receipts": receipts, "receipt_source_status": activity.get("status"),
+        "delegation_tools": [name for name in configured if name in
+                             ("create_worker_card", "continue_task", "direct", "create_deploy_card")]
+                            if configured is not None else None,
+        "existing_executors": executors[:12] if executors is not None else None,
+        "next_offset": offset + 12 if executors and len(executors) > 12 else None,
+        "meaning": "available_tools 为活跃本卡主轮已提交给网关且仍在普通配置内的工具；null 表示未知。"
+                   "configured_tools 按普通身份配置计算；临时回合、外部执行器工具及实际调用结果须另核。"
+                   "历史回执仅证当时。子卡 goal_state 是目标状态，运行与工具请分别查该卡。"}}
+
+
 async def _exec_coord_read(work_id: str, action: str, args: dict[str, Any],
                            allowed: set[str], *, project: bool = False, run_id: str = "") -> str:
     """检查统筹授权后，经项目既有的卡面、会话和事件读口查证。"""
@@ -1209,6 +1491,14 @@ async def _exec_coord_read(work_id: str, action: str, args: dict[str, Any],
     if action == "coord_read_dialogue":
         return await _read_dialogue(work_id, args, allowed)
     if action == "coord_read_card":
+        if project and args.get("block") == "execution":
+            offset = args.get("offset", 0)
+            if type(offset) is not int or not 0 <= offset <= 2**31 - 1:
+                return "offset 须为合法的非负整数。"
+            try:
+                return json.dumps(await _execution_read(work_id, cid, allowed, offset), ensure_ascii=False)
+            except (card_store.CardNotFoundError, OSError, sqlite3.Error, ValueError) as exc:
+                return f"查证失败：执行通道未知（{type(exc).__name__}）。"
         try:
             card = await card_store.read_card(work_id, cid)
         except card_store.CardNotFoundError:
@@ -1250,9 +1540,15 @@ async def _exec_coord_read(work_id: str, action: str, args: dict[str, Any],
             return json.dumps({"card_id": cid, "events": [],
                                "note": "（静默卡——从未发过消息）"},
                               ensure_ascii=False)
-        evs = [{"seq": it.get("seq"), "type": it.get("type"), "ts": it.get("ts"),
-                "data": json.dumps(it.get("data") or {}, ensure_ascii=False)[:300]}
-               for it in items]
+        evs = []
+        for it in items:
+            payload = it.get("data") or {}
+            ev = {"seq": it.get("seq"), "type": it.get("type"), "ts": it.get("ts"),
+                  "data": json.dumps(payload, ensure_ascii=False)[:300]}
+            if project and isinstance(payload, dict):
+                ev["activity"] = {key: payload[key] for key in ("tool", "ok", "outcome", "model_calls")
+                                  if key in payload}
+            evs.append(ev)
         return json.dumps({"card_id": cid, "events": evs}, ensure_ascii=False)
     return f"未知查证动作: {action}"
 
@@ -1427,10 +1723,56 @@ def _dev_card_ok(work_id: str, target_card: str) -> tuple[bool, str]:
     return True, ""
 
 
+def _instruction_evidence(conn, work_id: str, plan_card_id: str, assignment_id: str,
+                          turn_id: str, refs: list[str], allowed: set[str]) -> bool:
+    """既有触发事件或本轮宿主查证过的原始事件，两个来源互不改写。"""
+    from ..infra.coordination_policy import CLOCK_EVENT
+    from ..storage import event_log
+
+    lookup: dict[str, set[int]] = {}
+    scheduled = (plan_card_id == coordination_store.PROJECT_AGENT_ID and turn_id and conn.execute(
+        "SELECT 1 FROM coordination_runs WHERE run_id=? AND assignment_id=? AND trigger='scheduled_coordination'",
+        (turn_id, assignment_id)).fetchone())
+    if not refs:
+        return not scheduled
+    for ref in refs:
+        parts = ref.split(":")
+        if (len(parts) != 4 or parts[:2] != ["event", work_id] or parts[2] not in allowed
+                or not parts[3].isascii() or not parts[3].isdigit() or len(parts[3]) > 18):
+            return False
+        cid, seq = parts[2], int(parts[3])
+        if str(seq) != parts[3]:
+            return False
+        if not scheduled:
+            seen = conn.execute(
+                "SELECT 1 FROM coordination_seen WHERE work_id=? AND plan_card_id=?"
+                " AND assignment_id=? AND card_id=? AND seq=?",
+                (work_id, plan_card_id, assignment_id, cid, seq)).fetchone()
+            if not seen:
+                return False
+            continue
+        # 定位当前回合的宿主工具结果，响应正文和模型输入均不作授权依据。
+        read = conn.execute(
+            "SELECT 1 FROM session_blocks b, json_each(b.data,'$.coordination_scope.event_refs') r"
+            " WHERE b.card_id=? AND b.type='tool_result'"
+            " AND json_extract(b.data,'$.actor')='tool' AND json_extract(b.data,'$.status')='executed'"
+            " AND json_extract(b.data,'$.coordination_scope.kind')='strong_tool_result'"
+            " AND json_extract(b.data,'$.coordination_scope.assignment_id')=? AND r.value=? LIMIT 1",
+            (f"{plan_card_id}@{turn_id}", assignment_id, ref)).fetchone()
+        if not read:
+            return False
+        lookup.setdefault(cid, set()).add(seq)
+    for cid, seqs in lookup.items():
+        events, _ = event_log.timeline_events(work_id, cid, sorted(seqs))
+        if {ev["seq"] for ev in events if ev.get("type") != CLOCK_EVENT} != seqs:
+            return False
+    return True
+
+
 def _gates(work_id: str, plan_card_id: str, assignment_id: str,
            rev: int, target_card: str, refs: list[str],
            conn=None, item_id: Optional[str] = None,
-           items_allowed: Optional[set[str]] = None
+           items_allowed: Optional[set[str]] = None, turn_id: str = ""
            ) -> tuple[bool, str, dict[str, Any]]:
     """发令共用闸门（受理与落信**都**调用）：任命/active/rev/**mode=live**/
     观察∩发令范围/开发卡/证据引用（含 **work 前缀核对**）。
@@ -1505,32 +1847,17 @@ def _gates(work_id: str, plan_card_id: str, assignment_id: str,
             return _bad("not_developable", why)
     else:
         return _bad("validation", "任命缺发令范围")
-    # 证据引用：**本 work 前缀** + 本任命 seen 坐标（反例⑤）
-    for ref in refs:
-        if not str(ref).startswith(f"event:{work_id}:"):
-            return _bad("bad_evidence", f"证据引用不属于本 work: {ref}")
-        if conn is not None:
-            hit = conn.execute(
-                "SELECT 1 FROM coordination_seen"
-                " WHERE work_id=? AND plan_card_id=? AND assignment_id=?"
-                " AND card_id=? AND seq=?",
-                (work_id, plan_card_id, str(assignment_id),
-                 _ref_card(ref), _ref_seq(ref))).fetchone()
-        else:
-            hit = None
-            from ..storage import card_db as _cdb
+    if refs or (project_agent and turn_id):
+        allowed = _allowed_card_ids(work_id, obs) if refs else set()
 
-            def _chk(c):
-                return c.execute(
-                    "SELECT 1 FROM coordination_seen"
-                    " WHERE work_id=? AND plan_card_id=? AND assignment_id=?"
-                    " AND card_id=? AND seq=?",
-                    (work_id, plan_card_id, str(assignment_id),
-                     _ref_card(ref), _ref_seq(ref))).fetchone()
-            hit = _cdb.read_sync(work_id, _chk, None)
-        if hit is None:
-            return _bad("bad_evidence",
-                        f"证据引用不属于本任命的观察事件: {ref}")
+        def check(source):
+            return _instruction_evidence(source, work_id, plan_card_id, assignment_id,
+                                         turn_id, refs, allowed)
+
+        if not (check(conn) if conn is not None else card_db.read_sync(work_id, check, False)):
+            if any(not ref.startswith(f"event:{work_id}:") for ref in refs):
+                return _bad("bad_evidence", "证据引用不属于本 work，请使用当前项目中的事件。")
+            return _bad("bad_evidence", "证据引用不属于本任命可用的事件，请核对项目、观察范围和本轮查证记录。")
     return True, "", appt
 
 
@@ -1574,7 +1901,7 @@ async def coordination_intake(work_id: str, plan_card_id: str, *,
         _ensure_actions(conn)
         ok, code, gate = _gates(work_id, plan_card_id, str(assignment_id),
                                 int(rev), target_card, refs, conn=conn,
-                                item_id=item_id, items_allowed=items_allowed)
+                                item_id=item_id, items_allowed=items_allowed, turn_id=turn_id)
         if not ok:
             return {"ok": False, "code": code, "why": gate["why"]}
         if project:
@@ -2070,20 +2397,7 @@ def board_summary(work_id: str, plan_card_id: str) -> dict[str, Any]:
         out = []
         for r in rows:
             d = dict(r)
-            status = str(d.get("status") or "")
-            if status == "accepted":
-                label = "待投"
-            elif status == "failed":
-                label = "被拒"
-            elif status in ("committed", "projected"):
-                # [反例②] 三投影未完成（或 projection_verified 未落）⇒ 待补投影
-                done = (d.get("projected_session") and d.get("projected_origin")
-                        and d.get("projected_event")
-                        and d.get("projection_verified"))
-                label = ("已唤醒" if d.get("woke") else "已落信") if done \
-                    else "待补投影"
-            else:
-                label = status
+            label = coordination_store.instruction_delivery_status(d)
             if label in ("已落信", "已唤醒"):
                 ev = read_execution_evidence(work_id, plan_card_id,
                                              str(d.get("action_key") or ""))
@@ -2494,7 +2808,7 @@ def _wake_gate(conn, action: dict[str, Any]) -> tuple[bool, str]:
     ok, _, gate = _gates(
         work_id, plan_card, action["assignment_id"], action["rev"],
         action["target_card"], json.loads(action["evidence_refs"]), conn=conn,
-        item_id=action.get("item_id") or "")
+        item_id=action.get("item_id") or "", turn_id=action["turn_id"])
     if not ok:
         return False, gate["why"]
     if gate["function_id"] != action["actor"]:
@@ -2604,7 +2918,7 @@ async def coordination_deliver(work_id: str, plan_card_id: str, *,
         ok, code, gate = _gates(
             work_id, plan_card_id, row["assignment_id"], row["rev"], target,
             json.loads(row["evidence_refs"]), conn=conn,
-            item_id=row["item_id"] or "")
+            item_id=row["item_id"] or "", turn_id=row["turn_id"])
         if not ok:
             conn.execute("UPDATE coordination_actions SET status='failed', updated_at=? WHERE id=?",
                          (coordination_store._now(), row["id"]))
@@ -2788,7 +3102,8 @@ class _StaleCoordinationTurn(RuntimeError):
 
 
 def _make_send_guard(work_id: str, plan_card_id: str,
-                     assignment_id: str, snap_rev: int, *, control_seq: int | None = None):
+                     assignment_id: str, snap_rev: int, *, control_seq: int | None = None,
+                     objective: str | None = None):
     """[2026-11-21 · 用户令] 网关**发送边界守卫**：复用 call_main 的
     before_send 通道——网关在**取得并发额度后、适配器发送前**调用它
     （含同座重试/换座 attempt），核对任命标识、活跃状态和运行设置。
@@ -2806,6 +3121,8 @@ def _make_send_guard(work_id: str, plan_card_id: str,
                 f"发送守卫：任命已{p.get('state')}，停止出站")
         if control_seq is not None and p["control_seq"] != control_seq:
             raise _StaleCoordinationTurn("统筹的运行设置或授权已经变更，请在新回合继续。")
+        if objective is not None and str(p["plan"].get("objective") or "") != objective:
+            raise _StaleCoordinationTurn("项目总目标已经变更，请按新目标继续。")
         if control_seq is None and int(p.get("rev") or 0) != int(snap_rev):
             raise _StaleCoordinationTurn(
                 f"发送守卫：读入版本 rev.{snap_rev} 已过期"
@@ -2897,13 +3214,23 @@ def _user_chat_blocks(blocks: list[dict], assignment_id: str) -> list[dict]:
             and scope.get("assignment_id") == assignment_id]
 
 
-async def _project_chat_context(work_id: str, current_pair: str = "") -> tuple[str, list[dict[str, Any]]]:
+async def _project_chat_context(work_id: str, current_pair: str = "", *, allowed: Optional[set[str]] = None,
+                                assignment_id: str = "") -> tuple[str, list[dict[str, Any]]]:
     """主会话独享长期记忆。临时会话只从同一入口读取它的可见历史。"""
     from . import context_regions
     from ..storage import memory_store, session_facade
 
     sid = coordination_store.PROJECT_CHAT_SESSION
     snap = await asyncio.to_thread(memory_store.read_snapshot, work_id, sid)
+    if allowed is not None:
+        # 缓存板和已凝练的项目记忆都不带逐块来源。窄授权只从带原始标注的块续读。
+        blocks = await session_facade.read(work_id, sid, from_seq=snap.get("mark", 0))
+        visible = [block for block in blocks
+                   if (not current_pair or block.get("pair_id") != current_pair)
+                   and (scope := block.get("coordination_scope") or {}).get("assignment_id") == assignment_id
+                   and isinstance((sources := scope.get("card_ids")), list)
+                   and set(sources).issubset(allowed)]
+        return "", context_regions.project_history_messages(visible, snap.get("mark", 0))
     blocks = snap.get("board_rows")
     if blocks is None:
         blocks = snap.get("raw_history")
@@ -3112,7 +3439,7 @@ async def _submit_coordination_instruction(work_id: str, plan_card_id: str, appt
     return {**result, "stage": "delivery", "action_key": action_key}
 
 
-def _chat_instruction_result(args: dict, result: dict) -> str:
+def _chat_instruction_result(args: dict, result: dict, *, include_instruction: bool = True) -> str:
     target = str(args.get("target_card") or "").strip()
     if result.get("ok"):
         wake = "等待责任卡接纳。"
@@ -3120,13 +3447,65 @@ def _chat_instruction_result(args: dict, result: dict) -> str:
             wake = "责任卡已接纳本次唤醒。"
         elif result.get("wake_denied"):
             wake = "本次唤醒被拒，指令已保留在责任卡对话中。"
-        return (f"已向 {target} 发出指令。{wake}\n\n"
-                f"{str(args.get('instruction') or '').strip()}\n\n"
-                f"回执 `{result['receipt_id']}`，消息号 `{result['msg_id']}`。")
+        instruction = str(args.get("instruction") or "").strip() if include_instruction else ""
+        receipt = f"回执 `{result['receipt_id']}`，消息号 `{result['msg_id']}`。"
+        return "\n\n".join(filter(None, (f"已向 {target} 发出指令。{wake}", instruction, receipt)))
     code = result.get("code")
     if code in ("owner_unreachable", "projection_failed", "delivery_unconfirmed"):
         return f"给 {target} 的指令已受理，仍在等待补投或确认收件。请在运行设置查看进度。"
     return f"未能向 {target or '责任卡'} 发出指令。{result.get('why') or '请查看行动记录。'}"
+
+
+_CHAT_RECEIPT_ID = re.compile(r"(?<![A-Za-z0-9_])rcp_[0-9a-fA-F]{12}(?![A-Za-z0-9_])")
+
+
+def _confirmed_chat_receipts(work_id: str, assignment_id: str, allowed: set[str],
+                             receipt_ids: set[str], *, turn_id: str = "") -> dict[str, dict]:
+    """只认当前授权内已核实投递的正式指令，模型正文和会话历史都不是回执原件。"""
+    if not receipt_ids and not turn_id:
+        return {}
+
+    def _read(conn):
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='coordination_actions'"
+        ).fetchone():
+            return {}
+        query = "SELECT * FROM coordination_actions WHERE work_id=? AND plan_card_id=? AND assignment_id=?"
+        key = (work_id, coordination_store.PROJECT_AGENT_ID, assignment_id)
+        if turn_id:
+            rows = conn.execute(query + " AND turn_id=? ORDER BY id", (*key, turn_id))
+        else:
+            rows = conn.execute(query + " AND receipt_id IN (SELECT value FROM json_each(?))",
+                                (*key, json.dumps(sorted(receipt_ids))))
+        confirmed = {}
+        for row in rows:
+            action = dict(row)
+            if (action["target_card"] in allowed
+                    and coordination_store.instruction_delivery_status(action) in ("已落信", "已唤醒")):
+                confirmed[action["receipt_id"]] = action
+        return confirmed
+
+    return card_db.read_sync(work_id, _read, {})
+
+
+def _checked_instruction_result(work_id: str, assignment_id: str, allowed: set[str],
+                                turn_id: str, target: str, result: dict) -> dict:
+    if not result.get("ok"):
+        return result
+    receipt_id = str(result.get("receipt_id") or "")
+    receipt = _confirmed_chat_receipts(work_id, assignment_id, allowed, {receipt_id}).get(receipt_id)
+    if (not receipt or receipt["turn_id"] != turn_id or receipt["msg_id"] != result.get("msg_id")
+            or receipt["action_key"] != result.get("action_key") or receipt["target_card"] != target):
+        return {**result, "ok": False, "code": "delivery_unconfirmed"}
+    return {**result, "woke": bool(receipt["woke"])}
+
+
+def _checked_receipt_prose(work_id: str, assignment_id: str, allowed: set[str], answer: str) -> str:
+    claimed = set(_CHAT_RECEIPT_ID.findall(answer))
+    confirmed = _confirmed_chat_receipts(work_id, assignment_id, allowed, claimed)
+    if claimed - confirmed.keys():
+        return "这段模型答复引用了无法核实的发令回执，正文已略去。"
+    return answer
 
 
 async def _project_chat_reply(work_id: str, appt: dict[str, Any], allowed: set[str],
@@ -3140,60 +3519,93 @@ async def _project_chat_reply(work_id: str, appt: dict[str, Any], allowed: set[s
     rev = appt["rev"]
     sid = coordination_store.PROJECT_CHAT_SESSION
     memory, prior = await _project_chat_context(work_id, run_id)
-    slot = tool_fold.ToolTurnSlot(prior)
+    slot = tool_fold.ToolTurnSlot(prior, stable_prefix=True)
     system = _with_project_memory(_turn_system(work_id, appt, (
         "你正与用户在统筹官主对话中交流。用自然语言回复，主动查证，区分原件和待核信息。"
         "用户明确要求介入或交办时，调用 coord_submit_instruction 给责任卡发正式指令，"
         "由责任卡使用自己的上下文安排工作。指定卡片时尊重用户指定，每次交办写清验收结果。"
         "通过 coord_plan_board 读取、调整计划。没有对应事项时先登记事项，再用保存回执给的事项 ID 交办。"
         "用户要求修改统筹总目标时，直接调用 coord_plan_board，传 op=apply 和 objective。"
+        "用户要求修改全局推进方案时，传 op=apply 和 approach，沿用该方案供定时巡检。"
         "查回自己以前做过的查证或操作时，调用 coord_read_dialogue，card_id 填 coordination。"
-        "对讨论或查证请求只回答，发令是否成功以系统回执为准。\n"
+        "对讨论或查证请求只回答。本轮正式发令结果由宿主附上，正文聚焦判断和依据。"
+        "解释历史发令时只引用查到的正式回执，并注明是历史记录。\n"
         + _INSPECTION_POLICY_GUIDE)), memory)
     tools = [*_INSPECTION_TOOLS[:-1], _PLAN_BOARD_TOOL, _CHAT_ISSUE_TOOL,
              _inspection_policy_tool(), *_project_memory_tools()]
     read_actions = {tool["name"] for tool in _INSPECTION_TOOLS[:-1]}
     cards = _observe_cards(work_id, appt["observe_scope"])
+    card_index = {"role": "user", "content": "当前项目卡片清单\n"
+                  + json.dumps(cards, ensure_ascii=False)}
+    plan_position = None
+    plan_messages: list[dict[str, str]] = []
+    plan_messages_rev = None
     scope = {"assignment_id": assignment_id, "card_ids": sorted(allowed)}
     guard = _make_send_guard(work_id, plan_card_id, assignment_id, rev, control_seq=appt["control_seq"])
+    submissions: dict[str, tuple[dict, dict]] = {}
+
+    def _check_prose(answer: str) -> str:
+        return _checked_receipt_prose(work_id, assignment_id, allowed, answer)
+
+    def _finish(answer: str) -> str:
+        if not answer and not submissions:
+            return ""
+        reports = [_chat_instruction_result(args, result, include_instruction=False)
+                   for args, result in submissions.values()]
+        report = "**本轮正式发令（系统记录）**\n\n" + (
+            "\n\n".join(reports) if reports else "本轮未发出指令。")
+        return "\n\n".join(filter(None, (report, answer)))
+
     for step in count():
         round_no = step + 1
         if control.pending_stop(work_id, sid):
-            return "", appt["models"]["strong"], step, round_no
+            return _finish(""), appt["models"]["strong"], step, round_no
         await guard()
         appt = _current_assignment(work_id, plan_card_id)
         rev = appt["rev"]
-        current_plan = _project_plan_context(plan_for_model(appt, allowed))
+        if plan_messages_rev != rev:
+            current_plan = _project_plan_context(plan_for_model(appt, allowed))
+            plan_messages = [{"role": "user", "content": "当前计划与巡检设置\n"
+                              + json.dumps(current_plan, ensure_ascii=False)},
+                             *_board_tail(appt, allowed)]
+            plan_messages_rev = rev
+            if plan_position is not None:
+                prior[plan_position:plan_position + len(plan_messages)] = plan_messages
         event_stream.emit(work_id, sid, "round_start", {"round": round_no}, journal_only=True)
         try:
             result, model = await model_service.call_main(
                 system, user, prior_messages=(await slot.wire_messages()) or None, tools=tools,
                 model_name=appt["models"]["strong"], caller="coordination_chat",
-                work_id=work_id, card_id=plan_card_id, before_send=guard,
-                turn_tail=[{"role": "user", "content": "当前项目卡片清单\n"
-                            + json.dumps(cards, ensure_ascii=False)},
-                           {"role": "user", "content": "当前计划与巡检设置\n"
-                            + json.dumps(current_plan, ensure_ascii=False)}, *_board_tail(appt, allowed)])
+                work_id=work_id, card_id=plan_card_id, before_send=guard, stream_content=False,
+                session_id=sid,
+                ledger_task={"session_id": sid, "pair_id": run_id, "logical_hop": round_no},
+                turn_tail=[card_index, *plan_messages] if step == 0 else None)
         except _StaleCoordinationTurn:
             raise
         except Exception as exc:
             logger.warning("[coordination] 强模型调用失败 work=%s: %s", work_id, exc)
             raise coordination_store.CoordinationError("model_unavailable", "强模型调用未完成") from exc
-        answer = str(result.get("content") or "").strip()
+        answer = _check_prose(str(result.get("content") or "").strip())
         if control.pending_stop(work_id, sid):
-            return answer, model, round_no, round_no
+            return _finish(answer), model, round_no, round_no
         await guard()
         calls = _norm_tool_calls(result.get("tool_calls"))
         if not calls:
-            return answer, model, round_no, round_no
+            return _finish(answer), model, round_no, round_no
         if answer:
             progress = await session_facade.append(work_id, sid, {
                 "actor": "assistant", "content": answer, "pair_id": run_id, "model": model,
                 "behavior": "过程", "coordination_scope": {**scope, "kind": "chat_progress", "round": round_no},
             }, emit_event=False)
             _emit_project_chat_block(work_id, progress)
-        if user:
-            slot.append_plain({"role": "user", "content": user})
+        if step == 0:
+            if user:
+                slot.append_plain({"role": "user", "content": user})
+            # Freeze the initial facts in the position already seen by the model.
+            slot.append_plain(card_index)
+            plan_position = len(prior)
+            for message in plan_messages:
+                slot.append_plain(message)
         message = assistant_tool_message(
             answer, calls, run_tag=run_id[:12], round_no=step,
             responses_replay=result.get(RESPONSES_REPLAY_KEY))
@@ -3203,7 +3615,7 @@ async def _project_chat_reply(work_id: str, appt: dict[str, Any], allowed: set[s
         user = ""
         for call, native in zip(calls, message["tool_calls"]):
             if control.pending_stop(work_id, sid):
-                return "", model, round_no, round_no
+                return _finish(""), model, round_no, round_no
             await guard()
             name, args = call["name"], call["arguments"]
             event_stream.emit(work_id, sid, "tool_call", {
@@ -3226,7 +3638,8 @@ async def _project_chat_reply(work_id: str, appt: dict[str, Any], allowed: set[s
                     saved = await coordination_store.board_apply(
                         work_id, plan_card_id, assignment_id=assignment_id, expected_rev=rev,
                         changes=args.get("changes"), reason=str(args.get("reason") or ""),
-                        by=f"strong:{model}", source_cards=allowed, objective=args.get("objective"))
+                        by=f"strong:{model}", source_cards=allowed, objective=args.get("objective"),
+                        approach=args.get("approach"))
                 except coordination_store.CoordinationError as exc:
                     ok = False
                     response = "计划板未保存。\n" + exc.message
@@ -3238,6 +3651,11 @@ async def _project_chat_reply(work_id: str, appt: dict[str, Any], allowed: set[s
                 submitted = await _submit_coordination_instruction(
                     work_id, plan_card_id, appt, allowed, args, assignment_id=assignment_id,
                     rev=rev, turn_id=run_id, action_seq=step)
+                submitted = _checked_instruction_result(
+                    work_id, assignment_id, allowed, run_id, args.get("target_card"), submitted)
+                key = submitted.get("action_key") or native["id"]
+                if submitted.get("ok") or key not in submissions or not submissions[key][1].get("ok"):
+                    submissions[key] = (args, submitted)
                 ok = bool(submitted.get("ok"))
                 response = _chat_instruction_result(args, submitted)
             elif name == "design_policy":
@@ -3444,9 +3862,20 @@ def authorized_wake_reason(work_id: str, appt: dict[str, Any],
     allowed = _allowed_card_ids(work_id, appt.get("observe_scope") or {})
     refs = pending.get("evidence_refs") or []
     sources = pending.get("source_cards")
-    if not refs or not isinstance(sources, list) or not sources:
+    if not isinstance(sources, list) or not sources:
         return None
     if any(cid not in allowed for cid in sources):
+        return None
+    if pending.get("kind") == "scheduled_coordination":
+        from ..infra import coordination_policy
+
+        bindings = pending.get("policy_bindings")
+        if not bindings or not coordination_policy.bindings_current(work_id, appt["assignment_id"], bindings):
+            return None
+        # A clock slot authorizes this turn. It supplies no evidence of work on a card.
+        return {key: pending[key] for key in (
+            "run_id", "reason", "source_cards", "scheduled_at", "clock_ref", "control_seq", "policy_bindings")}
+    if not refs:
         return None
     return {key: pending[key] for key in (
         "item_id", "reason", "question", "evidence_refs", "run_id", "event_refs", "policy_rev",
@@ -3499,12 +3928,16 @@ async def run_strong_first_turn(work_id: str, plan_card_id: str, *,
     aid = str(appt.get("assignment_id") or "")
     if not aid or appt.get("state") != "active" or (assignment_id and assignment_id != aid):
         return {"status": "skipped"}
-    inherited = str((reason or {}).get("run_id") or "") if trigger == "weak_wake" else ""
-    if trigger == "weak_wake" and not inherited:
+    queued = trigger in ("weak_wake", "scheduled_coordination")
+    inherited = str((reason or {}).get("run_id") or "") if queued else ""
+    if queued and not inherited:
         return {"status": "skipped"}
     if inherited:
         run = coordination_store.get_run(work_id, inherited)
         if not run or run["assignment_id"] != aid or run["phase"] not in ("waiting", "working"):
+            return {"status": "skipped"}
+        if trigger == "scheduled_coordination" and (
+                run["trigger"] != trigger or not (reason or {}).get("policy_bindings")):
             return {"status": "skipped"}
     run_id = inherited or f"run_{uuid.uuid4().hex}"
     from ..storage import session_facade
@@ -3518,7 +3951,7 @@ async def run_strong_first_turn(work_id: str, plan_card_id: str, *,
         result = await _run_strong_turn(
             work_id, plan_card_id, assignment_id=aid, trigger=trigger, reason=reason,
             run_id=run_id, operations=operations)
-        return await _close_strong_run(work_id, appt, run_id, result, operations)
+        return await _close_strong_run(work_id, appt, run_id, result, operations, trigger=trigger)
     finally:
         try:
             await coordination_store.set_run_phase(
@@ -3528,11 +3961,21 @@ async def run_strong_first_turn(work_id: str, plan_card_id: str, *,
 
 
 async def _close_strong_run(work_id: str, appt: dict, run_id: str, result: dict,
-                            operations: list[str]) -> dict:
+                            operations: list[str], *, trigger: str) -> dict:
     from ..storage import session_facade
 
     aid = appt["assignment_id"]
     allowed = _allowed_card_ids(work_id, appt.get("observe_scope") or {})
+    if trigger == "scheduled_coordination":
+        confirmed = await asyncio.to_thread(
+            _confirmed_chat_receipts, work_id, aid, allowed, set(), turn_id=run_id)
+        receipts = {receipt["receipt_id"]: receipt for receipt in result.get("instructions", [])}
+        receipt_fields = ("receipt_id", "target_card", "msg_id", "action_key")
+        result = {**result, "instructions": [
+            {**receipts.get(row["receipt_id"], {}),
+             **{field: row[field] for field in receipt_fields}, "woke": bool(row["woke"])}
+            for row in confirmed.values()
+        ]}
     instruction = result.get("instruction") or result.get("combined") or {}
     if "rev" in result or "saved_rev" in instruction:
         operations.append(f"已保存统筹计划 rev.{result.get('rev', instruction.get('saved_rev'))}。")
@@ -3541,16 +3984,23 @@ async def _close_strong_run(work_id: str, appt: dict, run_id: str, result: dict,
             description = _delivered_instruction_note(receipt)
             if description not in operations:
                 operations.append(description)
-    decision = str(result.get("note") or "").strip()[:1000]
-    if result.get("status") != "parsed" and not operations:
+    decision = str(result.get("note") or "").strip()
+    publish = bool(result.get("status") == "parsed" or operations
+                   or (trigger == "scheduled_coordination" and result.get("status") in ("unparsed", "error")))
+    if result.get("status") != "parsed":
         detail = result.get("detail") or {}
-        await _record_run(work_id, run_id, "strong_conclusion",
-                          "本次核查未完成：" + str(detail.get("error") or detail.get("why") or ""),
-                          cards=set(), model=result.get("model_used") or "")
-    if result.get("status") == "parsed" or operations:
-        if not operations and not instruction:
+        decision = "本次核查未完成：" + str(detail.get("error") or detail.get("why") or "")
+        if not publish:
+            await _record_run(work_id, run_id, "strong_conclusion", decision,
+                              cards=allowed, model=result.get("model_used") or "")
+    if publish:
+        if trigger == "scheduled_coordination":
+            decision = _checked_receipt_prose(work_id, aid, allowed, decision)
+            if not result.get("instructions"):
+                operations.append("本轮正式发令（系统记录）：没有确认送达的指令。")
+        elif not operations and not instruction:
             operations.append("本次核查未对其他卡发指令。")
-        summary = "\n".join(filter(None, [decision, *operations]))
+        summary = "\n".join(filter(None, [decision[:1000], *operations]))
         if summary:
             try:
                 await _record_run(work_id, run_id, "strong_conclusion", summary,
@@ -3606,9 +4056,10 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
             kind="strong_turn", status="skipped", detail={
                 "trigger": trigger, "why": f"任命状态 {appt.get('state')}，不启动"})
         return {"status": "skipped", "detail": {"why": f"任命 {appt.get('state')}"}}
-    if run_id and trigger == "weak_wake" and not _current_turn_binding(appt, reason or {}):
+    scheduled_or_handoff = run_id and trigger in ("weak_wake", "scheduled_coordination")
+    if scheduled_or_handoff and not _current_turn_binding(appt, reason or {}):
         return {"status": "skipped", "detail": {"why": "巡检提请后统筹运行设置或授权已变更。"}}
-    policy_bindings = dict((reason or {}).get("policy_bindings", {})) if run_id and trigger == "weak_wake" else {}
+    policy_bindings = dict((reason or {}).get("policy_bindings", {})) if scheduled_or_handoff else {}
     inspection_batch = str((reason or {}).get("batch_id") or "") if run_id and trigger == "weak_wake" else ""
     count_seen = 0
     known_events: set[str] = set()
@@ -3620,19 +4071,41 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
 
     cards = _observe_cards(work_id, appt.get("observe_scope") or {})
     allowed_now = {c["card_id"] for c in cards}
-    pack = strong_first_input_pack(work_id, plan_card_id, appt)
+    focus = set((reason or {}).get("source_cards", [])) if trigger == "scheduled_coordination" else None
+    pack = strong_first_input_pack(work_id, plan_card_id, appt, focus_cards=focus)
     snap_rev = int(appt.get("rev", 0))
     control_seq = appt["control_seq"] if run_id else None
     aid = str(appt["assignment_id"])
     sid = f"{plan_card_id}@{run_id}" if run_id else _session_key(plan_card_id)
     turn_id = run_id or f"turn_{uuid.uuid4().hex[:12]}"
     is_review = trigger == "review_due"
-    actions = _PROJECT_ACTIONS + (_PROJECT_MEMORY_ACTIONS if run_id else _LEGACY_ACTIONS)
+    scheduled_management = bool(run_id and trigger == "scheduled_coordination")
+    require_first_read = False
+    if scheduled_management:
+        from . import model_config
+
+        route = (model_config.load().get("models") or {}).get(strong_route, {})
+        require_first_read = route.get("required_tool_choice") is True
+    clock_policy = next(iter(policy_bindings), "") if scheduled_management and len(policy_bindings) == 1 else ""
+    since = None
+    if clock_policy and (reason or {}).get("scheduled_at"):
+        from ..infra import coordination_policy, policy_set
+
+        policy = policy_set.dispatcher().policy(clock_policy)
+        if policy:
+            slot_at = datetime.fromisoformat(reason["scheduled_at"])
+            interval = coordination_policy.interval_seconds(policy.then.get("every"))
+            since = slot_at - timedelta(seconds=interval)
+    full_history = bool(run_id and coordination_store.project_observes_all(appt))
+    memory_actions = _PROJECT_MEMORY_ACTIONS if full_history else ()
+    actions = _PROJECT_ACTIONS + (memory_actions if run_id else _LEGACY_ACTIONS)
     tools = ([*_INSPECTION_TOOLS[:-1], _BOARD_READ_TOOL if is_review else _PLAN_BOARD_TOOL,
-              *_project_memory_tools()]
+              *(_project_memory_tools() if full_history else [])]
              if run_id else None)
     if tools is not None and not is_review:
-        tools.extend((_ISSUE_TOOL, _COMBINED_TOOL, _inspection_policy_tool()))
+        issue_tools = ((_SCHEDULED_ISSUE_TOOL, _SCHEDULED_COMBINED_TOOL) if scheduled_management
+                       else (_ISSUE_TOOL, _COMBINED_TOOL))
+        tools.extend((*issue_tools, _inspection_policy_tool()))
     if run_id and not is_review:
         pack["system"] += (
             "\n核查以解决本轮问题为准。查证、改板或发令后，依据回执决定下一步。"
@@ -3671,8 +4144,19 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
     # 不回流），上下文不再从空历史组装。
     history: list[dict[str, Any]] = []
     if run_id:
-        memory, history = await _project_chat_context(work_id)
+        memory, history = await _project_chat_context(work_id, allowed=None if full_history else allowed_now,
+                                                      assignment_id=aid)
         pack["system"] = _with_project_memory(pack["system"], memory)
+        if scheduled_management and full_history:
+            # The latest turns supply recent rulings. Older dialogue and memory can
+            # be retrieved through the existing read tools when a check needs them.
+            user_turns = [index for index, message in enumerate(history) if message["role"] == "user"]
+            if len(user_turns) > 2:
+                history = history[user_turns[-2]:]
+            pack["system"] += (
+                "\n定时巡检随附统筹主对话最近两轮和已凝练的记忆。"
+                "需要核对更早的主对话时，调用 coord_read_dialogue，card_id 填 coordination；"
+                "用 read_memory 查记忆索引，再用 memory_expand 找原文。")
     else:
         await _ensure_session_registered(work_id, plan_card_id, sid,
                                          str(appt.get("function_id") or ""))
@@ -3681,14 +4165,14 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
             pack["user"] = (f"== 上一轮统筹会话记录（从专属会话读回）==\n"
                             f"{coord_history}\n\n" + pack["user"])
         history.append({"role": "user", "content": pack["user"]})
-    slot = tool_fold.ToolTurnSlot(history)
+    slot = tool_fold.ToolTurnSlot(history, stable_prefix=scheduled_management)
     if run_id and trigger == "weak_wake" and (reason or {}).get("run_id") == run_id:
         await _restore_inspection_history(work_id, run_id, allowed_now, slot)
         pack["user"] += "\n沿用同一子会话中已查到的工具结果与提请接管的待决问题。"
 
-    # [2026-11-23 · 计划板] 当轮板快照：每跳出站 turn_tail 带**一份**
-    # （改板成功后按保存回执 rev 换新——见 coord_plan_board 分支）。
+    # 每次出站保留一份计划板。定时巡检的查现场阶段将它放在同一消息位。
     tail = _board_tail(appt, allowed_now)
+    board_position = None
 
     hops: list[dict[str, Any]] = []       # 每跳审计：action/参数/结果摘要
     instructions: dict[str, dict[str, Any]] = {}
@@ -3696,12 +4180,29 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
     board_requirement_reads: dict[str, dict] = {}
     review = None
     current_user = pack["user"]
+    needs_approach = scheduled_management and full_history and not _board_approach(appt)
+    inspection_objective = str(appt["plan"].get("objective") or "") if scheduled_management else None
+    fieldwork_started = False
+    closure_reminded = False
+    intervention_recovery_used = False
+    retry_intervention = False
+    intervention_pending = False
+    delivery_pending = False
+    checked_activity: set[str] = set()
+    item_reads: dict[str, dict] = {}
+    item_checks: dict[str, dict] = {}
+    unchecked_items: list[str] = []
+    observed_events: set[str] = set()
     submitted: Optional[dict[str, Any]] = None
     submit_note = ""
     status = "unparsed"
     err_text = "本轮未提交计划" if not run_id else "本轮未形成有效的核查结论"
     model_used = strong_route
     usage_acc: dict[str, Any] = {}
+
+    def _items_for_check() -> dict[str, dict]:
+        return {item["item_id"]: item for item in coordination_board.visible_items(appt, allowed_now)
+                if item.get("owner_card") in (focus or set()) and item["status"] in ("doing", "blocked")}
 
     def _native_policy_is_current() -> bool:
         if not policy_bindings:
@@ -3711,7 +4212,8 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
         return coordination_policy.bindings_current(work_id, aid, policy_bindings)
 
     async def _before_send() -> None:
-        await _make_send_guard(work_id, plan_card_id, aid, snap_rev, control_seq=control_seq)()
+        await _make_send_guard(work_id, plan_card_id, aid, snap_rev,
+                               control_seq=control_seq, objective=inspection_objective)()
         if not _native_policy_is_current():
             raise _StaleCoordinationTurn("提请接手的 Harness 策略已经变更。")
 
@@ -3740,6 +4242,8 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
                                "hop": hop, "phase": phase}}
         if control_seq is not None and now_appt["control_seq"] != control_seq:
             return {"status": "skipped", "detail": {"why": "统筹的运行设置或授权已经变更。"}}
+        if scheduled_management and str(now_appt["plan"].get("objective") or "") != inspection_objective:
+            return {"status": "skipped", "detail": {"why": "项目总目标已经变更，请按新目标继续。"}}
         if control_seq is None and int(now_appt.get("rev") or 0) != snap_rev:
             await coordination_store.add_observation(
                 work_id, plan_card_id, assignment_id=aid,
@@ -3771,35 +4275,61 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
                        f"【{tag}｜hop{len(hops)}｜rev.{snap_rev}】{text}",
                        tag, cards if cards is not None else allowed_now)
 
-    async def _save_tool_result(native: dict, text: str, cards: set[str], *, ok: bool) -> dict:
+    async def _save_tool_result(native: dict, text: str, cards: set[str], *, ok: bool,
+                                event_refs: tuple[str, ...] = ()) -> dict:
         await _record_run(work_id, run_id, "strong_tool_call", "", cards=cards,
                           model=model_used, tool_call=native)
         await _record_run(work_id, run_id, "strong_tool_result", text, cards=cards,
-                          tool_call_id=native["id"], status="executed" if ok else "failed")
+                          tool_call_id=native["id"], status="executed" if ok else "failed",
+                          assignment_id=aid, event_refs=event_refs)
         return {"role": "tool", "tool_call_id": native["id"], "content": text}
 
-    def _prose_feedback(text: str) -> None:
+    def _prose_feedback(text: str, *, keep_answer: bool = True) -> None:
         nonlocal current_user
         if current_user:
             history.append({"role": "user", "content": current_user})
-        history.append({"role": "assistant", "content": content})
+        if keep_answer:
+            history.append({"role": "assistant", "content": content})
         current_user = text
 
     def _record_delivery(delivered: dict, target: str) -> None:
         if delivered.get("receipt_id") and delivered["action_key"] not in instructions:
             receipt = {**delivered, "target_card": target}
             instructions[delivered["action_key"]] = receipt
-            if operations is not None:
+            if operations is not None and not scheduled_management:
                 operations.append(_delivered_instruction_note(receipt))
 
+    async def _prepare_scheduled(args: dict) -> tuple[dict, str]:
+        prepared, error = _scheduled_dispatch(args, reads, observed_events)
+        if error or args.get("dispatch") != "execute":
+            return prepared, error
+        # 长巡检的前几跳所见可能已经过时。提交前用同一授权读口确认收件卡仍有这些工具。
+        facts = await _exec_coord_read(work_id, "coord_read_card",
+                                      {"card_id": args["target_card"], "block": "execution"}, allowed_now,
+                                      project=True, run_id=run_id)
+        live = json.loads(facts).get("execution", {}).get("available_tools") if facts.startswith("{") else None
+        if not isinstance(live, list) or not set(args["required_tools"]).issubset(live):
+            return args, "派工前复查发现工具已经变化或执行通道尚待核实。请改由结果负责人协调承接。"
+        return prepared, ""
+
     async def _direct_project(args: dict, hop: int) -> tuple[str, set[str], bool]:
+        nonlocal delivery_pending
         target = str(args.get("target_card") or "")
+        if scheduled_management:
+            args, error = await _prepare_scheduled(args)
+            if error:
+                return error, {target} & allowed_now, False
         delivered = await _submit_coordination_instruction(
             work_id, plan_card_id, appt, allowed_now, args, assignment_id=aid,
             rev=snap_rev, turn_id=turn_id, action_seq=hop)
+        if scheduled_management:
+            delivered = _checked_instruction_result(work_id, aid, allowed_now, turn_id, target, delivered)
+            delivery_pending |= delivered.get("code") in (
+                "owner_unreachable", "projection_failed", "delivery_unconfirmed")
         hops.append({"hop": hop, "action": "coord_submit_instruction", "code": delivered.get("code"),
                      "receipt_id": delivered.get("receipt_id")})
-        _record_delivery(delivered, target)
+        if delivered.get("ok"):
+            _record_delivery(delivered, target)
         return _chat_instruction_result(args, delivered), {target} & allowed_now, bool(delivered.get("ok"))
 
     def _update_project_plan(saved_rev: int) -> None:
@@ -3814,6 +4344,10 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
         op = args.get("op", "read")
         if op == "read":
             board = _read_plan_board(work_id, plan_card_id, appt, args, allowed_now)
+            if scheduled_management and board.get("item"):
+                item_reads[board["item"]["item_id"]] = board
+            checked_activity.update(row["target_card"] for row in board.get("recent_instructions", [])
+                                    if row.get("target_card") in allowed_now and row.get("latest_verified_reply"))
             return json.dumps(board, ensure_ascii=False), "error" not in board
         if op != "apply" or is_review:
             return "计划板操作不可用。请按工具参数选择读取或编辑。", False
@@ -3822,7 +4356,7 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
                 work_id, plan_card_id, assignment_id=aid, expected_rev=snap_rev,
                 changes=args.get("changes"), reason=str(args.get("reason") or ""),
                 by=f"model:{model_used}", source_cards=allowed_now, requirement_reads=board_requirement_reads,
-                objective=args.get("objective"))
+                objective=args.get("objective"), approach=args.get("approach"))
         except coordination_store.CoordinationError as exc:
             return f"计划板保存被拒（{exc.code}）：{exc.message}\n" + json.dumps(exc.extra, ensure_ascii=False), False
         if operations is not None and saved["rev"] != snap_rev:
@@ -3830,6 +4364,8 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
                 operations.append(f"已更新统筹总目标（rev.{saved['rev']}）：{saved['objective']}")
             if saved["changed"]:
                 operations.append(f"已更新计划板 rev.{saved['rev']}，涉及 {len(saved['changed'])} 项。")
+            if "approach" in saved:
+                operations.append(f"已更新推进方案（rev.{saved['rev']}）。")
         _update_project_plan(saved["rev"])
         return json.dumps(saved, ensure_ascii=False), True
 
@@ -3843,21 +4379,41 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
         return json.dumps(effect, ensure_ascii=False), True
 
     async def _project_combined(args: dict, hop: int) -> tuple[str, bool]:
+        instruction = args.get("instruction")
+        if scheduled_management:
+            instruction, error = await _prepare_scheduled(instruction if isinstance(instruction, dict) else {})
+            if error:
+                return error, False
         result = await _combined_submit(
             work_id, plan_card_id, assignment_id=aid, rev=snap_rev, turn_id=turn_id,
-            hop=hop, plan_raw=args.get("plan"), instr_raw=args.get("instruction"),
+            hop=hop, plan_raw=args.get("plan"), instr_raw=instruction,
             note=str(args.get("note") or ""), model_used=model_used, usage=usage_acc, allowed_now=allowed_now)
         if result.get("saved_rev") is not None:
             if operations is not None:
                 operations.append(f"已保存统筹计划 rev.{result['saved_rev']}。")
             _update_project_plan(result["saved_rev"])
         if result.get("receipt_id"):
+            if scheduled_management:
+                verified = _checked_instruction_result(
+                    work_id, aid, allowed_now, turn_id, result["target_card"], {**result, "ok": True})
+                if not verified["ok"]:
+                    return "计划已保存，指令尚未确认送达。", False
+                result["woke"] = verified["woke"]
             _record_delivery(result, result["target_card"])
         return json.dumps(result, ensure_ascii=False), result["status"] == "parsed" and not result.get("detail")
 
     async def _read_with_ref(action: str, args: dict, allowed: set[str]) -> tuple[str, str, set[str]]:
-        out_text = await _exec_coord_read(work_id, action, args, allowed, project=bool(run_id), run_id=run_id or "")
         cid = str(args.get("card_id") or "").strip()
+        if scheduled_management and full_history and cid and cid != "draft":
+            if cid not in allowed and card_store.card_exists(work_id, cid):
+                allowed.add(cid)
+            if cid in allowed and action == "coord_read_card" and args.get("block") == "execution":
+                def children(conn):
+                    return [row[0] for row in conn.execute(
+                        "SELECT c.card_id FROM card_parent p JOIN cards c ON c.card_id=p.card_id"
+                        " WHERE p.parent_id=? AND c.card_id!='draft'", (cid,))]
+                allowed.update(card_db.read_sync(work_id, children, []))
+        out_text = await _exec_coord_read(work_id, action, args, allowed, project=bool(run_id), run_id=run_id or "")
         if cid not in allowed:
             return out_text, "", set()
         ref = f"read:{len(reads) + 1}"
@@ -3866,11 +4422,75 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
                       "status": "ok" if data else "failed", "version": data.get("requirements_version", {}),
                       "event_seqs": [event["seq"] for event in data.get("events", [])],
                       "detail": out_text[:400] if not data else ""}
+        sources = {cid}
+        if action == "coord_read_card" and args.get("block") == "execution":
+            execution = data.get("execution") or {}
+            names = execution.get("available_tools")
+            if isinstance(names, list):
+                reads[ref]["available_tools"] = [name for name in names if isinstance(name, str)]
+            sources.update(worker["card_id"] for worker in (execution.get("existing_executors") or [])
+                           if worker.get("card_id") in allowed)
+            if execution.get("inherited_config_from") in allowed:
+                sources.add(execution["inherited_config_from"])
+        if data and (action == "coord_read_events" and "events" in data
+                     or action == "coord_read_dialogue" and "messages" in data):
+            checked_activity.add(cid)
+            activity = data.get("events") or data.get("messages") or []
+            if scheduled_management and activity:
+                reads[ref]["activity"] = (cid, action, activity[-1].get("seq"))
+                if action == "coord_read_events":
+                    reads[ref]["progress"] = _inspection_progress(activity, since)
+        if scheduled_management and action == "coord_read_events" and data.get("events"):
+            from ..infra.coordination_policy import CLOCK_EVENT
+            event_refs = []
+            for event in data["events"]:
+                if type(event.get("seq")) is int and event.get("type") != CLOCK_EVENT:
+                    event_ref = f"event:{work_id}:{cid}:{event['seq']}"
+                    event["ref"] = event_ref
+                    observed_events.add(event_ref)
+                    event_refs.append(event_ref)
+            reads[ref]["event_refs"] = event_refs
+            out_text = json.dumps(data, ensure_ascii=False)
         if action == "coord_read_card" and (data.get("requirements_version") or {}).get("sha256"):
             board_requirement_reads[ref] = reads[ref]
             if not run_id:
                 board_requirement_reads[ref] = {**reads[ref], "requirements": data["requirements"]}
-        return out_text, ref, {cid}
+        return out_text, ref, sources
+
+    def _fieldwork_material() -> str:
+        previous_check = coordination_store.previous_inspection_check(
+            work_id, plan_card_id, assignment_id=aid, policy_id=clock_policy,
+            control_seq=control_seq, observes_all=coordination_store.project_observes_all(appt))
+        material = ""
+        if previous_check:
+            material += "\n同一巡检上轮留下的待核结果（按本轮计划核实是否仍适用）：\n" + previous_check
+        if required_items := _items_for_check():
+            material += "\n本轮须分别核查的在办事项：\n" + json.dumps([
+                {"item_id": iid, "owner_card": row["owner_card"], "title": row["title"]}
+                for iid, row in required_items.items()
+            ], ensure_ascii=False)
+        return material + (
+            "\n按当前计划板上的推进方案和事项查实际执行、对话与上次交办结果。"
+            "领域责任、阶段优先级或施工顺序确需调整时编辑推进方案；日常进展和下一步更新原事项。"
+            "交办已送达或卡已唤醒，只说明消息到达。查执行者有没有动手、是否有可复核的产物。"
+            "父卡说在跑而产物迟迟未出现时，沿派工查实际执行者最后一次动作、错误和停手原因。"
+            "上次交办仍卡在原处，先找可用的接手或解阻路径。亲自执行前读取目标卡的 execution，"
+            "核对所需工具；现有执行通道尚待验证时，由责任卡在授权内组织承接。"
+            "如果上次只派了一个动作，做完后就停了，沿原事项补齐当前能做到验收的连续工作。"
+            "派工验收写用户可用或可复验的最终结果；中间回报后按原任务接续，"
+            "核实负责卡已经落实接手和实际起跑。局部等待时，把可独立完成的工作推进。"
+            "比较原安排与现场，处置可解除的等待或重复施工。无法核实的部分明确说明。"
+            '\n收口写一个 JSON 对象：{"outcome":"continue|intervened|blocked|unverified",'
+            '"observed":"用户已能做到什么，或实际卡住哪一步",'
+            '"decision":"决定与依据、已经接续的执行者和后续安排",'
+            '"next_check":"要复核的交付、阶段回报后的执行，以及真实阻塞的解除条件",'
+            '"item_checks":[{"item_id":"原事项编号","status":"moving|blocked",'
+            '"evidence_ref":"本轮实际执行 read:N 或该事项已核实的 receipt:…",'
+            '"reason":"实际在做的工作，或谁解除什么条件"}]}。'
+            "要维持原安排，逐项用 coord_plan_board 单项读回，再查该事项执行者的事件或正式回执。"
+            "上游依赖仅影响有直接关系的事项。读过责任卡，不能代替查它名下的其他事项。"
+            "只有本轮已通过工具改变安排才填 intervened；维持所有线的安排前，"
+            "逐线查本轮执行记录、对话或与交办绑定的执行回执。线索不足可记 unverified。")
 
     for hop in count():
         # ① 出站前复核（任命/活跃/读入版本）——旧回合不再发模型
@@ -3891,17 +4511,53 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
                 current_user = "\n\n".join(filter(None, [current_user, update]))
                 await _record_run(work_id, run_id, "strong_update", update,
                                   cards={cid for change in changes for cid in change["source_cards"]})
+        planning = needs_approach and not fieldwork_started and not _board_approach(appt)
+        if scheduled_management and not planning and not fieldwork_started:
+            current_user += _fieldwork_material()
+            fieldwork_started = True
+        forced_read = require_first_read and not planning
+        recovering_intervention = retry_intervention
+        retry_intervention = False
+        model_system, model_user, model_tools = pack["system"], current_user, tools
+        model_tail = tail
+        if planning:
+            # Only the registered plan and objective precede the manager's own proposal.
+            # Current reports, chats and the inspection trigger enter on the next hop.
+            model_user = (f"本轮读入计划 rev.{snap_rev}。用户当前目标：{inspection_objective}\n"
+                          "如果由你负责，各域可以连续做到哪个用户可用的结果？写出从现状做到验收的安排、"
+                          "相互独立可并行的工作、负责人和真正需要等的条件。哪些工作可以暂缓？"
+                          "这份推进方案会保存并供后续巡检复用。写阶段安排、交付顺序和依赖，"
+                          "日常进展留给各事项的下一步。巡检只设复核频率，域卡继续已授权工作。")
+            model_system = "你是项目统筹。先凭已确认目标和计划独立排工作，稍后再比较现场。"
+            model_tools = []
+        elif forced_read:
+            model_tools = [*_INSPECTION_TOOLS[:-1], _BOARD_READ_TOOL]
+        elif recovering_intervention:
+            model_tools = [_SCHEDULED_ISSUE_TOOL, _SCHEDULED_COMBINED_TOOL]
+        if scheduled_management and not planning:
+            if board_position is None:
+                board_position = len(history)
+                history.extend(tail)
+            else:
+                history[board_position:board_position + len(tail)] = tail
+            model_tail = None
         try:
+            previous = None
+            if not planning:
+                if run_id:
+                    previous = await slot.wire_messages() or None
+                elif hop > 0:
+                    previous = history[:-1]
             result, model_used = await model_service.call_main(
-                pack["system"], current_user,
-                prior_messages=((await slot.wire_messages()) or None) if run_id
-                else (history[:-1] if hop > 0 else None),
-                model_name=strong_route, tools=tools,
+                model_system, model_user, prior_messages=previous,
+                model_name=strong_route, tools=model_tools,
+                **({"tool_choice": "required"} if forced_read else {}),
+                **({"allow_native_text_tools": False} if scheduled_management else {}),
                 caller="coordination_strong", work_id=work_id,
                 card_id=plan_card_id,
-                # [2026-11-23 · 计划板] 每次出站带一份当轮板（续跳同款；
-                # 改板后换新 rev 快照）
-                turn_tail=tail,
+                session_id=sid,
+                ledger_task={"session_id": sid, "pair_id": turn_id, "logical_hop": hop + 1},
+                turn_tail=model_tail,
                 # [2026-11-21 · 用户令] 发送边界守卫：每跳出站同样过网关
                 # 队列放行后的最后复核（与弱模型同一机制）。
                 before_send=_before_send)
@@ -3910,6 +4566,10 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
         except Exception as exc:  # noqa: BLE001
             if run_id and isinstance(exc, _StaleCoordinationTurn):
                 return {"status": "skipped", "detail": {"why": str(exc)}}
+            if recovering_intervention:
+                intervention_pending = True
+                err_text = f"恢复执行时模型调用失败，拟议交办待处理：{exc}"
+                break
             await coordination_store.add_observation(
                 work_id, plan_card_id, assignment_id=aid,
                 kind="strong_turn", status="error", detail={
@@ -3918,6 +4578,32 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
                 model_used=model_used, usage=usage_acc)
             return {"status": "error", "detail": {"error": str(exc)},
                     **({"native_count": count_seen} if inspection_batch and count_seen else {})}
+        if planning:
+            if not content.strip() or result.get("tool_calls"):
+                err_text = "本轮未形成独立推进安排。"
+                break
+            blocked = await _recheck(hop, "独立安排落账前")
+            if blocked:
+                return blocked
+            latest = _current_assignment(work_id, plan_card_id, require_active=True)
+            if (latest.get("assignment_id") != aid or latest.get("control_seq") != control_seq
+                    or str(latest.get("plan", {}).get("objective") or "") != inspection_objective):
+                return {"status": "skipped", "detail": {"why": "制定方案期间目标或授权已变更。"}}
+            needs_approach = False
+            if not _board_approach(latest):
+                try:
+                    saved = await coordination_store.board_apply(
+                        work_id, plan_card_id, assignment_id=aid, expected_rev=latest["rev"],
+                        changes=None, approach=content, reason="制定定时巡检共用的推进方案",
+                        by=f"model:{model_used}", source_cards=allowed_now)
+                except coordination_store.CoordinationError as exc:
+                    if exc.code != "conflict":
+                        err_text = f"推进方案保存失败：{exc.message}"
+                        break
+                else:
+                    _update_project_plan(saved["rev"])
+                    await _hop_log(saved["approach"], "已保存推进方案")
+            continue
         if content or not run_id:
             await _hop_log(content, "统筹输出")
 
@@ -3929,6 +4615,7 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
             if result.get("reasoning_content"):
                 tool_message["reasoning_content"] = result["reasoning_content"]
             replies = []
+            checked_first_read = False
             read_actions = {tool["name"] for tool in _INSPECTION_TOOLS[:-1]}
             for call, native in zip(calls, tool_message["tool_calls"]):
                 blocked = await _recheck(hop, "工具执行前")
@@ -3936,12 +4623,19 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
                     return blocked
                 action, args = call["name"], call["arguments"]
                 sources = allowed_now
-                if action in read_actions:
+                event_refs = ()
+                if forced_read and (action not in read_actions
+                                    and not (action == "coord_plan_board" and args.get("op", "read") == "read")):
+                    text, sources, ok = "首次查证调用仅允许读取。", set(), False
+                elif recovering_intervention and action not in ("coord_submit_instruction", "coord_save_plan_and_direct"):
+                    text, sources, ok = "本次发令恢复只处理正式交办。", set(), False
+                elif action in read_actions:
                     text, ref, sources = await _read_with_ref(action, args, allowed_now)
                     ok = text.startswith("{")
+                    event_refs = tuple(reads.get(ref, {}).get("event_refs", []))
                     text = f"查证结果 {ref}：\n{text}"
-                elif action in _PROJECT_MEMORY_ACTIONS:
-                    text, sources, ok = await _project_memory_read(work_id, action, args), set(), True
+                elif action in memory_actions:
+                    text, sources, ok = await _project_memory_read(work_id, action, args), allowed_now, True
                 elif action == "coord_plan_board":
                     text, ok = await _project_board(args)
                 elif action == "coord_submit_instruction" and not is_review:
@@ -3952,7 +4646,8 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
                     text, ok = await _project_policy(args)
                 else:
                     text, sources, ok = f"当前回合没有工具 {action} 的执行权限。", set(), False
-                replies.append(await _save_tool_result(native, text, sources, ok=ok))
+                checked_first_read |= forced_read and ok
+                replies.append(await _save_tool_result(native, text, sources, ok=ok, event_refs=event_refs))
                 if action != "coord_submit_instruction":
                     hops.append({"hop": hop, "action": action, "ok": ok})
             if current_user:
@@ -3960,7 +4655,18 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
             slot.begin_round(tool_message)
             for reply in replies:
                 slot.append_tool_result(reply)
+            if forced_read:
+                if not checked_first_read:
+                    err_text = "模型已返回原生工具调用，首批只读查证未取得记录。"
+                    break
+                require_first_read = False
             current_user = ""
+            if recovering_intervention:
+                if not (operations or instructions):
+                    intervention_pending = True
+                    err_text = "恢复执行后仍没有确认生效的处置，拟议交办待处理。"
+                    break
+                current_user = "请依据本轮工具回执收口，已落信、待投递和尚未执行的事项分别如实记录。"
             continue
         else:
             try:
@@ -3969,6 +4675,9 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
                 if not run_id or not content.strip():
                     status, err_text = "unparsed", ("强模型没有返回结论。" if run_id
                                                     else f"第 {hop} 跳输出非法 JSON: {exc}")
+                    if recovering_intervention:
+                        intervention_pending = True
+                        err_text = "恢复执行未返回可用内容，拟议交办待处理。"
                     break
                 parsed = {"decision": content.strip()}
         if not isinstance(parsed, dict):
@@ -3979,9 +4688,73 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
                 err_text = (f"第 {hop} 跳顶层必须是 JSON 对象"
                             f"（实际 {type(parsed).__name__}）")
                 break
-        if run_id and ("action" in parsed or "instruction" in parsed):
+        prose_action = "action" in parsed or "instruction" in parsed
+        if run_id and prose_action and not scheduled_management:
             _prose_feedback("正文里的操作没有执行。请调用正式工具，或直接写你的最终结论。")
             continue
+        if scheduled_management:
+            outcome = parsed.get("outcome")
+            prose_dispatch = "instruction" in parsed or parsed.get("action") in (
+                "coord_submit_instruction", "coord_save_plan_and_direct")
+            decision_fields = ("observed", "decision", "next_check")
+            valid = (outcome in ("continue", "intervened", "blocked", "unverified")
+                     and parsed.get("plan") is None
+                     and not prose_action
+                     and all(isinstance(parsed.get(k), str) and parsed[k].strip() for k in decision_fields))
+            required_items = _items_for_check()
+            item_checks = _scheduled_item_checks(work_id, required_items, item_reads, reads,
+                                                 parsed.get("item_checks"), since)
+            unchecked_items = sorted(required_items.keys() - item_checks.keys())
+            verified_owners = {required_items[iid]["owner_card"] for iid in item_checks}
+            missing = ((focus or set()) & allowed_now) - checked_activity - verified_owners
+            issue = ""
+            if (outcome == "intervened" or prose_dispatch) and not (operations or instructions):
+                if delivery_pending:
+                    intervention_pending = True
+                    err_text = "已有交办等待确认送达，原行动待复核。"
+                    break
+                if intervention_recovery_used:
+                    intervention_pending = True
+                    err_text = "本轮未确认任何处置生效，拟议交办待处理。"
+                    break
+                intervention_recovery_used = True
+                retry_intervention = True
+                _prose_feedback(
+                    "系统核对结果：本轮正式发令 0 条，计划未变更。上一条正文中的发令及回执未获确认。"
+                    "现在进入执行阶段：有足够本轮证据时，调用正式发令工具，使用已返回的事项编号和事件坐标。"
+                    "无法安全执行时，提交 outcome=unverified、observed、decision、next_check，注明具体待核条件。",
+                    keep_answer=False,
+                )
+                continue
+            if recovering_intervention and not (operations or instructions):
+                intervention_pending = True
+                err_text = "恢复执行未确认任何处置生效，拟议交办待处理。"
+                break
+            if not valid:
+                issue = ("正文里的操作没有执行。请调用相应的正式工具，或如实收口。"
+                         if prose_action else "收口格式无效：请写出 outcome、observed、decision、next_check。")
+            elif outcome == "continue" and unchecked_items:
+                issue = ("维持原安排前尚缺在办事项的实际执行或具名阻塞证据："
+                         + "、".join(f"{iid}（{required_items[iid]['title']}）" for iid in unchecked_items)
+                         + "。可补单项查证及 item_checks，或如实记待核。")
+            elif outcome == "continue" and missing:
+                issue = "维持全体安排尚缺以下责任卡的实际执行、对话或已核实的执行回执：" + "、".join(sorted(missing))
+            if issue:
+                err_text = issue
+                if closure_reminded:
+                    break
+                closure_reminded = True
+                _prose_feedback(err_text, keep_answer=valid)
+                continue
+            if outcome == "unverified":
+                err_text = f"{parsed['observed']}\n{parsed['decision']}\n待核：{parsed['next_check']}"
+                break
+            final_decision = {key: parsed[key].strip() for key in decision_fields}
+            final_decision["outcome"] = outcome
+            if item_checks:
+                final_decision["item_checks"] = list(item_checks.values())
+            parsed = {"decision": f"{final_decision['observed']}\n{final_decision['decision']}\n"
+                                  f"下次复核：{final_decision['next_check']}"}
         if run_id and parsed.get("plan") is None:
             decision = parsed.get("decision")
             parsed = {"decision": decision.strip() if isinstance(decision, str) and decision.strip()
@@ -4000,6 +4773,9 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
             if not isinstance(parsed["decision"], str) or not parsed["decision"].strip():
                 err_text = "最终结论为空"
                 break
+            if scheduled_management and not (checked_activity or item_checks):
+                err_text = "本次统筹未取得责任卡实际执行记录或会话记录。"
+                break
             blocked = await _recheck(hop, "收口前")
             if blocked:
                 return blocked
@@ -4007,11 +4783,25 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
                     work_id, aid, inspection_batch, count_seen):
                 _prose_feedback("")
                 continue
+            decision_note = parsed["decision"]
+            coverage = {}
+            if scheduled_management:
+                targets = (focus or set()) & allowed_now
+                unchecked = sorted(targets - checked_activity - verified_owners)
+                if unchecked:
+                    decision_note = "本轮未直接查证的责任卡：" + "、".join(unchecked) + "。\n" + decision_note
+                if unchecked_items:
+                    decision_note = "本轮未核实的在办事项：" + "、".join(
+                        f"{iid}（{required_items[iid]['title']}）" for iid in unchecked_items) + "。\n" + decision_note
+                coverage = {"approach": _board_approach(appt), "policy_id": clock_policy, "control_seq": control_seq,
+                            "checked_cards": sorted(checked_activity),
+                            "unchecked_targets": unchecked, "unchecked_items": unchecked_items,
+                            "management_decision": final_decision}
             await coordination_store.add_observation(
                 work_id, plan_card_id, assignment_id=aid, kind="strong_turn", status="parsed",
-                detail={"trigger": trigger, "note": parsed["decision"], "hops": hops},
+                detail={"trigger": trigger, "note": decision_note, "hops": hops, **coverage},
                 model_used=model_used, usage=usage_acc)
-            result = {"status": "parsed", "note": parsed["decision"], "model_used": model_used,
+            result = {"status": "parsed", "note": decision_note, "model_used": model_used,
                       "session": sid, "hops": len(hops), "instructions": list(instructions.values())}
             if instructions:
                 last = next(reversed(instructions.values()))
@@ -4260,12 +5050,35 @@ async def _run_strong_turn(work_id: str, plan_card_id: str, *,
         history.append({"role": "user", "content": current_user})
 
     if status != "parsed":
+        detail = {"error": err_text, "trigger": trigger, "hops": hops}
+        if scheduled_management:
+            detail["unchecked_items"] = sorted(_items_for_check().keys() - item_checks.keys())
+        if intervention_pending:
+            blocked = await _recheck(hop, "待核结果落账前")
+            if blocked:
+                return blocked
+            checked_cards = sorted(checked_activity)
+            pending_items = "、".join(detail["unchecked_items"])
+            pending_note = f"待核事项：{pending_items}。" if pending_items else ""
+            detail.update(run_id=run_id, policy_id=clock_policy, control_seq=control_seq,
+                          checked_cards=checked_cards, intervention_pending=True,
+                          management_decision={
+                              "outcome": "unverified",
+                              "next_check": (
+                                  f"上轮巡检 {run_id} 有拟议交办待处理。"
+                                  f"{pending_note}"
+                                  "沿原事项查该轮的工具证据与正式行动账，复核交办对象和依赖。"
+                                  "已受理的沿原行动查送达；证据具备且没有在途行动时，才发新指令。"
+                              ),
+                              "item_checks": list(item_checks.values()),
+                          })
+            detail["error"] += (f"已保留 {len(checked_cards)} 张卡的查证记录，"
+                                f"{len(detail['unchecked_items'])} 项仍待核。")
         await coordination_store.add_observation(
             work_id, plan_card_id, assignment_id=aid,
-            kind="strong_turn", status=status, detail={
-                "error": err_text, "trigger": trigger, "hops": hops},
+            kind="strong_turn", status=status, detail=detail,
             model_used=model_used, usage=usage_acc)
-        return {"status": status, "detail": {"error": err_text}}
+        return {"status": status, "detail": detail, "model_used": model_used}
 
     if is_review:
         closed = await coordination_store.review_closure(

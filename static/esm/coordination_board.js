@@ -103,6 +103,7 @@ export function mountPlanBoard(mount, { endpoint, binding, onSaved, wid }) {
       (action.execution_evidence || []).filter((ev) => ev.reply_msg_id && ev.reply_session_card)
         .map((ev) => [`receipt:${ev.reply_msg_id}`, ev.reply_session_card])));
     const renderItem = (it) => itemRow(it, wid, board().requirements || {}, receipts);
+    const approach = board().approach;
     mount.innerHTML = `
       <div class="board-head">
         <span class="board-rev">rev.${rev()}</span>
@@ -111,6 +112,16 @@ export function mountPlanBoard(mount, { endpoint, binding, onSaved, wid }) {
         <button type="button" class="btn board-refresh">刷新</button>
         <button type="button" class="btn board-add-btn">＋新增事项</button>
       </div>
+      ${typeof approach === "string" ? `<details class="board-approach"${editing?.approach !== undefined ? " open" : ""}>
+        <summary>推进方案</summary>
+        <form class="board-item-edit board-approach-edit">
+          <label class="board-wide">各域的阶段安排、并行工作与依赖
+            <textarea name="approach" rows="7" placeholder="留空时，下次定时巡检会制定方案">${esc(editing?.approach ?? approach)}</textarea>
+          </label>
+          <label>调整理由<input name="reason" value="${esc(editing?.approach !== undefined ? editing.reason : "")}"></label>
+          <div class="board-edit-actions"><button type="submit" class="btn primary">保存推进方案</button></div>
+        </form>
+      </details>` : ""}
       <div class="board-add-slot" hidden></div>
       <div class="board-open">${open.length
         ? open.map(renderItem).join("")
@@ -122,13 +133,13 @@ export function mountPlanBoard(mount, { endpoint, binding, onSaved, wid }) {
     if (editing) restoreEditing();
   }
 
-  async function apply(changes, reason) {
+  async function apply(changes, reason, approach) {
     if (awaitingCurrent) return null;
     const r = await api(endpoint, {
       method: "POST",
       body: JSON.stringify({
         op: "board_apply", assignment_id: binding.assignment_id,
-        expected_rev: rev(), changes, reason: reason || "面板编辑",
+        expected_rev: rev(), changes, reason: reason || "面板编辑", approach,
       }),
     });
     if (r.status === 409) {
@@ -136,7 +147,7 @@ export function mountPlanBoard(mount, { endpoint, binding, onSaved, wid }) {
       const cur = r.body.current_rev;
       showConflict(`版本冲突：服务器已是 rev.${cur ?? "?"}`
         + "（你的编辑未保存——内容仍在表单里，可据当前版本重改后重试）",
-        r.body.items);
+        r.body.items, r.body.approach);
       return null;
     }
     if (!r.ok) {
@@ -152,7 +163,7 @@ export function mountPlanBoard(mount, { endpoint, binding, onSaved, wid }) {
     return r.body;
   }
 
-  function showConflict(text, serverItems) {
+  function showConflict(text, serverItems, serverApproach) {
     // 保留编辑现场（editing 已由调用方填好）；同时展示当前服务器版本
     const notice = mount.querySelector(".board-notice");
     if (notice) notice.textContent = text;
@@ -174,7 +185,15 @@ export function mountPlanBoard(mount, { endpoint, binding, onSaved, wid }) {
       submit.disabled = true;
     }
     mount.querySelector(".board-head").appendChild(bar);
-    if (Array.isArray(serverItems)) {
+    if (editing?.approach !== undefined && typeof serverApproach === "string") {
+      const current = document.createElement("details");
+      current.className = "board-server";
+      current.innerHTML = `<summary>服务器当前推进方案</summary>
+        <pre class="coord-plan">${esc(serverApproach || "尚无推进方案")}</pre>`;
+      current.open = true;
+      mount.querySelector(".board-approach").after(current);
+    }
+    if (editing?.approach === undefined && Array.isArray(serverItems)) {
       // 服务器版条目摆到已完成区之前的对照区
       const cur = document.createElement("details");
       cur.className = "board-server";
@@ -256,6 +275,7 @@ export function mountPlanBoard(mount, { endpoint, binding, onSaved, wid }) {
   function restoreEditing() {
     const draft = editing;
     if (!draft) return;
+    if (draft.approach !== undefined) return;
     if (draft.add) {
       openAdd(draft);
       return;
@@ -278,6 +298,13 @@ export function mountPlanBoard(mount, { endpoint, binding, onSaved, wid }) {
   function bind() {
     mount.querySelector(".board-refresh").onclick = () => { editing = null; load(); };
     mount.querySelector(".board-add-btn").onclick = openAdd;
+    const approachForm = mount.querySelector(".board-approach-edit");
+    if (approachForm) approachForm.onsubmit = async (event) => {
+      event.preventDefault();
+      const { approach, reason } = approachForm.elements;
+      editing = { approach: approach.value, reason: reason.value };
+      await apply(null, reason.value.trim(), approach.value);
+    };
     for (const row of mount.querySelectorAll(".board-item")) {
       const iid = row.dataset.item;
       const it = (board().items || []).find((x) => x.item_id === iid);

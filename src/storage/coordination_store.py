@@ -634,7 +634,7 @@ async def save_plan(work_id: str, plan_card_id: str, *, assignment_id: str,
     if plan_card_id == PROJECT_AGENT_ID and "next_review_at" in plan:
         plan = {key: value for key, value in plan.items() if key != "next_review_at"}
     plan = {key: value for key, value in plan.items()
-            if key not in ("_coord_sources", "_board_requirement_sources", "_inspection_since")}
+            if key not in ("_coord_sources", "_board_requirement_sources", "_inspection_since", "_coord_approach")}
     now = _now()
 
     def _fn(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -662,6 +662,10 @@ async def save_plan(work_id: str, plan_card_id: str, *, assignment_id: str,
                     item["source_cards"] = sorted(source_cards)
         updated = {**plan, "items": old_items}
         if plan_card_id == PROJECT_AGENT_ID:
+            if "objective" in previous:
+                updated.setdefault("objective", previous["objective"])
+            if "_coord_approach" in previous and updated.get("objective") == previous.get("objective"):
+                updated["_coord_approach"] = previous["_coord_approach"]
             policy_keys = ("inspection_plan", "wake_standards")
             for key in policy_keys:
                 if key in previous and key not in updated:
@@ -799,8 +803,8 @@ async def board_apply(work_id: str, plan_card_id: str, *, assignment_id: str,
                       expected_rev: int, changes: Any, reason: str = "",
                       by: str = "user", source_cards: Optional[set[str]] = None,
                       requirement_reads: Optional[dict[str, dict]] = None,
-                      objective: Optional[str] = None) -> dict[str, Any]:
-    """更新总目标或计划板事项（与 save_plan 共用版本历史）：单事务
+                      objective: Optional[str] = None, approach: Optional[str] = None) -> dict[str, Any]:
+    """更新总目标、推进方案或计划板事项（与 save_plan 共用版本历史）：单事务
     校验整批 → 落库 → 版本推进。任一条不合法 ⇒ 整批零写入。
 
     [2026-11-23 · 统筹计划板任务书]
@@ -816,6 +820,10 @@ async def board_apply(work_id: str, plan_card_id: str, *, assignment_id: str,
         if not isinstance(objective, str) or not objective.strip():
             raise CoordinationError("validation", "总目标 objective 须为非空文字。")
         objective = objective.strip()
+    if approach is not None:
+        if plan_card_id != PROJECT_AGENT_ID or not isinstance(approach, str):
+            raise CoordinationError("validation", "推进方案须为项目统筹计划板上的文字。")
+        approach = approach.strip()
     now = _now()
 
     def _fn(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -838,13 +846,31 @@ async def board_apply(work_id: str, plan_card_id: str, *, assignment_id: str,
                 "conflict",
                 f"计划版本已过期（你读入的是 {expected_rev}，当前 {cur_rev}）"
                 "——请重读当前板后再改",
-                current_rev=cur_rev, items=visible)
+                current_rev=cur_rev, items=visible,
+                **({"approach": plan.get("_coord_approach", "")} if source_cards is None else {}))
         changed, allocated = [], {}
-        objective_only = objective is not None and (changes is None or changes == [])
-        if objective_only and objective == plan.get("objective"):
+        if approach is not None and source_cards is not None and not project_observes_all(board_context):
+            raise CoordinationError("denied", "全局推进方案需要项目级观察授权。")
+        metadata_only = (objective is not None or approach is not None) and (changes is None or changes == [])
+        result_fields = {}
+        metadata_changed = False
+        if objective is not None:
+            metadata_changed = objective != plan.get("objective")
+            if metadata_changed:
+                plan.pop("_coord_approach", None)
+            plan["objective"] = objective
+            result_fields["objective"] = objective
+        if approach is not None:
+            metadata_changed |= approach != plan.get("_coord_approach", "")
+            if approach:
+                plan["_coord_approach"] = approach
+            else:
+                plan.pop("_coord_approach", None)
+            result_fields["approach"] = approach
+        if metadata_only and not metadata_changed:
             return {"ok": True, "rev": cur_rev, "changed": changed,
-                    "allocated": allocated, "objective": objective}
-        if not objective_only:
+                    "allocated": allocated, **result_fields}
+        if not metadata_only:
             merged, changed, allocated, errors = _board.apply_changes(items_now, changes)
             if errors:
                 raise CoordinationError(
@@ -865,10 +891,6 @@ async def board_apply(work_id: str, plan_card_id: str, *, assignment_id: str,
             plan["items"] = merged
             if requirements:
                 plan["_board_requirement_sources"] = requirements
-        objective_result = {}
-        if objective is not None:
-            plan["objective"] = objective
-            objective_result = {"objective": objective}
         new_rev = cur_rev + 1
         conn.execute(
             "UPDATE coordination_appointments"
@@ -881,27 +903,62 @@ async def board_apply(work_id: str, plan_card_id: str, *, assignment_id: str,
             (work_id, plan_card_id, assignment_id, new_rev, _dumps(plan),
              now, str(by),
              _dumps({"kind": "board_apply", "reason": str(reason or ""),
-                     "changed": changed, "allocated": allocated, **objective_result})))
+                     "changed": changed, "allocated": allocated,
+                     **({"objective": objective} if objective is not None else {}),
+                     **({"approach_changed": metadata_changed} if approach is not None else {})})))
         return {"ok": True, "rev": new_rev, "changed": changed,
-                "allocated": allocated, **objective_result}
+                "allocated": allocated, **result_fields}
 
     return await card_db.run_write(work_id, _fn)
 
 
+def instruction_delivery_status(action: dict) -> str:
+    status = str(action.get("status") or "")
+    if status in ("committed", "projected"):
+        projected = all(action.get(field) for field in (
+            "projected_session", "projected_origin", "projected_event", "projection_verified"))
+        if projected:
+            return "已唤醒" if action.get("woke") else "已落信"
+        return "待补投影"
+    return {"accepted": "待投", "failed": "被拒"}.get(status, status)
+
+
 def board_item_receipts(work_id: str, plan_card_id: str, assignment_id: str,
                         item_id: str, allowed: set[str]) -> dict:
-    """单项查板的可引用执行回执与 QA 结论。"""
+    """单项查板：显示本次任命的指令送达状况及与指令绑定的执行回执。"""
     def _read(conn):
         keys = (work_id, plan_card_id, assignment_id, item_id)
+        scope = json.dumps(sorted(allowed))
         try:
             evidence = conn.execute(
-                "SELECT from_card,reply_msg_id FROM coordination_evidence WHERE work_id=?"
-                " AND plan_card_id=? AND assignment_id=? AND item_id=? AND status='verified'",
-                keys).fetchall()
+                "SELECT from_card,msg_id,reply_msg_id,created_at FROM coordination_evidence WHERE work_id=?"
+                " AND plan_card_id=? AND assignment_id=? AND item_id=? AND status='verified'"
+                " AND from_card IN (SELECT value FROM json_each(?)) ORDER BY id",
+                (*keys, scope)).fetchall()
         except sqlite3.OperationalError:
             evidence = []
-        result = {"verified_receipts": [f"receipt:{e['reply_msg_id']}" for e in evidence
-                                        if e["from_card"] in allowed]}
+        result = {"verified_receipts": [f"receipt:{e['reply_msg_id']}" for e in evidence],
+                  "verified_receipt_times": {f"receipt:{e['reply_msg_id']}": e["created_at"] for e in evidence},
+                  "recent_instructions": []}
+        # 不把指令正文、工具参数或查证材料重新带进已收窄的观察范围。
+        # 行动表按首次受理惰性建表；老 work 的读操作也不应改库。
+        has_actions = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='coordination_actions'"
+        ).fetchone()
+        if has_actions:
+            rows = conn.execute(
+                "SELECT * FROM coordination_actions WHERE work_id=? AND plan_card_id=?"
+                " AND assignment_id=? AND item_id=? AND target_card IN (SELECT value FROM json_each(?))"
+                " ORDER BY id DESC LIMIT 5", (*keys, scope)).fetchall()
+            latest_reply = {(e["from_card"], e["msg_id"]): f"receipt:{e['reply_msg_id']}" for e in evidence}
+            for row in rows:
+                action = dict(row)
+                result["recent_instructions"].append({
+                    "target_card": action["target_card"], "issued_at": action["created_at"],
+                    "receipt_id": action["receipt_id"], "msg_id": action["msg_id"],
+                    "delivery": instruction_delivery_status(action),
+                    "latest_verified_reply": latest_reply.get((action["target_card"], action["msg_id"])),
+                })
         try:
             qa = conn.execute(
                 "SELECT target_card,verdict FROM coordination_qa WHERE work_id=? AND plan_card_id=?"
@@ -1017,6 +1074,26 @@ def add_observation_tx(conn: sqlite3.Connection, work_id: str, plan_card_id: str
          str(model_used or ""), _dumps(usage or {}),
          _dumps(detail or {}), now, now))
     return {"ok": True, "id": int(cur.lastrowid)}
+
+
+def previous_inspection_check(work_id: str, plan_card_id: str, *, assignment_id: str,
+                              policy_id: str, control_seq: int, observes_all: bool) -> str:
+    """取同一任命和定时规则上次留下的复核事项。授权已收窄时隔离旧轮材料。"""
+    if not policy_id:
+        return ""
+
+    def read(conn):
+        row = conn.execute(
+            "SELECT json_extract(detail,'$.management_decision.next_check') FROM coordination_observations"
+            " WHERE work_id=? AND plan_card_id=? AND assignment_id=? AND kind='strong_turn'"
+            " AND json_valid(detail) AND json_extract(detail,'$.trigger')='scheduled_coordination'"
+            " AND (status='parsed' OR (status='unparsed' AND json_extract(detail,'$.intervention_pending')=1))"
+            " AND json_extract(detail,'$.policy_id')=?"
+            " AND (? OR json_extract(detail,'$.control_seq')=?) ORDER BY id DESC LIMIT 1",
+            (work_id, plan_card_id, assignment_id, policy_id, observes_all, control_seq)).fetchone()
+        return row[0] if row and isinstance(row[0], str) else ""
+
+    return card_db.read_sync(work_id, read, "")
 
 
 def list_observations(work_id: str, plan_card_id: str, *,
@@ -1174,7 +1251,7 @@ def panel(work_id: str, plan_card_id: str, *,
             "state": (appt or {}).get("state", "none"),
             "mode": (appt or {}).get("mode", ""),
             "plan": {k: v for k, v in (appt or {}).get("plan", {}).items()
-                     if k not in ("_coord_sources", "_board_requirement_sources", "_inspection_since")},
+                     if k not in ("_coord_sources", "_board_requirement_sources", "_inspection_since", "_coord_approach")},
             "grants": {
                 "observe": (appt or {}).get("observe_scope", {}),
                 "instruct": (appt or {}).get("instruct_scope", {}),
@@ -1204,6 +1281,8 @@ def panel(work_id: str, plan_card_id: str, *,
                            if it["status"] in _board.ITEM_STATUSES[:3]],
             "done": [it for it in _items if it["status"] == "done"],
         }
+        if plan_card_id == PROJECT_AGENT_ID:
+            out["board"]["approach"] = (appt or {}).get("plan", {}).get("_coord_approach", "")
         if appt is not None:
             if plan_card_id == PROJECT_AGENT_ID and appt["plan"].get("inspection_plan"):
                 out["inspection_since"] = appt["plan"].get("_inspection_since") or ""

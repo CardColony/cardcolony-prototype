@@ -48,6 +48,17 @@ def test_missing_cache_field_is_unknown_not_zero():
     assert nu0["cache_read"] == 0                  # 显式 0 保留
 
 
+def test_alibaba_cache_creation_is_separate_from_cache_reads():
+    usage = {"prompt_tokens": 1400, "completion_tokens": 30,
+             "prompt_tokens_details": {"cached_tokens": 1000, "cache_creation_input_tokens": 350}}
+    totals = cl.normalize_usage(usage, "openai_compat")
+    assert totals["input_total"] == 1400
+    assert totals["cache_read"] == 1000
+    assert totals["cache_write"] == 350
+    usage["prompt_tokens_details"]["cache_creation_input_tokens"] = 0
+    assert cl.normalize_usage(usage, "openai_compat")["cache_write"] == 0
+
+
 def test_siwc_sample():
     nu = cl.normalize_usage(
         {"input_tokens": 800, "output_tokens": 100,
@@ -387,37 +398,34 @@ async def test_real_route_partial_missing_usage(work, sandbox, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_real_route_seat_switch(work, sandbox, monkeypatch):
-    """[回放验收·换座] 首选座断连 ⇒ 层内换下一座：台账一条任务、
-    两次尝试、两座并列，终帧记在实际座上。"""
-    from outbound_probe import OutboundRecorder, sse, frame_text, frame_finish
+async def test_real_route_failure_does_not_contact_backup(work, sandbox, monkeypatch):
+    """指定座断连后，成本台账只记录指定座的一次未确认尝试。"""
+    from outbound_probe import OutboundRecorder
     from src.api import model_service
+    from src.infra.errors import ModelError
     import httpx
     _route_setup(sandbox, monkeypatch)
 
-    def respond(index, _body):
-        if index == 0:
-            raise httpx.ConnectError("（替身）amr 断连")
-        return sse(frame_text("换座送达。"), frame_finish("stop"),
-                   {"choices": [], "usage": _USAGE})
+    def respond(_index, _body):
+        raise httpx.ConnectError("（替身）amr 断连")
 
     probe = OutboundRecorder(respond).install(monkeypatch)
     gw = model_service.get_gateway()
     monkeypatch.setattr(gw, "_retry_params", lambda m: (1, 0))
-    result, _seat = await model_service.call_main(
-        system_prompt="s", user_prompt="u",
-        model_name="ds-v41-flash-eco-amr",
-        fallbacks=["ds-v41-flash-eco-amr2"],
-        work_id=work["work_id"], card_id=work["work_card_id"],
-        ledger_task={"work_id": work["work_id"],
-                     "card_id": work["work_card_id"],
-                     "pair_id": "pair-seat"})
-    assert len(probe.requests) == 2
+    with pytest.raises(ModelError, match="ds-v41-flash-eco-amr"):
+        await model_service.call_main(
+            system_prompt="s", user_prompt="u",
+            model_name="ds-v41-flash-eco-amr",
+            fallbacks=["ds-v41-flash-eco-amr2"],
+            work_id=work["work_id"], card_id=work["work_card_id"],
+            ledger_task={"work_id": work["work_id"],
+                         "card_id": work["work_card_id"],
+                         "pair_id": "pair-seat"})
+    assert len(probe.requests) == 1
     t = _one_task(sandbox)
-    assert t["attempts"] == 2 and t["sent_confirmed"] == 1
-    assert sorted(t["seats"]) == ["ds-v41-flash-eco-amr",
-                                  "ds-v41-flash-eco-amr2"]
-    assert t["terminal_frames"] == 1 and t["usage"]["input_total"] == 1000
+    assert t["attempts"] == 1 and t["sent_confirmed"] == 0
+    assert t["seats"] == ["ds-v41-flash-eco-amr"]
+    assert t["terminal_frames"] == 0
 
 
 @pytest.mark.asyncio

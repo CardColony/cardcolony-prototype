@@ -53,7 +53,7 @@ def tool_schema() -> dict[str, Any]:
         "读、预览或保存一条正式 Harness 策略。read 看已安装的规则，可用 trigger 查事件含义；"
         "preview 抽样回放真实历史，零保存、零唤醒；save 只新增或覆盖一个 id，从保存后的新事件开始记账。"
         "先用 preview 核对实际命中的卡和事件，save 使用相同参数。active=false 停用指定 id。"
-        "命中只开弱模型巡检子会话。弱模型需要强模型时调用接手工具。"
+        "通常由弱模型巡检并按需请求接手。定时规则可用 coordinator_turn=true 直接由强统筹主持。"
         "目标完工用 card_goal_completed；普通对话结束 turn_end 会命中每次结束；"
         "实际停手用 card_halted、card_stopped 或 card_stopped_self；持续静默才用 card_idle 加 idle_for。"
         "按时巡检用 project_inspection_due 加 every（例如 1h，每个整点检查一次）。"
@@ -68,10 +68,11 @@ def tool_schema() -> dict[str, Any]:
                     "description": "哪一种事件有权发起这次巡检。read 可用它查看主体字段与含义。"},
         "idle_for": {"type": "string", "description": "仅配 card_idle 时必填，例如 12h。由已有静默扫描检出，同一段静默最多起一次。"},
         "every": {"type": "string", "description": "仅配 project_inspection_due 时必填，例如 1h。保存后按固定时点巡检，不依赖卡活动。"},
+        "coordinator_turn": {"type": "boolean", "description": "仅用于定时规则。true 表示每次到点由强统筹依正式计划主动推进。"},
         "card_ids": {"type": "array", "items": {"type": "string"},
                      "description": "定时巡检要查哪些卡。其他规则填触发动作的卡，汇报和完工按发件卡，停止按被停的卡。"},
         "all_cards": {"type": "boolean", "description": "只有用户明确要全项目监听时才用 true 代替 card_ids。"},
-        "check": {"type": "string", "description": "起轮后弱模型需要查什么；这句话不参与触发。"},
+        "check": {"type": "string", "description": "命中后本轮要完成的工作。"},
         "wake_when": {"type": "string", "description": "弱模型查到什么变化时，需要强模型作何裁定或处置。它只参与是否接手的判断。"},
         "observe": {"type": "array", "items": {"type": "string"},
                     "description": "复杂条件要看哪些额外事实。它们参与记账，单独出现时不会起轮。"},
@@ -104,9 +105,14 @@ def _compile(work_id: str, aid: str, args: dict, allowed: set[str]) -> dict:
     if not all_cards and (not isinstance(ids, list) or not ids
                           or any(not isinstance(cid, str) or cid not in allowed for cid in ids)):
         raise ValueError("请给出要观察的有效 card_ids，明确全项目时用 all_cards=true。")
-    check, wake_when = (args.get(k) for k in ("check", "wake_when"))
-    if any(not isinstance(value, str) or not value.strip() for value in (check, wake_when)):
-        raise ValueError("请写明弱模型查什么（check）和何时交给强模型（wake_when）。")
+    coordinator_turn = args.get("coordinator_turn", False)
+    if "coordinator_turn" in args and (type(coordinator_turn) is not bool or trigger != CLOCK_EVENT):
+        raise ValueError("coordinator_turn 须为布尔值且仅用于 project_inspection_due。")
+    check, wake_when = args.get("check"), args.get("wake_when", "")
+    if not isinstance(check, str) or not check.strip():
+        raise ValueError("请写明本轮任务（check）。")
+    if not isinstance(wake_when, str) or (not coordinator_turn and not wake_when.strip()):
+        raise ValueError("请写明弱模型何时交给强模型（wake_when）。")
     watch = args.get("observe", [])
     if not isinstance(watch, list) or any(not isinstance(v, str) or v not in catalog for v in watch):
         raise ValueError("observe 须为已登记的事件类型数组。")
@@ -140,6 +146,8 @@ def _compile(work_id: str, aid: str, args: dict, allowed: set[str]) -> dict:
         then.update(idle_for=args["idle_for"], dedup_fields=["card", "silent_since"])
     if trigger == CLOCK_EVENT:
         then.update(every=args["every"], dedup_fields=["assignment_id", "saved_at", "scheduled_at"])
+        if coordinator_turn:
+            then["coordinator_turn"] = True
     signature = hashlib.sha256(json.dumps({**raw, "then": then}, sort_keys=True).encode()).hexdigest()
     raw["then"] = {**then, "signature": signature}
     errors = policy_set.PolicySet().load([raw])

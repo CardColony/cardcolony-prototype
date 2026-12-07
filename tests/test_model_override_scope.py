@@ -176,6 +176,79 @@ def test_api_rejects_unknown_model(client):
     assert "nope" in r.json()["errors"][0]
 
 
+def test_legacy_card_without_main_model_keeps_its_explicit_settings(ws, gw):
+    work_id, card_id = "work_100", "card_002"
+    model_override.put_row(work_id, card_id, {
+        "exec_backend": "system",
+        "bindings": {"execute": "m2"},
+    })
+
+    assert model_config.pick_one("execute", work_id=work_id, card_id=card_id) == "m2"
+    assert "model" not in model_override.get_row(work_id, card_id)
+    assert model_config.default_model(work_id=work_id, card_id=card_id) == "m1"
+    row = model_override.get_row(work_id, card_id)
+    assert row == {"model": "m1", "exec_backend": "system", "bindings": {"execute": "m2"}, "src": "manual"}
+
+
+def test_card_model_and_role_keep_saved_values_when_registry_is_stale(client):
+    work_id, card_id = "work_100", "card_002"
+    model_override.put_row(work_id, card_id, {
+        "model": "saved-main-seat",
+        "bindings": {"default": "m2", "execute": "saved-execute-seat"},
+    })
+    before = model_override.path_for(work_id).read_bytes()
+
+    assert model_config.pick("default", work_id=work_id, card_id=card_id) == "saved-main-seat"
+    assert model_config.pick("execute", work_id=work_id, card_id=card_id) == "saved-execute-seat"
+    response = client.get(f"/api/settings/model-overrides/{work_id}/effective?card_id={card_id}")
+    assert response.status_code == 200
+    assert response.json()["card_model"] == response.json()["default_model"] == "saved-main-seat"
+    assert response.json()["bindings"]["execute"] == "saved-execute-seat"
+    assert model_override.path_for(work_id).read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_missing_card_model_reports_failure_without_sending_to_another_seat(work, monkeypatch):
+    from src.api import message_runner, routes
+    from src.model_gateway.gateway import build_gateway
+
+    monkeypatch.setenv("MOCK_LLM", "1")
+    gateway = build_gateway({
+        "models": {"available-seat": {"model": "available-wire", "vendor": "zhipu"}},
+        "system": {"default_model": "available-seat"},
+    })
+    monkeypatch.setattr(model_service, "_gateway", gateway)
+    monkeypatch.setattr(message_runner, "thinkchain_enabled", lambda: False)
+    outbound = []
+    real_stream = gateway._runtime.stream
+
+    def record_stream(options):
+        outbound.append(options.model)
+        return real_stream(options)
+
+    monkeypatch.setattr(gateway._runtime, "stream", record_stream)
+    work_id, card_id = work["work_id"], work["work_card_id"]
+    chosen = "saved-seat-absent-from-live-registry"
+    model_override.put_row(work_id, card_id, {"model": chosen, "fallbacks": ["available-seat"]})
+    before = model_override.path_for(work_id).read_bytes()
+    events = []
+    monkeypatch.setattr(message_runner.event_stream, "emit",
+                        lambda wid, sid, kind, data, **kwargs: events.append((kind, data)))
+
+    result = await routes._run_message(work_id, card_id, "核对模型选择", source_kind="human")
+
+    assert result.status_code >= 500
+    assert chosen in result.body.decode("utf-8")
+    assert outbound == []
+    assert not any(kind == "model_resume" for kind, _ in events)
+    assert model_override.path_for(work_id).read_bytes() == before
+    error, = [data for kind, data in events if kind == "error"]
+    assert error["error_type"] == "ModelError"
+    assert chosen in error["error"]
+    turn_end, = [data for kind, data in events if kind == "turn_end"]
+    assert turn_end["outcome"] == "error"
+
+
 def test_api_404_unknown_work(client):
     assert client.get("/api/settings/model-overrides/nope_work").status_code == 404
 
@@ -218,6 +291,60 @@ def test_seed_types_copies_template_into_project(ws, tmp_path, monkeypatch):
 
     model_override.seed_types("work_100", model_config.card_type_models())
     assert model_override.load_types("work_100") == {"project": "m2", "sub_project": "m3"}
+
+
+@pytest.mark.asyncio
+async def test_main_pool_reuses_successful_route_per_session(ws, monkeypatch):
+    from src.api import message_runner
+    from src.model_gateway import gateway as gateway_module
+
+    monkeypatch.setenv("MOCK_LLM", "1")
+    cfg = {"models": {name: {"model": name, "vendor": "zhipu"}
+                      for name in ("m1", "m2", "m3")}}
+    gateway = gateway_module.build_gateway(cfg)
+    monkeypatch.setattr(model_service, "_gateway", gateway)
+    monkeypatch.setattr(model_config, "_card_depth", lambda *_: 2)
+    monkeypatch.setattr(message_runner, "thinkchain_enabled", lambda: False)
+
+    original_stream = gateway._stream_once
+
+    async def stream_once(model, *args, **kwargs):
+        if model == "m2" and not kwargs["caller"].endswith(":synthesize"):
+            yield {"terminal_received": False}
+            return
+        async for event in original_stream(model, *args, **kwargs):
+            yield event
+
+    monkeypatch.setattr(gateway, "_stream_once", stream_once)
+    work_id, card_id, session_id = "work_100", "card_002", "card_002"
+    model_override.put_row(work_id, card_id, {"bindings": {"default": ["m1", "m2"]}})
+    state = message_runner.RunState(work_id=work_id, card_id=card_id, content="first")
+
+    async def run(seat, caller="turn:pair:r1"):
+        return [ev async for ev in gateway.stream_call(
+            seat, "S", "U", work_id=work_id, card_id=card_id, session_id=session_id,
+            caller=caller)]
+
+    assert (await run("m1"))[-1]["terminal_received"] is True
+    # An unfinished attempt on a different seat cannot replace the successful one.
+    await run("m2")
+    assert (await run("m2", "turn:pair:synthesize"))[-1]["terminal_received"] is True
+    gateway._rr = 0
+    assert message_runner._pick_step_model(state) == "m1"
+
+    state.session_id = "card_002@2"
+    assert message_runner._pick_step_model(state) == "m2"
+    state.session_id = session_id
+    monkeypatch.setattr(gateway, "load_of", lambda seat: 1.0 if seat == "m1" else 0.0)
+    assert message_runner._pick_step_model(state) == "m2"
+    monkeypatch.setattr(gateway, "load_of", lambda seat: 0.0)
+
+    gateway._rr = 0
+    monkeypatch.setattr(gateway_module, "_SESSION_ROUTE_TTL", -1)
+    assert message_runner._pick_step_model(state) == "m2"
+    monkeypatch.setattr(gateway_module, "_SESSION_ROUTE_TTL", 600)
+    model_override.put_row(work_id, card_id, {"model": "m3"}, src="manual")
+    assert message_runner._pick_step_model(state) == "m3"
 
 
 def test_seed_row_reads_policy_once(ws, gw, tmp_path, monkeypatch):

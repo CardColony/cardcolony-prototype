@@ -21,8 +21,8 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
+from threading import Lock
 from typing import Any
 
 from ..storage import session_facade, session_ops
@@ -47,9 +47,10 @@ _HALTED: dict[tuple[str, str], dict[str, Any]] = {}
 #: 此事（card_140/141 复盘的病根之一：停止意图不可持久、不可审计、
 #: 不可派生）。现在 ``halt``/``unhalt`` 在置/摘标记的同时各落一条事件
 #: （``card_halted``/``card_unhalted``，写目标卡事件日志），``_HALTED``
-#: 降为它的进程内缓存——每条调用路径先 ``_rebuild_halted`` 按 work 惰性
+#: 降为它的进程内缓存——每条调用路径先 ``_rebuild_halted`` 按卡惰性
 #: 重放重建。「这卡是不是被停了」从此是一条可重放、可溯源的派生事实。
-_HALTED_LOADED: set[str] = set()
+_HALTED_LOADED: set[tuple[str, str]] = set()
+_halt_cache_lock = Lock()
 
 
 def _emit_halt(work_id: str, card_id: str, ev_type: str,
@@ -63,59 +64,43 @@ def _emit_halt(work_id: str, card_id: str, ev_type: str,
                        card_id, exc)
 
 
-def _rebuild_halted(work_id: str) -> None:
-    """按 work 重放事件日志恢复停止标记（每 work 每进程一次）。
+def _rebuild_halted(work_id: str, card_id: str) -> None:
+    """恢复当前卡的停续状态。查询期间收到的新停止操作优先于磁盘快照。"""
+    from ..storage import event_log
 
-    判据：每张卡**最后**一条 ``card_halted``/``card_unhalted``——halted
-    收尾即被停。逐行扫、只解析含 'halted' 的行（事件文件可上 MB，
-    全量 json.loads 不值）。进程内已有的标记不清——重启语义是
-    「磁盘补内存」，不是「磁盘覆盖内存」。
-    """
-    if work_id in _HALTED_LOADED:
-        return
-    _HALTED_LOADED.add(work_id)
-    try:
-        from ..storage import event_log as _ev
-        evdir = _ev.events_dir(work_id)
-        if not evdir.is_dir():
+    key = (work_id, card_id)
+    with _halt_cache_lock:
+        if key in _HALTED_LOADED:
             return
-        for f in evdir.glob("*.jsonl"):
-            cid = f.stem
-            last: dict[str, Any] | None = None
-            try:
-                with open(f, encoding="utf-8") as fh:
-                    for ln in fh:
-                        if "halted" not in ln:
-                            continue
-                        try:
-                            rec = json.loads(ln)
-                        except (ValueError, TypeError):
-                            continue
-                        if rec.get("type") in ("card_halted", "card_unhalted"):
-                            last = rec
-            except OSError:
-                continue
-            if last is None or last.get("type") != "card_halted":
-                continue
-            d = last.get("data") or {}
-            _HALTED.setdefault((work_id, cid), {
-                "reason": str(d.get("reason") or ""),
-                "by": str(d.get("by") or ""),
-                "ts": str(d.get("ts") or last.get("ts") or ""),
+    last = event_log.latest_card_stop_event(work_id, card_id)
+    with _halt_cache_lock:
+        if key in _HALTED_LOADED:
+            return
+        if last and last.get("type") == "card_halted":
+            data = last.get("data")
+            if not isinstance(data, dict):
+                data = {}
+            _HALTED.setdefault(key, {
+                "reason": str(data.get("reason") or ""),
+                "by": str(data.get("by") or ""),
+                "ts": str(data.get("ts") or last.get("ts") or ""),
             })
-    except Exception as exc:  # noqa: BLE001 重建失败不阻断（标记集可能不全）
-        logger.warning("[control] 停止标记重建失败 work=%s: %s", work_id, exc)
+        _HALTED_LOADED.add(key)
 
 
 def halt(work_id: str, card_id: str, reason: str = "", by: str = "") -> dict[str, Any]:
     """记录停止意图并取消本卡当轮，调用方可用 stop_auto 关闭续轮。"""
     from datetime import datetime, timezone, timedelta
-    _HALTED[(work_id, card_id)] = {
+    key = (work_id, card_id)
+    entry = {
         "reason": str(reason or ""),
         "by": str(by or ""),
         "ts": datetime.now(timezone(timedelta(hours=8))).isoformat(),
     }
-    _emit_halt(work_id, card_id, "card_halted", dict(_HALTED[(work_id, card_id)]))
+    with _halt_cache_lock:
+        _HALTED[key] = entry
+        _HALTED_LOADED.add(key)
+    _emit_halt(work_id, card_id, "card_halted", dict(entry))
     # [席位会话 2026-11-18 · 一卡多会话] 卡级停＝所有会话一起停：附加会话
     # （card@N）有独立回合锁/停止登记，逐个 request_stop；返回形状保持
     # 单会话契约，附加停的会话键进 sessions_stopped（附加键不破坏既有）。
@@ -142,8 +127,11 @@ def halt(work_id: str, card_id: str, reason: str = "", by: str = "") -> dict[str
 def unhalt(work_id: str, card_id: str, by: str = "", via: str = "") -> bool:
     """解除停止标记(用户直接发话/resume_child/续派时)。返回是否原本在停。
     真在停才落 card_unhalted——对本来没停的卡不造「解除」假象。"""
-    _rebuild_halted(work_id)
-    entry = _HALTED.pop((work_id, card_id), None)
+    key = (work_id, card_id)
+    if key not in _HALTED_LOADED:
+        _rebuild_halted(work_id, card_id)
+    with _halt_cache_lock:
+        entry = _HALTED.pop(key, None)
     if entry is not None:
         _emit_halt(work_id, card_id, "card_unhalted", {
             "by": str(by or ""), "via": str(via or ""),
@@ -156,8 +144,8 @@ def unhalt(work_id: str, card_id: str, by: str = "", via: str = "") -> bool:
 def is_halted(work_id: str, card_id: str) -> Optional[dict[str, Any]]:
     """该卡是否处于强制停止态(返回标记详情;None=未停)。"""
     key = (work_id, card_id)
-    if key not in _HALTED:
-        _rebuild_halted(work_id)
+    if key not in _HALTED_LOADED:
+        _rebuild_halted(work_id, card_id)
     return _HALTED.get(key)
 
 #: 停止信号的**可等待**形态（key=(work_id, card_id)）。

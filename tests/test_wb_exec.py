@@ -547,7 +547,7 @@ def test_repo_config_shape_is_valid(monkeypatch):
     expected_order = [
         'wb-devin:swe-2-flash-max',
         'wb-cn:hy4flash-free',
-        'wb-intl:hy4flash-free',
+        'wb-intl:deepseek-v4.1-flash',
         'wb-oc:big-pickle',
         'wb-oc:deepseek-v4.1-flash-free',
         'wb-oc:flint-40b-free',
@@ -559,11 +559,15 @@ def test_repo_config_shape_is_valid(monkeypatch):
         'wb-oc:seaglass-alpha-free',
         'wb-cc:recursive/flint-v1.0:free',
         'wb-cc:stealth/glyph-cluster:free',
-        'wb-intl:hy4flash',
         'wb-cn:hy4flash',
     ]
     order = sorted(prios.items(), key=lambda kv: kv[1])
     assert [k for k, _ in order] == [k for k in expected_order if k in prios]
+    for executor in cfg.executors:
+        if executor.cli_wsl:
+            assert f"{executor.id}:{executor.cli_probe_model}" in prios, (
+                f"{executor.id} 的启动探针应使用已登记的候选模型"
+            )
     # ★★ **接线守卫**：oc 候选必须同步进 `oc_models`，否则 `_run_opencode`
     #   会把不在清单里的模型**强制换成 `oc_models[0]`**（＝flint）⇒ 新档白加。
     oc_ex = cfg.executor("wb-oc")
@@ -575,7 +579,9 @@ def test_repo_config_shape_is_valid(monkeypatch):
         assert not model.startswith("custom-local:"), f"表里不许有付费端点: {key}"
         assert model not in ("fast-model", "balanced-model", "deep-model"), key
     # ★ 已下架 / 已不免费 / 已不可用的档，一律不许再在表里
-    assert "wb-intl:deepseek-v4.1-flash" not in weights   # 已不免费（客户端实测扣 1462）
+    # 2026-12-03 更正：intl 客户端新促销 deepseek-v4.1-flash-free-now（factor=0、
+    # validUntil=2026-12-15）＋标价 x0.00 ⇒ 已恢复免费，进表 p35。
+    # 旧的「扣 1462」是 10-29 旧账号时代的账单，不再适用。
     assert "wb-cn:step-5-preview" not in weights          # 已不免费
     assert "wb-cc:inclusionai/ling-3.1-flash-1019:free" not in weights  # 11-07 上游已下架
     assert "wb-intl:step-5-preview" not in weights       # 已下架
@@ -884,7 +890,7 @@ async def test_bridge_feeds_recent_tool_calls_to_workbuddy(work, wb_cfg,
 
 
 @pytest.mark.asyncio
-async def test_bridge_auth_required_falls_back_without_retrying(work, wb_cfg,
+async def test_bridge_auth_required_stops_without_retrying(work, wb_cfg,
                                                               fake_gw, monkeypatch):
     """**账号未登录** ⇒ 不重试同一路、**让路下一优先级**、且**故障局部化**。
 
@@ -927,14 +933,12 @@ async def test_bridge_auth_required_falls_back_without_retrying(work, wb_cfg,
                                  content="干活")
     st.pair_id = "pair-auth"
     outcome = await bridge.maybe_delegate(st)
-    # ★★ **11-04 新语义**：鉴权失败 ⇒ **让路下一优先级** ⇒ 这张卡**没死**
-    #   （表里还有 hy3 ⇒ 接着干 ⇒ 整条链都用尽才回落系统模型＝花钱）
-    assert outcome is not None, "鉴权失败后应让路下一优先级接着干，不是整卡回落系统模型"
+    assert outcome.kind == "error"
+    assert "Authentication required" in st.error
     models = [v for _, c, v in fake_gw.set_config if c == "model"]
     # ① **同一个候选只试一次**（没走 3 次重连）
     assert models.count("custom-local:deepseek-v4-pro") == 1, models
-    # ①' 让路后落在**表里的下一级**（hy3），不是表外付费模型
-    assert "hy3" in models, models
+    assert "hy3" not in models, models
     # [故障局部化 2026-10-23 实跑教训] 鉴权失败**只影响这一张卡**：
     #   早先做成"整个执行体永久熔断"⇒ 一次瞬时故障（网关进程被回收重建的窗口期）
     #   就把**所有**卡都挡住 ⇒ 整条通道瘫痪。
@@ -953,14 +957,8 @@ async def test_bridge_auth_required_falls_back_without_retrying(work, wb_cfg,
 
 
 @pytest.mark.asyncio
-async def test_fallback_is_recorded_so_card_face_is_not_a_fake_signal(
+async def test_pinned_failure_keeps_card_model_and_reports_original_error(
         work, wb_cfg, fake_gw, monkeypatch):
-    """**回落必须如实记账**（2026-10-23 19:55 用户要求"靠谱"）。
-
-    委派失败会**静默**回落系统路径 ⇒ 若卡面还显示"走 WorkBuddy"，
-    人就以为"在 WorkBuddy 上跑"——**假信号**。
-    ⇒ 回落时 ``last_routed.fallback == "system"`` ＋原因要写进覆盖行。
-    """
     from src.storage import model_override
 
     reg = bridge.get_registry()
@@ -969,19 +967,38 @@ async def test_fallback_is_recorded_so_card_face_is_not_a_fake_signal(
     _use_cli_pool(reg, monkeypatch, fake_gw, "wb-cn")
     monkeypatch.setattr(bridge, "get_registry", lambda: reg)
 
-    fake_gw.prompt_mode = "auth"          # ⇒ 鉴权失败 ⇒ 回落
+    fake_gw.prompt_mode = "auth"
     card_id = await _make_worker_card(work["work_id"])
+    old_row = model_override.get_row(work["work_id"], card_id) or {}
+    model_override.put_row(work["work_id"], card_id, {
+        **old_row, "exec_backend": "wb:wb-cn:custom-local:deepseek-v4-pro"})
     st = message_runner.RunState(work_id=work["work_id"], card_id=card_id,
                                  content="干活")
     st.pair_id = "pair-fb"
     outcome = await bridge.maybe_delegate(st)
-    assert outcome is None, "鉴权失败 ⇒ 回落系统模型"
+    assert outcome.kind == "error"
+    assert "Authentication required" in st.error
+    assert [v for _, c, v in fake_gw.set_config if c == "model"] == ["custom-local:deepseek-v4-pro"]
 
     row = model_override.get_row(work["work_id"], card_id) or {}
-    routed = row.get("last_routed") or {}
-    assert routed.get("fallback") == "system", routed
-    assert str(routed.get("reason") or ""), "必须带出原因，别让人一头雾水"
+    assert row.get("exec_backend") == "wb:wb-cn:custom-local:deepseek-v4-pro"
+    assert (row.get("last_routed") or {}).get("fallback") is None
     fake_gw.prompt_mode = "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["auto", "wb:wb-cn:hy3"])
+async def test_selected_backend_reports_disabled_without_using_system(work, wb_cfg, monkeypatch, backend):
+    from src.storage import model_override
+
+    card_id = await _make_worker_card(work["work_id"])
+    model_override.put_row(work["work_id"], card_id, {
+        "exec_backend": backend, "model": "system-model"})
+    monkeypatch.setattr(wb_switch, "is_enabled", lambda: False)
+    state = message_runner.RunState(work_id=work["work_id"], card_id=card_id, content="执行归档")
+    outcome = await bridge.maybe_delegate(state)
+    assert outcome.kind == "error"
+    assert backend in state.error and "停用" in state.error
 
 
 @pytest.mark.asyncio
@@ -1117,19 +1134,9 @@ async def test_bridge_delegates_and_finishes_card(work, wb_cfg, fake_gw,
 
 
 @pytest.mark.asyncio
-async def test_quota_exhausted_spills_to_next_priority(work, tmp_path, fake_gw,
+async def test_quota_exhausted_stops_round_and_guides_next_initial_selection(work, tmp_path, fake_gw,
                                                        monkeypatch):
-    """★ **2026-11-04 用户令**：额度用完 ⇒ **落到下一优先级**（不是回落系统模型）。
-
-    原 2026-11-03 的机制是"**份额转移**"（hy3 权重→0、同侧 glm 拿那份权重）——
-    那是**配比**时代的做法；现在改成**优先级瀑布** ⇒ 语义变成
-    **「这一级出局 ⇒ 流量落到表里排它后面的那一级」**。
-
-    判据（三条都要）：
-      ① 上游报 quota ⇒ 记进额度状态表 + **同一轮换到下一优先级**；
-      ② **后续所有卡都跳过这一级**（状态驱动 ⇒ 不用每次先失败一轮才换）；
-      ③ 事件可见：``wb_exec_fallback`` ＋ ``wb_exec_unavailable``。
-    """
+    """额度失败结束当前回合。下一张卡的首次选择可以跳过该额度档。"""
     from src.api.wb_exec import picker as _picker
 
     p = _wb_cfg_payload(
@@ -1160,7 +1167,7 @@ async def test_quota_exhausted_spills_to_next_priority(work, tmp_path, fake_gw,
                                  content="干活")
     st.pair_id = "pair-quota"
 
-    # 第一次 prompt 报 quota，第二次（换模型后）成功
+    # 第一张卡报 quota，第二张卡凭新的额度事实初选下一档。
     calls = {"n": 0}
     orig = FakeAcpGateway._stream
 
@@ -1175,14 +1182,14 @@ async def test_quota_exhausted_spills_to_next_priority(work, tmp_path, fake_gw,
 
     try:
         outcome = await bridge.maybe_delegate(st)
-        assert outcome is not None, "quota 后应换下一优先级继续干，而不是回落"
-        # ① 换到**下一优先级**的 glm-5.3-flash
+        assert outcome.kind == "error"
+        assert "Quota exceeded" in st.error
         models = [v for _, c, v in fake_gw.set_config if c == "model"]
-        assert "glm-5.3-flash" in models, models
+        assert models == ["hy3"]
         # ③ 事件可见
         types = [e.get("type") for e in
                  event_stream.journal_of(work["work_id"], card_id)]
-        assert "wb_exec_fallback" in types, types
+        assert "wb_exec_fallback" not in types, types
         assert "wb_exec_unavailable" in types, types
         # ① 额度状态登记了
         assert reg.is_exhausted("wb-cn", "hy3"), reg.exhausted_snapshot()
@@ -1206,19 +1213,9 @@ async def test_quota_exhausted_spills_to_next_priority(work, tmp_path, fake_gw,
 
 
 @pytest.mark.asyncio
-async def test_auth_failure_spills_to_next_priority(work, tmp_path, fake_gw,
+async def test_auth_failure_keeps_first_model(work, tmp_path, fake_gw,
                                                     monkeypatch):
-    """★★ **2026-11-04 生产现场**：鉴权失败 ⇒ **让路下一优先级**，不是整卡失败。
-
-    现场：Devin 服务端短暂拒会话（CLI 报 ``Not logged in``）⇒ 每张卡被派给
-    Devin ⇒ 每次 7 秒后失败 ⇒ **整张卡直接死**（18:00-18:02 连续 28 次）
-    ⇒ 白等 + 拿不到活。
-
-    ⇒ 纪律跟「额度尽」**同一条**：**这一级出局 ⇒ 流量落下一级**，
-      整条链都用尽才回落系统模型（＝花钱）。
-    ⇒ 同时**仍然不做全局熔断**（10-23 教训：一次鉴权失败不许瘫掉整条通道）
-      ⇒ 下一张卡还会再试它（能自愈）。
-    """
+    """存在备用候选时，已发请求的鉴权失败仍以原模型和原因收口。"""
     from src.api.wb_exec import picker as _picker
 
     p = _wb_cfg_payload(
@@ -1261,13 +1258,13 @@ async def test_auth_failure_spills_to_next_priority(work, tmp_path, fake_gw,
 
     try:
         outcome = await bridge.maybe_delegate(st)
-        # ★ 核心判据：**这张卡没死**（鉴权失败 ⇒ 让路 ⇒ 换下一优先级接着干）
-        assert outcome is not None, "鉴权失败后应换下一优先级继续干，而不是整卡失败"
+        assert outcome.kind == "error"
+        assert "Authentication required" in st.error
         models = [v for _, c, v in fake_gw.set_config if c == "model"]
-        assert "glm-5.3-flash" in models, models
+        assert models == ["hy3"]
         types = [e.get("type") for e in
                  event_stream.journal_of(work["work_id"], card_id)]
-        assert "wb_exec_fallback" in types, types
+        assert "wb_exec_fallback" not in types, types
         assert "wb_exec_unavailable" in types, types
     finally:
         wb_config.reset_cache()
@@ -1275,9 +1272,9 @@ async def test_auth_failure_spills_to_next_priority(work, tmp_path, fake_gw,
 
 
 @pytest.mark.asyncio
-async def test_bridge_quota_falls_back_to_hy3(work, wb_cfg, fake_gw,
+async def test_bridge_quota_preserves_original_model(work, wb_cfg, fake_gw,
                                               monkeypatch):
-    """上游额度耗尽 ⇒ fallback 到 hy3（先同侧）。"""
+    """上游额度耗尽时，只发送过最先选中的模型。"""
     reg = bridge.get_registry()
     from src.api.wb_exec.registry import GatewayProcess
     from src.api.wb_exec.config import Executor
@@ -1289,7 +1286,7 @@ async def test_bridge_quota_falls_back_to_hy3(work, wb_cfg, fake_gw,
                                  content="干活")
     st.pair_id = "pair-002"
 
-    # 第一次 prompt 报 quota，第二次（换模型后）成功
+    # 模拟另一个候选可用，仍只允许发出一次请求。
     calls = {"n": 0}
     orig = FakeAcpGateway._stream
 
@@ -1303,25 +1300,19 @@ async def test_bridge_quota_falls_back_to_hy3(work, wb_cfg, fake_gw,
     monkeypatch.setattr(FakeAcpGateway, "_stream", patched)
 
     outcome = await bridge.maybe_delegate(st)
-    assert outcome is not None
+    assert outcome.kind == "error"
+    assert "Quota exceeded" in st.error
     models = [v for _, c, v in fake_gw.set_config if c == "model"]
-    assert "hy3" in models, models
+    assert models == ["custom-local:deepseek-v4-pro"]
     journal = event_stream.journal_of(work["work_id"], card_id)
-    assert "wb_exec_fallback" in [e.get("type") for e in journal]
+    assert "wb_exec_fallback" not in [e.get("type") for e in journal]
 
 
 # ===================================================================== 2026-10-23 校正
 @pytest.mark.asyncio
-async def test_model_unavailable_switches_candidate(work, wb_cfg, fake_gw,
+async def test_reported_model_unavailable_stops_attempt(work, wb_cfg, fake_gw,
                                                    monkeypatch):
-    """**实测报"这个模型不可用" ⇒ 换一个候选**（不是失败，也不该白重试）。
-
-    **判据是实测错误，不是本地目录**（2026-10-23 20:45 实测更正）：
-    早先拿 ``session/load`` 的 ``availableModels`` 当目录 ⇒ 那是**被过滤过的
-    本地列表**（cn 只回 5 个，可 hy3 / step-5-preview 实测都能调）
-    ⇒ **害得国版那 30% 权重全被跳过**。
-    ⇒ 现在只有真调失败报 "Model unavailable" 才换候选。
-    """
+    """真实发起后收到模型不可用，保留原因并登记该模型状态。"""
     reg = bridge.get_registry()
     from src.api.wb_exec.registry import GatewayProcess
     from src.api.wb_exec.config import Executor
@@ -1330,7 +1321,7 @@ async def test_model_unavailable_switches_candidate(work, wb_cfg, fake_gw,
 
     # **本地目录里没有这个模型 —— 不代表它不能用**（不得据此跳过！）
     fake_gw.available_models = ["hy3"]
-    # 真调的时候报"模型不可用" ⇒ 才换候选
+    # 真调的时候报"模型不可用"，验证不会重复发送到候选。
     orig = FakeAcpGateway._stream
     calls = {"n": 0}
 
@@ -1348,11 +1339,12 @@ async def test_model_unavailable_switches_candidate(work, wb_cfg, fake_gw,
                                  content="干活")
     st.pair_id = "pair-model"
     outcome = await bridge.maybe_delegate(st)
-    assert outcome is not None, "换候选后应该能跑起来"
+    assert outcome.kind == "error"
+    assert "Model unavailable" in st.error
     models = [v for _, c, v in fake_gw.set_config if c == "model"]
-    assert len(models) >= 2, models
+    assert models == ["custom-local:deepseek-v4-pro"]
     journal = event_stream.journal_of(work["work_id"], card_id)
-    assert "wb_exec_fallback" in [e.get("type") for e in journal]
+    assert "wb_exec_fallback" not in [e.get("type") for e in journal]
     # **实测不可用的模型要记下来** ⇒ 以后不再选它（按状态判定）
     assert reg.model_unavailable("wb-cn", models[0]) is True
     fake_gw.prompt_mode = "ok"
@@ -1465,12 +1457,9 @@ async def test_resume_reuses_session_after_transport_failure(
 
 
 @pytest.mark.asyncio
-async def test_resume_exhausted_must_switch_and_not_end(
+async def test_resume_exhausted_preserves_route_and_original_failure(
         work, wb_cfg, fake_gw, monkeypatch):
-    """★ 2026-11-06 用户令：「重试三次不是问题，是你重试三次后就结束了，不换人」。
-
-    同一路续跑 3 次仍不成 ⇒ **必须换下一家继续干**，不许抛异常回落系统模型。
-    """
+    """传输失败时允许原执行体续跑，预算用完后显示原路由和错误。"""
     reg = bridge.get_registry()
     _use_cli_pool(reg, monkeypatch, fake_gw, "wb-cn")
     monkeypatch.setattr(bridge, "get_registry", lambda: reg)
@@ -1481,7 +1470,7 @@ async def test_resume_exhausted_must_switch_and_not_end(
     async def patched(self, body):
         if str(body.get("method")) == "session/prompt":
             calls["n"] += 1
-            # 第 1 次 + 续跑 3 次都连不上；第 5 次是换人后的那一家
+            # 原路由的四次调用均失败。
             self.prompt_mode = "transport" if calls["n"] <= 4 else "ok"
         async for chunk in orig(self, body):
             yield chunk
@@ -1492,44 +1481,39 @@ async def test_resume_exhausted_must_switch_and_not_end(
                                  content="干活")
     st.pair_id = "pair-resume-exhausted"
     outcome = await bridge.maybe_delegate(st)
-    assert outcome is not None                       # 没有「就结束了」
+    assert outcome.kind == "error"
+    assert "wb-cn/custom-local:deepseek-v4-pro" in st.error
     journal = event_stream.journal_of(work["work_id"], card_id)
     kinds = [e.get("type") for e in journal]
     assert kinds.count("wb_exec_resume") == 3, kinds  # 三次重试保留了
-    assert "wb_exec_fallback" in kinds, kinds          # 用完必须换人
-    assert calls["n"] == 5                            # 换人后一次干成
-    # ★ 记账回归钉（2026-11-06 修）：早先先赋值后 emit ⇒ 事件里
-    #   from==to、reason 是「续跑 -1 次」⇒ 留痕全错。
-    fb = [e for e in journal if e.get("type") == "wb_exec_fallback"]
-    assert fb, kinds
-    for e in fb:
-        d = e.get("data") or {}
-        assert d.get("from") and d.get("from") != d.get("to"), d
-        assert "-1 次" not in str(d.get("reason")), d
-        assert "3 次" in str(d.get("reason")), d      # max_resume=3 ⇒ 实跑 3 次
+    assert "wb_exec_fallback" not in kinds
+    assert calls["n"] == 4
+    assert set(v for _, c, v in fake_gw.set_config if c == "model") == {"custom-local:deepseek-v4-pro"}
 
 
 @pytest.mark.asyncio
-async def test_chain_rewinds_instead_of_ending(
+async def test_late_connection_failure_cannot_reselect_after_initial_send(
         work, wb_cfg, fake_gw, monkeypatch):
-    """★ 链**不是一次性的**：一轮扫完回到链头再扫，一直换到能干成为止。
-
-    病根：``chain_idx`` 只前进不回头 ⇒ 槽满/额度尽这些会变的状态也会把一格
-    永久吃掉 ⇒ 链耗光后 ``_advance`` 必然 None ⇒ 整卡结束。
-    """
+    """已发起的回合遇到后续连接故障时，候选初选链不再参与。"""
     reg = bridge.get_registry()
     _use_cli_pool(reg, monkeypatch, fake_gw, "wb-cn")
     monkeypatch.setattr(bridge, "get_registry", lambda: reg)
 
     calls = {"n": 0}
     orig = FakeAcpGateway._stream
+    original_acquire = reg.acquire
+
+    async def acquire(executor, cwd, model):
+        if calls["n"]:
+            raise RuntimeError("续跑连接失败")
+        return await original_acquire(executor, cwd, model)
+
+    monkeypatch.setattr(reg, "acquire", acquire)
 
     async def patched(self, body):
         if str(body.get("method")) == "session/prompt":
             calls["n"] += 1
-            # 第一档 4 次（1+续跑3）、第二档 4 次 ⇒ 链扫完一轮；
-            # 第 9 次是「回到链头重扫」后才有的机会
-            self.prompt_mode = "transport" if calls["n"] <= 8 else "ok"
+            self.prompt_mode = "transport"
         async for chunk in orig(self, body):
             yield chunk
 
@@ -1539,10 +1523,11 @@ async def test_chain_rewinds_instead_of_ending(
                                  content="干活")
     st.pair_id = "pair-chain-rewind"
     outcome = await bridge.maybe_delegate(st)
-    assert outcome is not None                       # 链扫完也没有结束
+    assert outcome.kind == "error"
+    assert "续跑连接失败" in st.error
     kinds = [e.get("type") for e in event_stream.journal_of(work["work_id"], card_id)]
-    assert "wb_exec_fallback" in kinds, kinds
-    assert calls["n"] == 9                            # 回头重扫那一轮干成了
+    assert "wb_exec_fallback" not in kinds
+    assert calls["n"] == 1
 
 
 # ===================================================================== 并行派发
@@ -1849,7 +1834,7 @@ async def test_exec_backend_endpoint_get_and_put(work, client, wb_cfg):
     from src.storage import model_override
     card_id = await _make_worker_card(work["work_id"])
     wid = work["work_id"]
-    # 该卡原本有模型覆盖（model + fallbacks + bindings）——PUT 只能改 exec_backend
+    # PUT 只改 exec_backend，保留主模型和明示的角色绑定。
     model_override.put_row(wid, card_id, {
         "model": "some-model",
         "fallbacks": ["other-model"],
@@ -1880,7 +1865,7 @@ async def test_exec_backend_endpoint_get_and_put(work, client, wb_cfg):
     row = model_override.get_row(wid, card_id)
     assert row["exec_backend"] == "system"
     assert row["model"] == "some-model"
-    assert row["fallbacks"] == ["other-model"]
+    assert "fallbacks" not in row
     assert row["bindings"] == {"execute": "x-model"}
 
     # 非法值被拒
@@ -2240,7 +2225,8 @@ async def test_hang_resets_then_upgrades(work, tmp_path, fake_gw, monkeypatch):
                                  content="干活")
     st.pair_id = "pair-hang"
     outcome = await bridge.maybe_delegate(st)
-    assert outcome is None, "升级失败 ⇒ 回落系统模型（on_unavailable=fallback_system）"
+    assert outcome.kind == "error"
+    assert "死挂重连" in st.error
 
     resumes = [e for e in events if e["type"] == "wb_exec_resume"]
     assert len(resumes) == 2, [e["type"] for e in events]
@@ -2306,6 +2292,7 @@ async def test_queue_reselect_switches_executor(work, tmp_path, fake_gw,
     fbs = [e for e in journal if e.get("type") == "wb_exec_fallback"]
     assert any("改道" in str((e.get("data") or {}).get("reason") or "")
                for e in fbs), fbs
+    assert all(e["data"]["before_model_request"] for e in fbs)
     models = [str((e.get("data") or {}).get("executor")) for e in journal
               if e.get("type") == "wb_exec_model"]
     assert models and models[-1] == "wb-intl", models

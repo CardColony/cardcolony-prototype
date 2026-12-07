@@ -445,7 +445,7 @@ def test_block3_no_gate_in_chain():
 #: [事实分层 2026-11-01 · t27-3] _SEC_CARDMSG 语义修正 ⇒ BASE_PROMPT 文本变更，
 #: 指纹随之更新。**这条断言的意义是「片段拼装 == 整体渲染」**，不是"文本永不改"。
 #: （常量沿用原名 T22_1_* 属历史遗留；基线就是当前版本，每次升版本同步换指纹。）
-BASE_PROMPT_SHA256 = "9650dcfecf56782ddc94d3d62999d939f4a3a75df5b8a24d3e987ecb7d2c7094"
+BASE_PROMPT_SHA256 = "fa421a8785377e19865697c3529f2dd16c93b24e8f5fc8b3b74180b87f365382"
 
 #: auto 版工具清单必须**逐件在册**（块0.4 硬判据 4）。
 #: [事实分层 2026-11-01] 清单与现行 _SEC_TOOLS_AUTO 实读对齐：
@@ -477,11 +477,6 @@ async def test_block4_normal_toolface_unchanged(typed_registry, work):
     """硬判据1：非 auto 卡工具面无 update_goal；create_card 参数＝三参＋mission（2026-10-21 加）。"""
     wid, root = work["work_id"], work["work_card_id"]
     a = await _mk(wid, "甲", root)
-    # [需求文档生命周期 2026-10-28] 子卡要有正稿才拿得到派工三件；本用例要验
-    # create_card 的参数形状，故先把它标成已定稿。
-    await card_store.update_card(wid, a,
-                                 {"requirements": "R1 需求",
-                                  "requirements_state": "approved"}, "测试：定稿")
     cards = card_tools._collect_card_meta(wid)
     tools = card_tools.build_tool_schemas(card_id=a, work_id=wid, cards=cards)
     names = [t["name"] for t in tools]
@@ -617,14 +612,14 @@ def test_block4_prompt_version_and_section():
     [回灌 5700 §十 版本号推进表] auto-t1＝块0.4 初版；auto-t2＝G2（自主通信
     两件进 auto 面）；auto-t3＝G4（协作协议两条义务式规则）。
     """
-    assert prompts.BASE_PROMPT_VERSION == "t27-19"
-    assert prompts.AUTO_BASE_PROMPT_VERSION == "auto-t36"
+    assert prompts.BASE_PROMPT_VERSION == "t27-20"
+    assert prompts.AUTO_BASE_PROMPT_VERSION == "auto-t37"
     assert "## 自动模式" not in prompts.BASE_PROMPT
     assert "## 自动模式" in prompts.AUTO_BASE_PROMPT
 
 
 def test_block4_tool_table_and_registry():
-    assert card_tools.TOOL_TABLE_VERSION == "tools-tc-33"  # [2026-11-20] memory_expand section/revision/cursor
+    assert card_tools.TOOL_TABLE_VERSION == "tools-tc-35"
     assert "update_goal" in card_tools.TOOL_REGISTRY
     assert card_tools.TOOL_SWITCH["update_goal"] == policy.SWITCH_PLAN
     assert "update_goal" in card_tools.AUTO_ONLY_TOOLS
@@ -672,7 +667,7 @@ def test_rework_1_base_prompt_byte_identical_to_baseline():
 
 def test_rework_2_versions():
     """BASE_PROMPT_VERSION 不动；AUTO_BASE_PROMPT_VERSION 存在且非空。"""
-    assert prompts.BASE_PROMPT_VERSION == "t27-19"
+    assert prompts.BASE_PROMPT_VERSION == "t27-20"
     assert isinstance(prompts.AUTO_BASE_PROMPT_VERSION, str)
     assert prompts.AUTO_BASE_PROMPT_VERSION.strip()
 
@@ -1127,8 +1122,8 @@ def test_auto_prompt_version_after_p7():
     [事实分层 2026-11-01] 两版同批推进 ⇒ t27-3 / auto-t20。
     """
     from src.api import prompts
-    assert prompts.BASE_PROMPT_VERSION == "t27-19"
-    assert prompts.AUTO_BASE_PROMPT_VERSION == "auto-t36"
+    assert prompts.BASE_PROMPT_VERSION == "t27-20"
+    assert prompts.AUTO_BASE_PROMPT_VERSION == "auto-t37"
 
 
 async def _async_noop(*a, **kw):

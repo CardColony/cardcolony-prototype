@@ -116,8 +116,7 @@ def test_b8_manifest(sandbox):
 # ================================================================ §二.1 同跳重试预算（优先）
 async def _budget_group(sandbox, monkeypatch, group: str,
                         *, env_on: bool, budget_limit=None):
-    """同剧本两组：两座连续 503。A＝无预算旧乘法；B＝HopBudget 共额。"""
-    from outbound_probe import OutboundRecorder
+    """同一指定座连续 503。A 无预算对象。B 受 HopBudget 限制。"""
     from src.api import model_service
     from src.model_gateway.hop_budget import HopBudget
     from test_batch5_cost_coordination import _SendProbe
@@ -147,43 +146,41 @@ async def _budget_group(sandbox, monkeypatch, group: str,
 
 @pytest.mark.asyncio
 async def test_item_retry_budget(sandbox, monkeypatch):
-    """两座连续 503：A 旧乘法 6 次出站；B 额度 3＝A→A→B 共 3 次，两座并列。
+    """指定座连续 503：A 出站 3 次，B 按预算出站 2 次。
     另验：401 确定性拒绝零重发、断连记尝试未确认、下一逻辑跳独立额度。"""
     from outbound_probe import OutboundRecorder, sse, frame_text, frame_finish
     from src.api import model_service
     from src.model_gateway.hop_budget import HopBudget
 
-    # —— A：关态（无预算对象）旧乘法 ——
+    # —— A：指定座的重试上限 ——
     da, pa, _ra, ta = await _budget_group(sandbox, monkeypatch, "A", env_on=False)
     # 业务事实同构登记（两侧同结局）：全部 503、零交付——同一业务结果
     cl.note_outcome(task=ta, kind="business_receipt", status="failed",
                     reply_delivered=False, effects=[],
                     acceptance={"reason": "all_503", "sends": len(pa.requests)})
     rows_a, rep_a = _settle(da, {"probe_sends": len(pa.requests),
-                                 "expected": "3 attempts × 2 seats = 6"})
+                                 "expected": "3 attempts on selected seat"})
     t_a = _one_task(rep_a)
-    assert len(pa.requests) == 6
-    assert t_a["attempts"] == 6 and t_a["sent_confirmed"] == 6
-    assert sorted(t_a["seats"]) == ["ds-v41-flash-eco-amr",
-                                    "ds-v41-flash-eco-amr2"]
+    assert len(pa.requests) == 3
+    assert t_a["attempts"] == 3 and t_a["sent_confirmed"] == 3
+    assert t_a["seats"] == ["ds-v41-flash-eco-amr"]
     assert t_a["terminal_frames"] == 0
-    assert sum(t_a["failures"].values()) == 6
+    assert sum(t_a["failures"].values()) == 3
 
-    # —— B：开态预算共享 ——
+    # —— B：指定座受预算限制 ——
     db, pb, rb, tb = await _budget_group(sandbox, monkeypatch, "B",
-                                         env_on=True, budget_limit=3)
+                                         env_on=True, budget_limit=2)
     cl.note_outcome(task=tb, kind="business_receipt", status="failed",
                     reply_delivered=False, effects=[],
                     acceptance={"reason": "all_503", "sends": len(pb.requests)})
     rows_b, rep_b = _settle(db, {"probe_sends": len(pb.requests),
                                  "budget_report": rb})
     t_b = _one_task(rep_b)
-    assert len(pb.requests) == 3
-    assert rb["used"] == 3
-    assert rb["seats"] == ["ds-v41-flash-eco-amr", "ds-v41-flash-eco-amr2"]
-    assert t_b["attempts"] == 3 and t_b["sent_confirmed"] == 3
-    assert sorted(t_b["seats"]) == ["ds-v41-flash-eco-amr",
-                                    "ds-v41-flash-eco-amr2"]
+    assert len(pb.requests) == 2
+    assert rb["used"] == 2
+    assert rb["seats"] == ["ds-v41-flash-eco-amr"]
+    assert t_b["attempts"] == 2 and t_b["sent_confirmed"] == 2
+    assert t_b["seats"] == ["ds-v41-flash-eco-amr"]
 
     # —— B 附：401 确定性拒绝零重发 ——
     from test_batch5_cost_coordination import _SendProbe

@@ -1,12 +1,9 @@
 # -*- coding: utf-8 -*-
-"""模型选择（收拢后）：pick_model / resolve_model 回落语义（经 gateway.config 同源读）。
+"""模型选择经 gateway.config 同源读取角色绑定与未绑定角色的默认值。
 
-收拢后无 model_pick.json——读取源是 gateway.config.bindings。用 stub gateway
-控制 bindings/models/system，测：命中放行 / 未命中回落 / 非法值回落 / 缺键集回落。
+显式绑定始终保留原值，由调用入口报告不可用的模型。未绑定角色使用默认设置。
 """
 from __future__ import annotations
-
-import logging
 
 from src.api import model_service
 from src.thinkchain import model_pick
@@ -34,12 +31,10 @@ def test_resolve_model_legal(monkeypatch):
     assert model_pick.resolve_model("synthesize") == "backup"
 
 
-def test_resolve_model_illegal_falls_back(monkeypatch, caplog):
-    """非法模型名（不在 models 键集）→ 回落 default_model + warning。"""
+def test_resolve_model_keeps_binding_even_when_seat_is_missing(monkeypatch):
+    """运行中的目录落后时仍按保存值调用，错误应指向这个座位。"""
     _stub_gateway(monkeypatch, {"synthesize": "no_such_seat"})
-    with caplog.at_level(logging.WARNING, logger="thinkchain.model_pick"):
-        assert model_pick.resolve_model("synthesize") == "main"
-    assert any("非法" in r.getMessage() for r in caplog.records)
+    assert model_pick.resolve_model("synthesize") == "no_such_seat"
 
 
 def test_resolve_model_missing_falls_back(monkeypatch):

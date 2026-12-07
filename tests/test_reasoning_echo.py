@@ -116,7 +116,7 @@ def test_no_name_substring_guessing_left():
 #: 改这个集合＝改「哪些端点强制要求回传思考」，必须是实测过的决定。
 EXPECTED = {
     "ds-v4-flash-volc", "ds-flash-official",
-    "ds-v41-flash-aliyun", "ds-v4-flash-aliyun",
+    "ds-v41-flash-aliyun",  # ds-v4-flash-aliyun 2026-12-03 用户令下架
     "deepseek-pro", "deepseek-v41-flash", "deepseek-v4-flash",
     "cmd-ds-v41-flash", "cmd-beam-free",
     # [2026-10-25 用户令] 方舟 coding 端点新增两席（同端点同纪律）

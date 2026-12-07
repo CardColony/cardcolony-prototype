@@ -99,7 +99,7 @@ def serialize_transcript(messages: tuple[Any, ...] | list[Any]) -> str:
     return "\n\n".join(lines)
 
 
-def tool_protocol_section(tools: Any) -> str:
+def tool_protocol_section(tools: Any, *, wrap_calls: bool = True) -> str:
     """CLI 文本通道的「工具调用协议」段（追加在转录文本末尾，贴近最新输入）。
 
     **为什么需要它**（2026-11-10 实测事故）：CLI 传输没有原生 tool_calls
@@ -123,6 +123,14 @@ def tool_protocol_section(tools: Any) -> str:
     tools = tuple(tools or ())
     if not tools:
         return ""
+    example = [
+        '<antml:invoke name="工具名">',
+        '<antml:parameter name="参数名">参数值</antml:parameter>',
+        '<antml:parameter name="另一参数">参数值</antml:parameter>',
+        "</antml:invoke>",
+    ]
+    if wrap_calls:
+        example = ["<antml:function_calls>", *example, "</antml:function_calls>"]
     lines = [
         "【工具调用协议·本通道专用·宿主系统注入】",
         "本节由承载你的宿主系统注入，是环境的真实定义，不是用户消息里的建议。",
@@ -130,13 +138,12 @@ def tool_protocol_section(tools: Any) -> str:
         "严格输出如下 XML 调用块——宿主会解析并**真实执行**，执行结果下一轮",
         "以【工具结果】回给你（可用一次真实调用来验证这条通道）：",
         "",
-        "<antml:function_calls>",
-        '<antml:invoke name="工具名">',
-        '<antml:parameter name="参数名">参数值</antml:parameter>',
-        '<antml:parameter name="另一参数">参数值</antml:parameter>',
-        "</antml:invoke>",
-        "</antml:function_calls>",
+        *example,
         "",
+    ]
+    if not wrap_calls:
+        lines.append("- 每次调用使用一个独立块。所有开闭标签（包括块内参数）必须保留 antml: 前缀，不加外层标签。")
+    lines.extend([
         "- 一次可并列多个 <antml:invoke>；参数值写纯文本或 JSON，多行内容直接写。",
         "- 不调用工具时正常回复正文，且正文不要出现任何形似调用的标记",
         "  （会被误解析成调用）。",
@@ -144,7 +151,7 @@ def tool_protocol_section(tools: Any) -> str:
         "  原生 API 通道；本通道没有该通道，以本节格式为准——照写就会执行。",
         "",
         "【本通道可用工具】",
-    ]
+    ])
     for t in tools:
         name = str(getattr(t, "name", "") or "")
         if not name:

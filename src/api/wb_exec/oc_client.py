@@ -27,6 +27,11 @@ FULL_ALLOW_PERMISSION = [{"permission": "*", "pattern": "*", "action": "allow"}]
 class OcError(RuntimeError):
     """opencode 调用失败。"""
 
+    def __init__(self, message: str, *, status: int = 0, retry_after: str = "") -> None:
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
 
 def _q(directory: str) -> str:
     """目录走 **query**（body 里写会被忽略 ⇒ 用 server 启动目录）。"""
@@ -74,7 +79,8 @@ class OcClient:
         raw = resp.read()
         if resp.status_code >= 400:
             raise OcError(f"{method} {path} → HTTP {resp.status_code}: "
-                          f"{raw.decode('utf-8', 'replace')}")
+                          f"{raw.decode('utf-8', 'replace')}",
+                          status=resp.status_code, retry_after=resp.headers.get("Retry-After", ""))
         try:
             return resp.status_code, json.loads(raw) if raw else {}
         except Exception:

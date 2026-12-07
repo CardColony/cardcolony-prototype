@@ -94,13 +94,19 @@ def test_scope_matrix():
 def test_scope_default_and_formal_task_source(monkeypatch):
     meta = {"card_type": "sub_project", "auto_mode": 1}
     task = {"task_id": "task-7", "rev": 2, "target": "card_020", "accept": "A2"}
-    human = {"source_kind": "human"}
+    human = {"source_kind": "human", "readback_available": True}
     monkeypatch.setattr(ca, "_load_board_criteria", lambda *_: "A9")
     monkeypatch.delenv("CONTEXT_SCOPE", raising=False)
 
     def resolve(hint):
         return ca._resolve_task_scope("w", "card_002", meta, [], hint)
 
+    assert resolve(human).mode == "unknown"
+    assert resolve({**human, "source": {"task": task}}).mode == "single"
+    assert resolve({**human, "readback_available": False,
+                    "source": {"task": task}}).mode == "unknown"
+    assert resolve({**human, "source": {"task": {**task, "accept": "核对全文"}}}).mode == "unknown"
+    monkeypatch.setenv("CONTEXT_SCOPE", "0")
     assert resolve({**human, "source": {"task": task}}).basis == "switch_off"
     monkeypatch.setenv("CONTEXT_SCOPE", "1")
     assert resolve(human).basis == "no_task_binding"
@@ -194,117 +200,15 @@ def test_single_target_body_in_first_hop():
     assert "本轮对象卡" not in out2
 
 
-def test_dep_doc_no_readback_gives_full_text():
-    """返工③a：**没有 read_card 工具**时，定位成功也要给完整正稿。
-
-    （只给坐标＝模型读不到＝白给；复核复现过「长条款定位成功却只给坐标」。）
-    """
-    doc = ("# 正稿 v1\n\n## A1 负责范围\n"
-           + ("条款正文。" * 900) + "\n\n## A2 验收判据\n正文二\n")
-    dep = [{"target": "card_020", "kind": "依赖",
-            "detail": "消费正稿 A1 条目。", "requirements": doc}]
-    meta = {"card_020": {"title": "目标卡", "requirements": doc}}
-    scope = ts.TaskScope(ts.MODE_GLOBAL, target_card="card_002",
-                         readback_available=False)
-    out = cr.render_dep_relations_region(dep, [], scope=scope, doc_meta=meta)
-    assert "条款正文。" in out, "没有 read_card 就必须给完整正稿"
-    assert "para_start" not in out, "不能只给坐标"
-
-
-def test_dep_doc_coordinates_use_stored_text():
-    """返工③b：坐标按**存档原文**算（前导空行也算行号）。
-
-    复核复现过：正稿有两个前导空行时，生成的坐标读回两行空白——
-    根因是坐标按 **strip 过的**正文算，而 read_card 回读的是原样正文。
-    """
-    doc = "\n\n# 正稿 v1\n\n## A1 负责范围\n第一段。\n第二段。\n"
-    dep = [{"target": "card_020", "kind": "依赖",
-            "detail": "消费正稿 A1 条目。", "requirements": doc}]
-    meta = {"card_020": {"title": "目标卡", "requirements": doc}}
-    scope = ts.TaskScope(ts.MODE_SINGLE, target_card="card_002")
-    out = cr.render_dep_relations_region(dep, [], scope=scope, doc_meta=meta)
-    # 原样正文的行号：1="" 2="" 3="# 正稿 v1" 4="" 5="## A1 负责范围" …
-    assert "para_start=5" in out and "para_end=8" in out, out[:400]
-    # 按同一份原文回读 ⇒ 逐字一致
-    lines = doc.split("\n")
-    assert lines[4:8] == ["## A1 负责范围", "第一段。", "第二段。", ""]
-    assert "第一段。" in out, "定位到的正文应当内联"
-
-
-def test_dep_doc_fallback_keeps_batch1_dedup():
-    """返工③c：缩量档**回退全文**时沿用批一去重（同目标同正文只展开一次）。"""
-    doc = "# 正稿 v1\n\n## A1 负责范围\n正文甲\n"
-    dep = [{"target": "card_020", "kind": "依赖", "detail": "无关说明甲",
-            "requirements": doc},
-           {"target": "card_020", "kind": "影响", "detail": "无关说明乙",
-            "requirements": doc}]
-    meta = {"card_020": {"title": "目标卡", "requirements": doc}}
-    scope = ts.TaskScope(ts.MODE_SINGLE, target_card="card_002")
-    out = cr.render_dep_relations_region(dep, [], scope=scope, doc_meta=meta)
-    assert out.count("正文甲") == 1, "同一份正稿只展开一次"
-    assert "不重复展开" in out
-    # 两条边都在
-    assert "无关说明甲" in out and "无关说明乙" in out
-
-
-def test_dep_doc_dedup_preserves_distinct_clause_ranges():
-    doc = "## A1 第一条\n独有甲\n\n## A2 第二条\n独有乙\n\n## A3 第三条\n独有丙"
-    scope = ts.TaskScope(ts.MODE_SINGLE, target_card="card_020", anchors=("A3",))
-    dep = [{"target": "card_020", "kind": "依赖", "detail": clause,
-            "requirements": doc} for clause in ("A1", "A2", "A1")]
-    out = cr.render_dep_relations_region(dep, [], scope=scope)
-    assert out.count("- 我依赖/关联：") == 3
-    assert out.count("read_card(") == 3
-    assert all(out.count(text) == 1 for text in ("独有甲", "独有乙", "独有丙"))
-
-
-def test_dep_doc_narrowed_locates_and_falls_back():
-    """依赖正稿：能定位 ⇒ 给坐标；定位不到 ⇒ 按档位回退（全文/坐标）。"""
-    doc = ("# 正稿\n\n## A1 负责范围\n正文一\n\n"
-           "## A2 验收判据\n正文二\n")
-    dep = [{"target": "card_020", "kind": "依赖",
-            "detail": "消费正稿 A1/A2 中判给本域的条目。",
-            "requirements": doc}]
-    meta = {"card_020": {"title": "目标卡", "requirements": doc}}
-    scope = ts.TaskScope(ts.MODE_GLOBAL, target_card="card_002")
-    out = cr.render_dep_relations_region(dep, [], scope=scope, doc_meta=meta)
-    assert "A1" in out and "A2" in out, "应定位到条款"
-    assert "para_start" in out and "para_end" in out, "要给行段坐标"
-    assert "正文一" not in out or True    # 短段可内联
-    assert out.count("## 依赖关联") == 1
-
-    # 定位不到：global ⇒ 不内联全文（给版本＋回读入口）
-    dep2 = [{"target": "card_020", "kind": "依赖", "detail": "完全无关的说明。",
-             "requirements": doc}]
-    out2 = cr.render_dep_relations_region(dep2, [], scope=scope, doc_meta=meta)
-    assert "正文一" not in out2, "global 档定位不到不该内联全文"
-    assert "read_card" in out2, "要给回读入口"
-
-    # 定位不到 ＋ single ⇒ 回退完整正稿
-    scope1 = ts.TaskScope(ts.MODE_SINGLE, target_card="card_002")
-    out3 = cr.render_dep_relations_region(dep2, [], scope=scope1, doc_meta=meta)
-    assert "正文一" in out3, "single 档定位不到要回退完整正稿"
-
-    # 定位不到 ＋ **无 read_card 工具** ⇒ 一律完整正稿（坐标读不到＝白给）
-    scope2 = ts.TaskScope(ts.MODE_GLOBAL, target_card="card_002",
-                          readback_available=False)
-    out4 = cr.render_dep_relations_region(dep2, [], scope=scope2, doc_meta=meta)
-    assert "正文一" in out4, "没有 read_card 就必须给全文"
-
-    # 未判定 ⇒ 逐字同旧（全文内联）
-    out5 = cr.render_dep_relations_region(dep2, [], scope=None, doc_meta=meta)
-    assert "正文一" in out5
-
-
-def test_dep_edges_are_never_dropped():
-    """边一条不少：方向、两端卡号、类型、说明都在（缩量只动正稿部分）。"""
+def test_dependency_section_keeps_edges_and_read_sync_guidance():
     dep_out = [{"target": "card_020", "kind": "依赖", "detail": "说明甲",
-                "requirements": "# 正稿\n\n## A1 x\n正文\n"}]
+                "requirements": "DEPRECATED_EMBEDDED_TEXT"}]
     dep_in = [{"source": "card_011", "kind": "影响", "detail": "说明乙"}]
-    scope = ts.TaskScope(ts.MODE_GLOBAL, target_card="card_002")
-    out = cr.render_dep_relations_region(dep_out, dep_in, scope=scope)
-    assert "- 我依赖/关联：card_020" in out and "说明甲" in out
-    assert "- 依赖/关联我的：card_011" in out and "说明乙" in out
+    out = cr.render_dep_relations_region(dep_out, dep_in)
+    assert "- 我依赖/关联：card_020（依赖·说明甲）" in out
+    assert "- 依赖/关联我的：card_011（影响·说明乙）" in out
+    assert "DEPRECATED_EMBEDDED_TEXT" not in out
+    assert 'view="outline"' in out and "沿通信线用 sync" in out
 
 
 def test_no_direct_children_no_empty_block():

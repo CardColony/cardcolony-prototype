@@ -197,7 +197,7 @@ async def test_outbound_material_once_per_request(sandbox, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_current_card_facts_leave_shared_wire_prefix_intact(sandbox, monkeypatch):
-    """只改自己的现状，独立回合仍共享后面的正稿和依赖文档。"""
+    """本卡现状变化时，独立回合仍共享正稿，依赖说明在当轮尾部。"""
     from src.storage import card_store
 
     async def first_request(enabled, status):
@@ -221,12 +221,17 @@ async def test_current_card_facts_leave_shared_wire_prefix_intact(sandbox, monke
     for recorded, status in zip(new, ("旧版现状甲", "新版现状乙")):
         messages = recorded["body"]["messages"]
         system = messages[0]["content"]
-        assert "本卡验收正稿" in system and "上位需求正稿 v1.0" in system
+        assert "本卡验收正稿" in system and "## 依赖关联" not in system
+        assert "上位需求正稿 v1.0" not in system
         assert status not in system
         user_pos = next(i for i, m in enumerate(messages) if m["role"] == "user")
         facts = [m["content"] for m in messages[user_pos + 1:]
                  if m.get("content", "").startswith("〔当前卡现状与影子〕")]
         assert len(facts) == 1 and f"1│ {status}" in facts[0]
+        relations = [m for m in messages[user_pos + 1:]
+                     if m["content"].startswith("〔当前卡依赖关联〕")]
+        assert len(relations) == 1 and relations[0]["role"] == "system"
+        assert "消费目标卡需求文档正稿 A1/A2" in relations[0]["content"]
     print(f"当前卡现状变化，实际出站公共前缀 {old_common} B -> {new_common} B")
 
 
@@ -255,6 +260,9 @@ async def test_outbound_current_card_facts_frozen_with_edit_receipts(sandbox, mo
 
     recorder = await _run_turn(wid, card, edit_script, monkeypatch)
     assert len(recorder.requests) == 3
+    first, second, third = [r["body"]["messages"] for r in recorder.requests]
+    assert second[:len(first)] == first
+    assert third[:len(second)] == second
     snapshots = []
     for r in recorder.requests:
         messages = r["body"]["messages"]
@@ -262,6 +270,7 @@ async def test_outbound_current_card_facts_frozen_with_edit_receipts(sandbox, mo
                  if str(m.get("content", "")).startswith("〔当前卡现状与影子〕")]
         assert len(facts) == 1
         index, message = facts[0]
+        assert message["role"] == "system"
         assert all(index < i for i, m in enumerate(messages) if m.get("tool_calls"))
         snapshots.append(message)
     assert snapshots[0] == snapshots[1] == snapshots[2]
@@ -280,6 +289,32 @@ async def test_outbound_current_card_facts_frozen_with_edit_receipts(sandbox, mo
     latest = next(m["content"] for m in next_turn.requests[0]["body"]["messages"]
                   if str(m.get("content", "")).startswith("〔当前卡现状与影子〕"))
     assert "新现状标记-beta" in latest and "新笔记标记-beta" in latest
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_continuation_keeps_existing_replacement_policy_for_other_facts(large):
+    from types import SimpleNamespace
+
+    from src.api.message_runner import _continuation_facts
+
+    listing = {"role": "system", "content": "〔当前卡依赖关联〕\n旧说明"}
+    if large:
+        listing["content"] += "原文" * 3000
+    updated = {"role": "system", "content": "〔当前卡依赖关联〕\n新说明"}
+    state = SimpleNamespace(
+        first_tail_facts={"relations": [listing]},
+        sent_fact_updates={},
+    )
+    request = {"prior_messages": [listing], "refreshable_tail": {"relations": [updated]}}
+    _continuation_facts(state, request)
+    if not large:
+        assert request["prior_messages"] == [listing]
+        assert request["turn_tail"][0]["role"] == "system"
+        assert request["turn_tail"][0]["content"].startswith("〔当轮材料更新〕")
+        assert "新说明" in request["turn_tail"][0]["content"]
+    else:
+        assert request["prior_messages"] == []
+        assert request["turn_tail"] == [updated]
 
 
 def test_card_prefix_respects_render_profile_and_region_controls(sandbox):
@@ -337,25 +372,89 @@ def test_review_stage_and_cabinet_changes_keep_first_hop_system_identical(sandbo
     assert "（评审中）" in legacy["system_prompt"] and "判词乙" in legacy["system_prompt"]
 
 
+def test_changed_dependency_stays_after_reusable_history(sandbox):
+    history = [{"role": "assistant", "content": "此前核实的结果"}]
+
+    def request(detail):
+        ctx = context_regions.RegionCtx(
+            cur={"card_id": "card_source", "title": "源卡"},
+            stable_card_prefix=True,
+            dep_relations_out=[{"target": "card_neighbor", "kind": "依赖", "detail": detail}],
+        )
+        return context_regions.compose_model_context(
+            ctx, profile="main", user_content="继续", prior_messages=history)
+
+    previous = request("旧接口约定")
+    current = request("新接口约定")
+    assert current["system_prompt"] == previous["system_prompt"]
+    assert current["prior_messages"] == previous["prior_messages"] == history
+    relation = next(m for m in current["turn_tail"] if "新接口约定" in m["content"])
+    assert relation["role"] == "system"
+    assert "card_neighbor" in relation["content"]
+    assert "view=\"outline\"" in relation["content"] and "sync" in relation["content"]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("seat", ["ds-v41-flash-eco-amr", "glm-53-flash"])
+@pytest.mark.parametrize("seat", ["ds-v41-flash-eco-amr", "glm-53-flash", "kimi-k3"])
 async def test_seats_outbound_shape_and_material(sandbox, monkeypatch, seat):
-    """生产在用的 **ECO 座与 GLM 座**：出站形状对、材料各一份。"""
+    """生产在用的三种线路，首跳和续跳都按宿主身份发当轮材料。"""
     w = await _mk_world(sandbox)
     from src.storage import model_override as _mo
+    monkeypatch.setenv("KIMI_API_KEY", "stub-key-not-used")
     _mo.put_row(w["wid"], w["mid"], {"model": seat}, src="manual")
     script = TurnScript(fail_first=False)
     rec = await _run_turn(w["wid"], w["mid"], script, monkeypatch)
-    assert rec.requests, f"{seat} 没有出站记录"
+    assert len(rec.requests) == 2, f"{seat} 应出站首跳和工具续跳"
     body = rec.requests[0]["body"] or {}
     assert body.get("model"), "出站体没有 model 字段"
     assert isinstance(body.get("messages"), list) and body["messages"], "出站体没有 messages"
     # OpenAI 兼容 chat-completions 形状
     assert "stream" in body, "不是 chat-completions 形状（stream 字段缺失）"
     for r in rec.requests:
-        joined = rec.joined(r["index"])
-        assert joined.count(LIST_MARK) == 1, f"{seat} 第 {r['index']} 次出站清单份数≠1"
-        assert joined.count(CHILD_MARK) == 1, f"{seat} 第 {r['index']} 次出站子卡份数≠1"
+        messages = r["body"]["messages"]
+        user_index = next(i for i, m in enumerate(messages) if m["role"] == "user")
+        for mark in (LIST_MARK, CHILD_MARK):
+            materials = [(i, m) for i, m in enumerate(messages)
+                         if mark in str(m.get("content") or "")]
+            assert len(materials) == 1
+            index, material = materials[0]
+            assert material["role"] == "system" and index > user_index
+
+
+@pytest.mark.asyncio
+async def test_explicit_qwen_cache_is_route_opt_in_on_http_wire(sandbox, monkeypatch):
+    from src.api import model_service
+
+    monkeypatch.setenv("ALIYUN_TOKEN_PLAN_API_KEY", "stub-key-not-used")
+    monkeypatch.setenv("STEPFUN_PLAN_API_KEY", "stub-key-not-used")
+    monkeypatch.setenv("ALIYUN_EXPLICIT_CACHE", "1")
+    rec = OutboundRecorder(lambda *_: sse(frame_text("ok"), frame_finish("stop")))
+    rec.install(monkeypatch)
+    system = "可复用的材料\n" * 1000
+    prior = [
+        {"role": "user", "content": "查证"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "read1", "type": "function", "function": {"name": "read_card", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "read1", "content": "工具原文"},
+    ]
+    await model_service.call_main(system, "查证", model_name="qwen38-max")
+    await model_service.call_main(system, "", model_name="qwen38-max", prior_messages=prior)
+    await model_service.call_main(system, "查证", model_name="step-5-sf")
+    monkeypatch.delenv("ALIYUN_EXPLICIT_CACHE")
+    await model_service.call_main(system, "查证", model_name="qwen38-max")
+
+    first, continued, step, off = [r["body"]["messages"] for r in rec.requests]
+    marker = {"type": "ephemeral"}
+    assert first[0]["content"] == continued[0]["content"] == [
+        {"type": "text", "text": system, "cache_control": marker},
+    ]
+    assert first[-1]["content"][0]["cache_control"] == marker
+    assert continued[-1] == {**prior[-1], "content": [
+        {"type": "text", "text": "工具原文", "cache_control": marker},
+    ]}
+    assert continued[-2] == prior[-2] and prior[-1]["content"] == "工具原文"
+    assert step == off == [{"role": "system", "content": system}, prior[0]]
 
 
 @pytest.mark.asyncio
@@ -438,13 +537,105 @@ async def test_same_turn_state_write_visible_next_hop(sandbox, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_large_roster_updates_leave_previous_wire_prefix_intact(sandbox, monkeypatch):
+    from src.storage import card_db
+
+    monkeypatch.setenv("CONTEXT_SCOPE", "0")
+    w = await _mk_world(sandbox)
+    wid, mid = w["wid"], w["mid"]
+    long_title = "同一大清单已有派工条目" * 5
+
+    def seed(conn):
+        for index in range(150):
+            card_db.insert_card(conn, {
+                "card_id": f"card_fixture_{index:03}", "work_id": wid,
+                "title": long_title, "card_type": "worker", "parent": w["children"][0],
+            }, {})
+
+    card_db.write_sync(wid, seed)
+
+    def edit_new_row(parent, title):
+        card_db.write_sync(wid, lambda conn: conn.execute(
+            "UPDATE cards SET parent=?, title=? WHERE card_id=?", (parent, title, NEW_CARD_ID)))
+
+    moved_title = "本轮新卡已改名"
+
+    def script(index, _body):
+        if index == 0:
+            _sync_new_child(wid, w["children"][0])
+        elif index == 1:
+            edit_new_row(w["children"][1], moved_title)
+        elif index == 3:
+            edit_new_row(w["root"], moved_title)
+        if index < 4:
+            return sse(frame_tool(f"read_list_{index}", "read_card", {"block": "现状"}),
+                       frame_finish())
+        return sse(frame_text("核对完毕。"), frame_finish("stop"))
+
+    rec = await _run_turn(wid, mid, script, monkeypatch)
+    requests = [r["body"]["messages"] for r in rec.requests]
+    first_list = next(msg["content"] for msg in requests[0] if msg.get("content", "").startswith(LIST_MARK))
+    assert len(first_list.encode("utf-8")) > 16_384
+    assert len(requests) == 5
+    for prev, later in zip(requests, requests[1:]):
+        assert later[:len(prev)] == prev
+    deltas = [msg["content"] for msg in requests[-1]
+              if msg.get("content", "").startswith("〔卡片清单变更〕")]
+    assert len(deltas) == 3
+    assert f"新增：{NEW_CARD_ID} · {NEW_CARD_TITLE}" in deltas[0]
+    assert f"更新：{NEW_CARD_ID} · {moved_title}（父：{w['children'][1]}）" in deltas[1]
+    assert f"移出：{NEW_CARD_ID}" in deltas[2]
+    assert all(len(delta.encode("utf-8")) < 512 and long_title not in delta for delta in deltas)
+    assert all(sum(m.get("content", "").startswith(LIST_MARK) for m in req) == 1 for req in requests)
+
+    next_turn = await _run_turn(wid, mid, lambda *_: sse(frame_text("核对完毕。"), frame_finish("stop")),
+                                monkeypatch)
+    assert moved_title not in next_turn.joined(0)
+    assert "〔卡片清单变更〕" not in next_turn.joined(0)
+
+
+@pytest.mark.asyncio
+async def test_condense_publication_applies_on_next_turn(sandbox, monkeypatch):
+    from src.storage import memory_store, session_store
+
+    monkeypatch.setenv("CONDENSE_ENABLED", "1")
+    w = await _mk_world(sandbox)
+    wid, cid = w["wid"], w["mid"]
+    original = "〔等待凝练的原始历史〕"
+    old = "〔开场读取的记忆〕"
+    updated = "〔并行发布的新记忆〕"
+    await session_store.append_message(wid, cid, "user", original)
+
+    def data(mark, text):
+        return {"card_id": cid, "mark": mark, "entries": [{
+            "anchor": {"sessionId": cid, "seq": 0}, "gist": text,
+            "level": 1, "role": "gist", "upper": [], "lower": [],
+            "coveredSeqs": [0], "status": "ongoing", "kind": "fact",
+        }]}
+
+    await memory_store.save_memory(wid, cid, data(0, old))
+
+    def publish():
+        memory_store._publish_memory(wid, cid, data(1, updated))
+
+    rec = await _run_turn(wid, cid, TurnScript(on_first_hop=publish), monkeypatch)
+    assert len(rec.requests) == 2
+    before, continued = [request["body"]["messages"] for request in rec.requests]
+    assert continued[:len(before)] == before
+    assert old in rec.joined(1) and original in rec.joined(1)
+    assert updated not in rec.joined(1)
+    assert memory_store.read_snapshot(wid, cid)["state"]["mark"] == 1
+
+    next_turn = await _run_turn(wid, cid, TurnScript(), monkeypatch)
+    first = next_turn.joined(0)
+    assert updated in first and old not in first
+    assert original not in first
+
+
+@pytest.mark.asyncio
 async def test_same_turn_existing_child_status_visible_next_hop(sandbox,
                                                                 monkeypatch):
-    """返工④a：**已有子卡**的现状更新 ⇒ 下一跳只出现新版（完整材料档）。
-
-    完整材料档（CONTEXT_SCOPE=0）：子卡区的现状正文在 tail 里 ⇒ 下一跳必须是
-    新写入的那一版，旧版不得再出现。
-    """
+    """已有子卡的变化在续跳出现，原快照继续占原来的位置。"""
     monkeypatch.setenv("CONTEXT_SCOPE", "0")
     w = await _mk_world(sandbox)
     wid = w["wid"]
@@ -456,36 +647,99 @@ async def test_same_turn_existing_child_status_visible_next_hop(sandbox,
 
     script = TurnScript(on_first_hop=_write)
     rec = await _run_turn(wid, w["mid"], script, monkeypatch)
-    last = rec.joined(len(rec.requests) - 1)
-    assert marker in last, "下一跳必须看见子卡的新现状"
-    assert "细节。细节。细节。" in last, "旧版正文不应整段留在下一跳"
+    first, last = [req["body"]["messages"] for req in rec.requests]
+    assert last[:len(first)] == first
+    updates = [m["content"] for m in last if "〔直接子卡变更〕" in m.get("content", "")]
+    assert len(updates) == 1 and marker in updates[0] and child in updates[0]
+    assert "使命：" not in updates[0]
+    next_turn = await _run_turn(wid, w["mid"], TurnScript(), monkeypatch)
+    initial = next_turn.requests[0]["body"]["messages"]
+    fresh_snapshot = next(m["content"] for m in initial if m.get("content", "").startswith(CHILD_MARK))
+    assert marker in fresh_snapshot
+    assert all("〔直接子卡变更〕" not in m.get("content", "") for m in initial)
+
+
+@pytest.mark.asyncio
+async def test_unchanged_child_update_reuses_outbound_prefix(sandbox, monkeypatch):
+    from src.api import card_tools
+    from src.storage import card_db
+
+    monkeypatch.setenv("CONTEXT_SCOPE", "0")
+    w = await _mk_world(sandbox)
+    marker = "〔更新后的子卡现状〕"
+    large = "〔其他子卡长现状〕" + "规格。" * 21000
+    _sync_update_child(w["wid"], w["children"][1], large)
+    minute = 0
+    monkeypatch.setattr(card_tools, "_activity_ago", lambda _: f"测试时钟过去了{minute}分钟")
+
+    def script(index, body):
+        nonlocal minute
+        minute += 1
+        if index == 1:
+            _sync_update_child(w["wid"], w["children"][0], marker)
+        if index == 3:
+            def reparent(conn):
+                conn.execute("UPDATE cards SET parent=? WHERE card_id=?",
+                             (w["root"], w["children"][0]))
+
+            card_db.write_sync(w["wid"], reparent)
+        if index < 4:
+            return sse(frame_tool(f"read_{index}", "read_card", {"block": "现状"}),
+                       frame_finish("tool_calls"))
+        return sse(frame_text("核对完毕"), frame_finish("stop"))
+
+    rec = await _run_turn(w["wid"], w["mid"], script, monkeypatch)
+    assert len(rec.requests) == 5
+    first, clock_only, with_change, unchanged, after_move = [req["body"]["messages"] for req in rec.requests]
+    snapshot = next(m for m in first if m.get("content", "").startswith(CHILD_MARK))
+    assert len(snapshot["content"].encode("utf-8")) > 180_000
+    assert "测试时钟" not in snapshot["content"]
+    assert clock_only[:len(first)] == first
+    assert with_change[:len(clock_only)] == clock_only
+    assert unchanged[:len(with_change)] == with_change
+    assert not any("〔直接子卡变更〕" in m.get("content", "") for m in clock_only)
+    updates = [msg for msg in unchanged if marker in msg.get("content", "")]
+    assert len(updates) == 1 and updates[0]["role"] == "system"
+    assert "〔直接子卡变更〕" in updates[0]["content"]
+    assert len(updates[0]["content"].encode("utf-8")) < 512
+    assert "〔其他子卡长现状〕" not in updates[0]["content"]
+    assert with_change.index(updates[0]) > max(i for i, msg in enumerate(with_change) if msg["role"] == "tool")
+    assert all(marker not in msg.get("content", "") for msg in after_move)
 
 
 @pytest.mark.asyncio
 async def test_same_turn_bound_object_status_visible_next_hop(sandbox,
                                                              monkeypatch):
-    """返工④b：**已绑定对象卡**的现状更新 ⇒ 下一跳只出现新版。
+    """对象卡正文独立读最新版本，权限收回后退出发送材料。"""
+    from src.storage import card_db
 
-    复核复现过：对象卡现状更新后，刷新仍把旧正文发进 tail —— 根因是刷新只
-    刷了清单与子卡现状，没刷「本轮对象卡」正文。
-    """
     monkeypatch.setenv("CONTEXT_SCOPE", "1")
     w = await _mk_world(sandbox)
     wid = w["wid"]
     obj = w["target"]
     marker = "〔本轮改了对象卡现状〕"
+    old = "〔对象卡最初现状〕"
+    _sync_update_child(wid, obj, old)
 
-    def _write():
-        _sync_update_child(wid, obj, marker)
+    def script(index, _body):
+        if index == 0:
+            _sync_update_child(wid, obj, marker)
+        if index == 1:
+            card_db.write_sync(wid, lambda conn: conn.execute(
+                "UPDATE cards SET parent=? WHERE card_id=?", (w["root"], obj)))
+        if index < 2:
+            return sse(frame_tool(f"read_object_{index}", "read_card", {"block": "现状"}),
+                       frame_finish())
+        return sse(frame_text("核对完毕。"), frame_finish("stop"))
 
-    script = TurnScript(on_first_hop=_write)
     rec = await _run_turn(wid, w["mid"], script, monkeypatch,
                            task_binding={"kind": "card", "card_id": obj})
-    first = rec.joined(0)
-    last = rec.joined(len(rec.requests) - 1)
-    assert "本轮对象卡" in first, "首跳应带对象卡正文（对象＝本卡的子卡，可读）"
-    assert marker not in first, "首跳还不该看见写入"
-    assert marker in last, "下一跳必须看见对象卡的新现状"
+    object_body = [[m["content"] for m in r["body"]["messages"]
+                    if m.get("content", "").startswith("〔对象卡正文〕")] for r in rec.requests]
+    assert [len(b) for b in object_body] == [1, 1, 0]
+    assert old in object_body[0][0] and marker not in object_body[0][0]
+    assert marker in object_body[1][0] and old not in object_body[1][0]
+    assert marker not in rec.joined(2) and old not in rec.joined(2)
 
 
 @pytest.mark.asyncio

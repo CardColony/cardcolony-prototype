@@ -932,8 +932,8 @@ async def test_seat_turn_ends_one_call_after_vote(sandbox, monkeypatch):
                     "fake-model")
         # 限调轮：工具面应已空；模型仍吐调用 ⇒ 不执行、直接收口
         return ({"content": "收尾",
-                 "tool_calls": [{"name": "wait",
-                                 "arguments": {"seconds": 30}}]},
+                 "tool_calls": [{"name": "read_card",
+                                 "arguments": {"card_id": cid}}]},
                 "fake-model")
 
     monkeypatch.setattr(model_service, "call_main", fake)

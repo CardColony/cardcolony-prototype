@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -165,6 +167,17 @@ def write_prompt_log(
 # ------------------------------------------------------------
 
 PERM_LOG_FILENAME = "prompt_perm_audit.jsonl"
+_toolface_preview = ContextVar("toolface_preview", default=False)
+
+
+@contextmanager
+def preview_toolface():
+    """Computing a read-only preview is not an actual permission or send event."""
+    token = _toolface_preview.set(True)
+    try:
+        yield
+    finally:
+        _toolface_preview.reset(token)
 
 
 def append_perm_log(record: dict[str, Any]) -> None:
@@ -173,6 +186,8 @@ def append_perm_log(record: dict[str, Any]) -> None:
 
     LOGS_DIR 在调用时读取（与 write_prompt_log 同一沙箱手法，测试重定向生效）。
     """
+    if _toolface_preview.get() and record.get("fn") == "build_tool_schemas":
+        return
     entry = {"ts": datetime.now().isoformat(timespec="milliseconds"), **record}
     try:
         LOGS_DIR.mkdir(parents=True, exist_ok=True)

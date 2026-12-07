@@ -123,8 +123,13 @@ def test_turn_hint_follows_endpoint_protocol(monkeypatch):
     assert "tool_calls" in h_native["content"]
     assert "不会被执行" in h_native["content"]
     assert "antml" in h_text["content"]
-    # 无工具不出（纯对话轮）
-    assert tool_receipt.build_turn_hint("native", []) is None
+    large_toolset = [_tool(f"example_tool_{i}") for i in range(30)]
+    for protocol, hint in (("native", h_native), ("declared_text", h_text)):
+        assert hint["role"] == "system"
+        assert "本次可用工具" not in hint["content"]
+        assert "read_card" not in hint["content"]
+        assert tool_receipt.build_turn_hint(protocol, large_toolset) == hint
+        assert tool_receipt.build_turn_hint(protocol, []) is None
 
 
 def test_turn_hint_switch_off(monkeypatch):

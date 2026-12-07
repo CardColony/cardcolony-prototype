@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -145,7 +146,16 @@ def write_state(exhausted: dict[str, Any], *, extra: dict[str, Any] | None = Non
         data.update(extra)
     path = Path(STATE_PATH)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}-",
+                                        mode="w", encoding="utf-8", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     global _cache, _cache_stamp
     with _lock:
         _cache, _cache_stamp = data, _stamp(path)
@@ -172,7 +182,9 @@ def merge_uncovered(exhausted: dict[str, Any],
         # ★ 人工让路标记（manual=True）**永远保留**，哪怕本轮探到了这个模型。
         #   本轮探测结果裁决的是"额度类"自动标记；人工基于配置陈旧/促销到期
         #   压的让路不代表额度状态，巡检无权替它做"已恢复"的结论。
-        if k not in keys or (isinstance(v, dict) and v.get("manual")):
+        if v.get("manual"):
+            out[k] = v
+        elif k not in keys:
             out.setdefault(k, v)
     return out
 
@@ -195,6 +207,8 @@ def mark_exhausted(executor_id: str, model: str, reason: str,
     """
     key = f"{executor_id}:{model}" if model else str(executor_id)
     current = dict(exhausted_map())
+    if not manual and (current.get(key) or {}).get("manual"):
+        return str(STATE_PATH)
     entry: dict[str, Any] = {"reason": str(reason or "额度耗尽"),
                              "at": _now_iso(),
                              "kind": "free_tier_limit"}

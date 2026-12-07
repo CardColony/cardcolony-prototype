@@ -94,10 +94,10 @@ def test_toolset_fingerprints_and_switch_bindings():
     # [规则卡 2026-10-15] tc-5 → tc-6（新增 draft_rule_edit ＋第四段根卡闸）。
     # [依赖关联线 2026-10-16] tc-6 → tc-7（新增 link_rel / unlink_rel）。
     # [更新现状按钮改造 2026-10-16] tc-7 → tc-8（新增 propose_status）。
-    assert card_tools.TOOL_TABLE_VERSION == "tools-tc-33"  # [2026-11-20] memory_expand section/revision/cursor
+    assert card_tools.TOOL_TABLE_VERSION == "tools-tc-35"
     # [规则卡 2026-10-15] t20-1 → t21-1（新增「## 规则卡」节）。
     # [依赖关联线 2026-10-16] t21-1 → t22-1。
-    assert prompts.BASE_PROMPT_VERSION == "t27-19"          # [2026-11-01] 随现配置对齐
+    assert prompts.BASE_PROMPT_VERSION == "t27-20"          # [2026-11-01] 随现配置对齐
     # 挂接（§六块2 · v1.1 修订：report_done 挂 tools_file，不设新开关；
     # 挂 edit 会让 readopen:287/:252 零翻新下无法同时成立——见 card_tools 注释）
     assert card_tools.TOOL_SWITCH["report_done"] == policy.SWITCH_TOOLS_FILE
@@ -149,13 +149,6 @@ async def test_toolface_worker_vs_main(worker_registry, work):
     #   复核已把此事列为待用户裁定项——恢复与否是产品决定，此处先钉现状。
     assert "sync" not in worker_face, "通信收拢现状：worker 无发信通道（v12 问题待裁定）"
 
-    # [需求文档生命周期 2026-10-28 · 用户令] 子卡**没有正稿 ⇒ 摘派工三件**
-    # （create_card/create_worker_card/direct）。要验派工工具可见，先给 A
-    # 一份 approved 正稿——这才符合闸的设计语义（而不是把闸当 bug）。
-    await card_store.update_card(
-        wid, a, {"requirements": "交付 X", "requirements_state": "approved"},
-        "测试：转正稿")
-    cards = card_tools._collect_card_meta(wid)
     main_face = {t["name"] for t in card_tools.build_tool_schemas(
         a, work_id=wid, cards=cards)}
     assert "create_worker_card" in main_face

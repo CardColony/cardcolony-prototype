@@ -24,7 +24,7 @@ logger = logging.getLogger("api.context_assembler")
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 
-def _load_cards_index(work_id: str, current_id: str = "",
+def _load_cards_index(work_id: str,
                       document_ids: set[str] | None = None) -> list[dict[str, Any]]:
     """查库，返回 [{card_id, title, parent}]（按 card_id 排序）。
 
@@ -42,8 +42,7 @@ def _load_cards_index(work_id: str, current_id: str = "",
         # （清单渲染仍只用 id/title/parent，多带的列不进上下文）。
         # [2026-11-01] ① relations 权威源是 card_relations 边表（cards.relations
         #   列只是双写回退）——此前这里只读旧列，绕开 update_card 写的边会丢；
-        #   ② 多带 requirements：250 区要把被依赖卡的**当前**对外信息投影给
-        #   依赖方（「接口改了经关系线自动更新」，不需要通知推送）。
+        #   ② 只为明确的上游参照卡批量取正稿，依赖关系区仅使用边。
         edge_rels: dict[str, list[dict[str, Any]]] = {}
         try:
             for e in conn.execute(
@@ -54,36 +53,24 @@ def _load_cards_index(work_id: str, current_id: str = "",
                      "detail": e["detail"]})
         except Exception:  # noqa: BLE001 边表不在 ⇒ 全靠列回退
             edge_rels = {}
-        selected = set(document_ids or ())
-        document_column = "" if document_ids is not None else ", requirements"
         for r in conn.execute(
-                "SELECT card_id, title, parent, relations, created_at, card_type"
-                f"{document_column} FROM cards ORDER BY card_id"):
+                "SELECT card_id, title, parent, relations, created_at, card_type "
+                "FROM cards ORDER BY card_id"):
             try:
                 rels = _json.loads(r["relations"] or "[]")
             except (TypeError, ValueError):
                 rels = []
             cid = r["card_id"]
             relations = edge_rels.get(cid, rels if isinstance(rels, list) else [])
-            if document_ids is not None:
-                for edge in relations:
-                    if not isinstance(edge, dict):
-                        continue
-                    target = str(edge.get("target") or "")
-                    if target == current_id:
-                        selected.add(cid)
-                    if cid == current_id and target:
-                        selected.add(target)
             out.append({"card_id": cid, "title": r["title"] or "",
                         "parent": r["parent"] or "",
                         "relations": relations,
                         "created_at": r["created_at"] or "",
                         "card_type": r["card_type"] or "",
-                        "requirements": (r["requirements"] or ""
-                                         if document_ids is None else "")})
-        if selected:
+                        "requirements": ""})
+        if document_ids:
             docs = {}
-            ids = sorted(selected)
+            ids = sorted(document_ids)
             for offset in range(0, len(ids), 400):
                 batch = ids[offset:offset + 400]
                 marks = ",".join("?" for _ in batch)
@@ -112,8 +99,6 @@ def _dep_relations_for(cards: list[dict[str, Any]], current_id: str,
     out_entries = ([r for r in raw_out if isinstance(r, dict)]
                    if isinstance(raw_out, list) else [])
     in_entries: list[dict[str, Any]] = []
-    req_of = {str(c.get("card_id") or ""): str(c.get("requirements") or "")
-              for c in cards or []}
     for c in cards or []:
         cid = c.get("card_id")
         if cid == current_id:
@@ -121,11 +106,6 @@ def _dep_relations_for(cards: list[dict[str, Any]], current_id: str,
         for r in (c.get("relations") or []):
             if isinstance(r, dict) and str(r.get("target") or "") == current_id:
                 in_entries.append({"source": cid, **r})
-    # [2026-11-01 · 用户令「接口改了经关系线自动更新，不需要通知」] 出边条目
-    # 带上目标的**当前**需求文档（对外信息）：依赖方的上下文每轮装配即最新，
-    # 卡面是唯一事实源——读侧投影永不过期。
-    out_entries = [{**r, "requirements": req_of.get(str(r.get("target") or ""), "")}
-                   for r in out_entries]
     return out_entries, in_entries
 
 
@@ -244,7 +224,8 @@ def _load_direct_child_status(work_id: str, parent_id: str) -> list[dict[str, An
     try:
         from . import card_tools as _ct  # 延迟 import：card_tools 反向依赖本包
         for row in rows:
-            row["activity"] = _ct._card_activity(work_id, row["card_id"], row)
+            row["activity"] = _ct._card_activity(work_id, row["card_id"], row,
+                                                  relative_time=False)
     except Exception:  # noqa: BLE001 活性算不出不挡上下文装配
         for row in rows:
             row.setdefault("activity", "")
@@ -492,7 +473,7 @@ def _load_board_criteria(work_id: str, card_id: str) -> str:
     """活板**当前步**的判据文本（没有板／没有当前步 ⇒ 空串）。
 
     活板是「任务判据」的结构化载体（步自带 criteria/deliverable）。
-    取不到不阻断装配（判据缺 ⇒ 锚缺 ⇒ 依赖正稿定位不到 ⇒ 按档位回退）。
+    取不到不阻断装配，由任务范围判定决定使用哪档材料。
     """
     try:
         from ..thinkchain import board as _board
@@ -525,15 +506,22 @@ def _resolve_task_scope(work_id: str, current_id: str, cur_meta: dict[str, Any],
                               reason="调用方未请求范围判定（默认逐字同旧）")
     # [批二·按任务缩量 2026-11-20] **回退闸**：CONTEXT_SCOPE=0 ⇒ 一律完整材料
     # （试点期可整体退回既有装配，不必回滚代码；与 CONTEXT_BOARD=0 同族口径）。
-    if os.environ.get("CONTEXT_SCOPE") != "1":
+    setting = os.environ.get("CONTEXT_SCOPE")
+    src = dict(scope_hint.get("source") or {})
+    formal_task = src.get("task")
+    has_formal_readback = (
+        isinstance(formal_task, dict) and bool(formal_task.get("task_id") or formal_task.get("id"))
+        and formal_task.get("scope") != _ts.BINDING_JURISDICTION
+        and scope_hint.get("readback_available") is True
+    )
+    if setting != "1" and (setting is not None or not has_formal_readback):
         return _ts.TaskScope(_ts.MODE_UNKNOWN, basis="switch_off",
                               reason="CONTEXT_SCOPE=0 ⇒ 完整材料回退")
-    src = dict(scope_hint.get("source") or {})
     is_goal_turn = src.get("kind") == "goal" and bool(src.get("goalId"))
     deployment_id = src.get("deployment_id")
     targets = (_load_dispatch_targets(work_id, current_id, deployment_id)
                if src.get("kind") == "deploy" and isinstance(deployment_id, int) else [])
-    return _ts.resolve_scope(
+    scope = _ts.resolve_scope(
         card_id=current_id,
         card_type=str((cur_meta or {}).get("card_type") or ""),
         children=children,
@@ -549,23 +537,20 @@ def _resolve_task_scope(work_id: str, current_id: str, cur_meta: dict[str, Any],
         task_binding=scope_hint.get("task_binding"),
         own_task=is_goal_turn,
     )
+    if setting is None and not (scope.is_single and scope.anchors):
+        return _ts.TaskScope(reason="缺少可定位的单卡验收判据，保留完整材料")
+    return scope
 
 
 def _load_cards_index_light(work_id: str) -> list[dict[str, Any]]:
-    """只取清单与续跳派工权限需要的元数据，不取正稿。
-
-    [批二·按任务缩量 2026-11-20] 同一回合内刷新当轮事实时用：清单区只用
-    这几列，正稿（requirements）是依赖区的数据源、且依赖区走 system 通道
-    （同回合缓存）⇒ 刷新时不带它，省掉一次十几万字的读。
-    """
+    """按卡号排序，只取续跳清单用到的元数据。"""
     def _fn(conn: Any) -> list[dict[str, Any]]:
         return [
             {"card_id": r["card_id"], "title": r["title"] or "",
              "parent": r["parent"] or "", "card_type": r["card_type"] or "",
-              "created_at": r["created_at"] or "",
-              "requirements_state": r["requirements_state"] or ""}
+              "created_at": r["created_at"] or ""}
             for r in conn.execute(
-                  "SELECT card_id, title, parent, card_type, created_at, requirements_state "
+                  "SELECT card_id, title, parent, card_type, created_at "
                 "FROM cards ORDER BY card_id")
         ]
 
@@ -573,20 +558,19 @@ def _load_cards_index_light(work_id: str) -> list[dict[str, Any]]:
 
 
 def refresh_tail_facts(ctx: context_regions.RegionCtx, work_id: str,
-                        card_id: str) -> dict[str, Any] | None:
+                        card_id: str) -> None:
     """同一逻辑回合内刷新清单、子卡现状及对象卡正文。
 
     [批二·按任务缩量 2026-11-20 · 成本优化任务书 §二.3] 清单与子卡现状走
     **tail 通道**（每个请求重渲染），但它们的数据取自**回合开始时**装配的
     那份 ctx ⇒ 回合里子卡跑了一步、建了新卡，下一跳仍看不到旧版本。
-    ⇒ 每次工具续跳前刷新这两份数据：下一跳看到**当前有效**的那一份。
+    ⇒ 每次工具续跳前读取最新材料。清单和子卡现状保留首跳快照，只追加逐卡变更。
 
     [返工 2026-11-20] **对象卡正文（scope_target_body）也在 tail 里** ⇒ 同样
     要刷：对象卡现状更新后，下一跳仍发旧正文就是错版（复核复现过）。
 
     本卡现状和影子沿用回合开始时的快照，本轮编辑由工具回执提供改动。
-    已有卡保留原正稿（依赖区若重渲染仍拿得到全文），新卡只带清单要的列。
-    返回本卡的最新轻量元数据，供续跳判断派工工具是否需要更新。
+    已有条目保留上游参照所需资料，新卡只带清单要的列。
     """
     try:
         light = _load_cards_index_light(work_id)
@@ -594,11 +578,8 @@ def refresh_tail_facts(ctx: context_regions.RegionCtx, work_id: str,
         return
     old = {str(c.get("card_id") or ""): c for c in (ctx.cards or [])}
     merged: list[dict[str, Any]] = []
-    current = None
     for c in light:
         cid = str(c.get("card_id") or "")
-        if cid == card_id:
-            current = c
         prev = old.get(cid)
         if prev is None:
             merged.append(dict(c))          # 新卡：清单要的列齐了
@@ -612,8 +593,9 @@ def refresh_tail_facts(ctx: context_regions.RegionCtx, work_id: str,
         if cabinet:
             ctx.role_cabinet = cabinet
     try:
-        ctx.direct_child_status = _load_direct_child_status(work_id, card_id)
-        ctx.archived_worker_children = card_archive.list_worker_child_ids(work_id, card_id)
+        parent_id = ctx.card_id or card_id
+        ctx.direct_child_status = _load_direct_child_status(work_id, parent_id)
+        ctx.archived_worker_children = card_archive.list_worker_child_ids(work_id, parent_id)
     except Exception:  # noqa: BLE001 刷不到＝沿用旧版本，不阻断回合
         pass
     # 对象卡正文：重新按**当前读权限**取材（权限可能也变了）
@@ -623,7 +605,6 @@ def refresh_tail_facts(ctx: context_regions.RegionCtx, work_id: str,
             and tgt and tgt != card_id):
         ctx.scope_target_body = _load_target_body(
             work_id, card_id, tgt, merged)
-    return current
 
 
 def _load_target_body(work_id: str, current_id: str, target_id: str,
@@ -638,7 +619,7 @@ def _load_target_body(work_id: str, current_id: str, target_id: str,
 
     - **父子线** ⇒ 可读全卡面（使命＋现状）；
     - **关系线** ⇒ 只可读「需求文档」（对外信息）⇒ 使命/现状**不给**
-      （需求文档由依赖区按关系线投影，权限一致）；
+      （需求文档走 read_card 按需读取）；
     - **无线** ⇒ 查差事授面（``_deployment_scope(..., "read_card")``）——
       差事实发面含 read_card 才算临时读权；否则**不给**。
 
@@ -707,12 +688,8 @@ def build_ctx(work_id: str, current_id: str,
     """
     cur_meta = card_store._meta_of(work_id, current_id) or {}
     upstream = _upstream_sources(work_id, current_id, cur_meta)
-    outgoing = cur_meta.get("relations")
     document_ids = {cid for _, cid in upstream}
-    if isinstance(outgoing, list):
-        document_ids.update(str(edge["target"]) for edge in outgoing
-                            if isinstance(edge, dict) and edge.get("target"))
-    cards = _load_cards_index(work_id, current_id, document_ids)
+    cards = _load_cards_index(work_id, document_ids)
     cur = next((c for c in cards if c["card_id"] == current_id), None)
     try:
         pc = card_store._root_project_class(work_id)
@@ -747,7 +724,7 @@ def build_ctx(work_id: str, current_id: str,
             work_id, current_id, scope.target_card, cards)
     # [批三·评审按阶段缩量 2026-11-20 · 任务书 §三] 受限当轮决定：席位回合
     # 材料快照判 restricted ⇒ 本轮只发完成表态所需的材料——清单/子卡/被评
-    # 长历史/记忆/依赖全文在渲染侧跳过（REGION_TABLE 各区自查
+    # 长历史/记忆/依赖关系在渲染侧跳过（REGION_TABLE 各区自查
     # `ctx.turn_decision`）。快照不带 ⇒ 空 dict ⇒ 逐字同旧。
     turn_decision: dict[str, Any] = {}
     _src = (scope_hint or {}).get("source") or {}

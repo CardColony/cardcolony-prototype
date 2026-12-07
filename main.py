@@ -214,33 +214,6 @@ except Exception as _exc:  # noqa: BLE001 日志装不上也不阻断启动
 
 @app.on_event("startup")
 @on_main
-async def _start_goal_recovery() -> None:
-    """端口就绪后恢复 active 目标。goal/changed 监听在启动时安装。"""
-    async def _rearm() -> None:
-        from src.goal import driver as goal_driver
-        await goal_driver.rearm_active_goals()
-
-    _start_after_listen(_rearm)
-
-
-@app.on_event("startup")
-@on_main
-async def _recover_owner_dispatch_waits() -> None:
-    """非主 runner 只恢复本片试点等待；自动任务的旧恢复入口仍在主 runner。"""
-    from src.goal import wait_store
-
-    if not _procs.is_runner() or _procs.is_primary_runner() or not wait_store.enabled_works():
-        return
-
-    async def _rearm() -> None:
-        from src.goal import driver as goal_driver
-        await goal_driver.rearm_active_goals(waiting_only=True)
-
-    _start_after_listen(_rearm)
-
-
-@app.on_event("startup")
-@on_main
 async def _warm_nav() -> None:
     """[nav 快照常驻 2026-11-09] 启动即后台建第一份左栏快照——首个 /api/nav
     请求不再同步等 4~6s 全量重建。快照缓存全局共享，A 环建的 B 环直接命中；
@@ -280,21 +253,7 @@ async def _start_auto_scheduler() -> None:
         _mem.start_condense_sweeper()
     except Exception as exc:  # noqa: BLE001 扫描器失败不阻断启动
         print(f"[startup] 后台凝练扫描器启动失败（不阻断）: {exc}", flush=True)
-    # [角色机制 5710 v2] 重启续跑：同步队列在 SQLite，重启后把 active 角色的
-    # pending 同步重新唤醒。fail-open，不阻断启动。
-    try:
-        from src.api import role_room as _role_room
-        _start_after_listen(_role_room.startup_sweep_all)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[startup] 角色续跑启动失败（不阻断）: {exc}", flush=True)
-    # [2026-10-29 删] 这里原来照角色版抄了一行
-    #   `_function_room.startup_sweep_all()`
-    # ——但 `function_room` 里**从来没有这个函数**（也永远不该有）：
-    # 职能只在评审里被叫醒，不许有自动唤醒入口（见 `src/api/system_claims.py`
-    # 的机械判据 banned = notify_event / schedule_event / spawn_opinion /
-    # _profiles_watching / startup_sweep_all）。这行是死调用，每次启动必报错，
-    # 已删除。别再照角色版往这里抄。
-
+    # 角色待办保留在 SQLite，服务启动本身不唤醒卡片。
 
 
 @app.on_event("startup")
@@ -347,86 +306,6 @@ async def _start_deployment_recovery() -> None:
         function_store.install_deployment_recovery()
 
     _start_after_listen(_install)
-
-
-@app.on_event("startup")
-@on_main
-async def _resume_reviews() -> None:
-    """[2026-10-29 用户裁定「用 harness 接管评审卡的流程存续」] 重启续跑。
-
-    评审的流程存续现在靠事件驱动（一步一返回 + 策略 continue），进程内没有
-    常驻循环。重启后不会有人自己接着跑 ⇒ 启动时扫一遍「还有批次的评审卡」，
-    每张跑一步，之后交给事件链自己接下去。
-
-    fail-open：任何一张失败只打印，不影响启动和其他卡。
-    """
-    try:
-        from src.storage import work_store as _ws
-        from src.storage import card_db as _cdb
-        from src.api import review_runner as _rr
-
-        def _scan(wid: str) -> list[str]:
-            def _fn(conn):
-                out = []
-                for r in conn.execute(
-                        "SELECT card_id, review_state FROM cards"
-                        " WHERE work_id=? AND card_type='review'", (wid,)):
-                    import json as _json
-                    try:
-                        st = _json.loads(r["review_state"] or "{}")
-                    except Exception:  # noqa: BLE001
-                        continue
-                    if isinstance(st, dict) and str(st.get("batch") or ""):
-                        out.append(str(r["card_id"]))
-                return out
-            return _cdb.read_sync(wid, _fn, []) or []
-
-        async def _run() -> None:
-            for w in _ws.list_works():
-                wid = str(w.get("work_id") or "")
-                if not wid:
-                    continue
-                for rid in _scan(wid):
-                    try:
-                        r = await _rr.run_once(wid, rid)
-                        print(f"[startup] 评审续跑 {wid}/{rid}: {r.get('reason')}",
-                              flush=True)
-                    except Exception as exc:  # noqa: BLE001 单张失败不影响别的
-                        print(f"[startup] 评审续跑失败 {wid}/{rid}: {exc}", flush=True)
-
-        _start_after_listen(_run)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[startup] 评审续跑装载失败（不阻断）: {exc}", flush=True)
-
-
-@app.on_event("startup")
-@on_main
-async def _resume_interventions() -> None:
-    """[干预台账 2026-10-31] 重启接责：复核开着的干预事项，重投没送成的动作。
-
-    与上面的 ``_resume_reviews`` 互补：它兜"评审批还在、但没留下动作账"的
-    老状态；本函数接管新链路——凡经台账登记的 pending/failed 动作，重启后
-    按原文重投（投前查重 + 事项复核，不复活已解决的问题）。fail-open。
-    """
-    try:
-        from src.storage import work_store as _ws
-        from src.infra import intervention_runner as _ir
-
-        async def _run() -> None:
-            for w in _ws.list_works():
-                wid = str(w.get("work_id") or "")
-                if not wid:
-                    continue
-                try:
-                    stats = await _ir.resume(wid)
-                    if stats.get("matters") or stats.get("actions"):
-                        print(f"[startup] 干预接责 {wid}: {stats}", flush=True)
-                except Exception as exc:  # noqa: BLE001 单项目失败不影响别的
-                    print(f"[startup] 干预接责失败 {wid}: {exc}", flush=True)
-
-        _start_after_listen(_run)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[startup] 干预接责装载失败（不阻断）: {exc}", flush=True)
 
 
 @app.on_event("startup")
@@ -816,11 +695,8 @@ if __name__ == "__main__":
     # [runner 分槽环 2026-11-05] 卡按子树根亲和散到 K 条环（lane0＝A）。
     # 默认 1＝行为与分槽前逐字一致；ECO_RUNNER_LOOPS=2+ 生效。
     # [多进程拆分 2026-11-06] web 角色没有跑卡域——不起槽环；
-    # 驱动器/调度器/续跑全部 startup 钩子是跑卡域的活：web 一个都不跑，
-    # 非 0 号 runner 只留 goal install（goal/changed 是本进程内监听，
-    # 每张卡在自己的属主进程里改 goal ⇒ 监听必须每个 runner 都有）；
-    # 全库一份的续跑/调度只跑在 0 号，恢复出来的回合经 _run_message
-    # 分片自查自动转去属主。
+    # 调度只在 0 号装载。目标变更和空闲事件由卡片属主监听，
+    # 服务启动只装监听和调度，既有目标留待明确的续跑操作。
     if _procs.is_web():
         app.router.on_startup.clear()
     elif _procs.is_runner() and not _procs.is_primary_runner():
@@ -828,7 +704,6 @@ if __name__ == "__main__":
         async def _runner_local_startup() -> None:
             await _start_goal_driver()
             await _start_idle_sweeper()
-            await _recover_owner_dispatch_waits()
 
         app.router.on_startup[:] = [_runner_local_startup]
     if _procs.runner_side():

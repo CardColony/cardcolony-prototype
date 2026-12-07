@@ -1,16 +1,5 @@
 # -*- coding: utf-8 -*-
-"""层内兜底（fallback）：每一层内部互相兜底，绝不跨层。
-
-[2026-10-21 · 用户令] 「模型还是需要一个 fallback 机制，但不是原来那套用一个模型
-兜所有底，而是按照层级策略，每一个层级内互相兜底」。
-
-钉住五件事：
-1. 建卡时表行**带上整层候选链**（首选 + fallbacks），不再挑一个就把池丢掉；
-2. ``layer_fallbacks`` 只返回**同层**其余成员；
-3. 网关按链逐个尝试，层内全挂才抛；
-4. 流式**已经吐过字就不换模型**（否则同一轮输出两遍）；
-5. 设置界面保存分层时拒绝发明模型，并重算已有卡的默认行。
-"""
+"""分层配置只用于选择模型，网关只调用选定的模型。"""
 from __future__ import annotations
 
 import sys
@@ -67,14 +56,11 @@ def depth0(monkeypatch):
 # ---------------------------------------------------------------- 表行带链
 
 
-def test_policy_row_carries_whole_layer_chain(gw, ws, depth0):
-    """建卡填表时，**整层候选链**都要记下来——只挑一个写进去就无从兜底。"""
+def test_policy_row_chooses_one_initial_model_from_the_layer(gw, ws, depth0):
+    """层池参与建卡时的分配，配置表只记录决定的主模型。"""
     row = model_config._policy_row("work_100", "card_001")
     assert row["model"] in ("m1", "m2")
-    rest = row.get("fallbacks") or []
-    assert rest, "同层还有另一个模型，必须进 fallbacks"
-    assert set([row["model"]] + rest) == {"m1", "m2"}
-    assert row["model"] not in rest, "首选不该重复出现在兜底链里"
+    assert "fallbacks" not in row
 
 
 def test_single_model_layer_has_no_fallbacks(gw, ws, monkeypatch):
@@ -109,32 +95,35 @@ def test_layer_fallbacks_never_crosses_layer(gw, ws, depth0):
     assert got == [], f"兜底已取消，不该返回任何兜底模型：{got}"
 
 
-def test_fallback_chain_primary_first(gw, ws, depth0):
+def test_fallback_chain_ignores_saved_legacy_secondaries(gw, ws, depth0):
     model_override.put_row("work_100", "card_001",
                            {"model": "m2", "fallbacks": ["m1"]}, src="default")
-    chain = model_config.fallback_chain("default", work_id="work_100",
-                                        card_id="card_001")
-    assert chain[0] == "m2"
-    assert set(chain) == {"m1", "m2"}
+    path = model_override.path_for("work_100")
+    # 直接构造旧版本实际写过的格式，使测试独立于当前版本是否保留该写入口。
+    path.write_text('{"_meta":{"version":2},"cards":{"card_001":{"model":"m2",'
+                    '"fallbacks":["m1"],"src":"default"}}}', encoding="utf-8")
+    before = path.read_bytes()
+    assert model_config.fallback_chain("default", work_id="work_100", card_id="card_001") == ["m2"]
+    assert path.read_bytes() == before
 
 
-def test_fallback_chain_heals_missing_fallbacks(gw, ws, depth0):
-    """老行没有 fallbacks ⇒ 按当前层池补一次并写回表（自愈，主模型不动）。"""
+def test_fallback_chain_never_generates_new_secondaries(gw, ws, depth0):
+    """已有主模型的卡即使本层还配置了别的模型，也不会补备用列。"""
     model_override.put_row("work_100", "card_001", {"model": "m1"}, src="default")
-    chain = model_config.fallback_chain("default", work_id="work_100",
-                                        card_id="card_001")
-    assert chain[0] == "m1" and "m2" in chain
-    row = model_override.get_row("work_100", "card_001") or {}
-    assert row.get("fallbacks") == ["m2"], "自愈结果要落回表里，别每次现算"
+    path = model_override.path_for("work_100")
+    before = path.read_bytes()
+    assert model_config.fallback_chain("default", work_id="work_100", card_id="card_001") == ["m1"]
+    assert path.read_bytes() == before
 
 
-# ---------------------------------------------------------------- 网关换人
+# ---------------------------------------------------------------- 网关固定模型
 
 
 class _FakeGateway(ModelGateway):
-    """只实现单模型那一步；``call`` 的换人循环是真正被测的东西。"""
+    """正式调用入口运行在可记录每次模型调用的替身上。"""
 
     def __init__(self, fail=(), partial=None):
+        self._models = {name: {} for name in ("m1", "m2", "m3")}
         self.fail = set(fail)
         self.partial = set(partial or ())
         self.tried: list[str] = []
@@ -157,35 +146,33 @@ class _FakeGateway(ModelGateway):
 
 
 @pytest.mark.asyncio
-async def test_gateway_switches_within_layer():
+async def test_gateway_does_not_change_model_when_selected_model_fails():
     g = _FakeGateway(fail={"m1"})
-    res = await g.call("m1", "sys", "user", fallbacks=["m2", "m3"])
-    assert res["content"] == "m2"
-    assert g.tried == ["m1", "m2"]
-
-
-@pytest.mark.asyncio
-async def test_gateway_raises_when_layer_exhausted():
-    """层内全挂 ⇒ 如实失败，**不跨层**（没有第四个人可换）。"""
-    g = _FakeGateway(fail={"m1", "m2", "m3"})
-    with pytest.raises(ModelError):
+    with pytest.raises(ModelError, match="m1 挂了"):
         await g.call("m1", "sys", "user", fallbacks=["m2", "m3"])
-    assert g.tried == ["m1", "m2", "m3"]
+    assert g.tried == ["m1"]
 
 
 @pytest.mark.asyncio
-async def test_gateway_dedupes_chain():
+async def test_stream_does_not_change_model_before_output():
     g = _FakeGateway(fail={"m1"})
-    await g.call("m1", "sys", "user", fallbacks=["m1", "", "m2", "m2"])
-    assert g.tried == ["m1", "m2"]
+    with pytest.raises(ModelError, match="m1 挂了"):
+        async for _ in g.stream_call("m1", "sys", "user", fallbacks=["m2"]):
+            pass
+    assert g.tried == ["m1"]
 
 
 @pytest.mark.asyncio
-async def test_stream_switches_when_nothing_emitted():
-    g = _FakeGateway(fail={"m1"})
-    got = [ev async for ev in g.stream_call("m1", "sys", "user", fallbacks=["m2"])]
-    assert g.tried == ["m1", "m2"]
-    assert got[-1]["content"] == "m2"
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_unknown_selected_model_is_reported_without_calling_any_model(streaming):
+    g = _FakeGateway()
+    with pytest.raises(ModelError, match="指定模型 missing-route 不在当前网关目录"):
+        if streaming:
+            async for _ in g.stream_call("missing-route", "sys", "user", fallbacks=["m2"]):
+                pass
+        else:
+            await g.call("missing-route", "sys", "user", fallbacks=["m2"])
+    assert g.tried == []
 
 
 @pytest.mark.asyncio
@@ -225,6 +212,7 @@ def test_save_tiers_writes_and_reseeds(gw, ws, depth0, tmp_path, monkeypatch):
     assert (res.get("reseed") or {}).get("changed") == 1, "规则变了要重算已有默认行"
     row = model_override.get_row("work_100", "card_001") or {}
     assert row["model"] in ("m1", "m2")
+    assert "fallbacks" not in row
 
 
 def test_save_tiers_keeps_manual_rows(gw, ws, depth0, tmp_path, monkeypatch):
@@ -241,18 +229,19 @@ def test_save_tiers_keeps_manual_rows(gw, ws, depth0, tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_gateway_reports_actual_model_used():
-    """切过人之后，结果里要写**真跑的是谁**——否则日志仍显示首选，排查被误导。"""
-    g = _FakeGateway(fail={"m1"})
+    g = _FakeGateway()
     res = await g.call("m1", "sys", "user", fallbacks=["m2"])
-    assert res["model_used"] == "m2"
+    assert res["model_used"] == "m1"
+    assert g.tried == ["m1"]
 
 
 @pytest.mark.asyncio
 async def test_stream_reports_actual_model_used():
-    g = _FakeGateway(fail={"m1"})
+    g = _FakeGateway()
     got = [ev async for ev in g.stream_call("m1", "sys", "user", fallbacks=["m2"])]
     final = [e for e in got if "chunk_type" not in e][-1]
-    assert final["model_used"] == "m2"
+    assert final["model_used"] == "m1"
+    assert g.tried == ["m1"]
 
 
 def test_put_tiers_api_round_trip(gw, ws, depth0, tmp_path, monkeypatch):

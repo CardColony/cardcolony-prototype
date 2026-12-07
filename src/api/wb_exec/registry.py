@@ -59,6 +59,7 @@ from . import acp_client
 from . import cli_pool
 from . import oc_client
 from . import oc_pool
+from . import quota_slots
 from .acp_client import AcpClient
 from .config import Executor, load as load_config
 from .winenv import gateway_password as _proc_gateway_password
@@ -562,21 +563,10 @@ class ExecutorRegistry:
 
     # ---------------------------------------------------------------- 账号态
     def note_auth_failure(self, executor_id: str) -> int:
-        """记一次鉴权失败（**只计数，不拦任何卡**）。
-
-        ★ **这里没有任何"熔断"**（2026-11-04 用户当面问「熔断到底能防什么」
-          ⇒ 答：**防不了什么，只会挡住干活**，整套删除）：
-        - **不标死执行体**（早先那样做过 ⇒ 一次瞬时故障把整条通道打瘫）；
-        - **不设时间窗**；
-        - **不改选路** ⇒ 真正决定"换不换人"的是 bridge：鉴权失败 ⇒
-          **让路下一优先级**（跟额度尽同一条纪律），这一轮换人、下一张卡照常再试它。
-
-        ⇒ 这里只留一个计数，方便事后看日志（"这个执行体今天鉴权失败了几次"）。
-        """
+        """记录执行体的鉴权错误次数，供诊断。"""
         n = self._auth_failures.get(executor_id, 0) + 1
         self._auth_failures[executor_id] = n
-        logger.warning("[wb_exec] 执行体 %s 鉴权失败（累计 %d 次）"
-                       "——只记数，不拦卡；这一轮已让路给下一优先级", executor_id, n)
+        logger.warning("[wb_exec] 执行体 %s 鉴权失败（累计 %d 次）", executor_id, n)
         return n
 
     def auth_failures(self, executor_id: str) -> int:
@@ -687,6 +677,18 @@ class ExecutorRegistry:
             envs = [ex.oc_api_key_env]
         return envs
 
+    def credentials_for(self, executor_id: str) -> tuple[quota_slots.Credential, ...] | None:
+        ex = load_config().executor(executor_id)
+        if ex is None:
+            return None
+        if ex.oc_serve_exe:
+            aliases = self._oc_key_envs(ex)
+        elif ex.cc_cli_entry:
+            aliases = ex.cc_api_key_envs or (ex.cc_api_key_env,)
+        else:
+            return None
+        return quota_slots.credentials(aliases, ex.quota_groups)
+
     def _oc_config_path(self, ex: Executor, key_env: str = "") -> str:
         """opencode 的自定义 provider 配置（**含 apiKey ⇒ 临时目录，不进仓库**）。
 
@@ -718,8 +720,7 @@ class ExecutorRegistry:
         self._oc_cfg_paths[key] = path
         return path
 
-    async def _oc_servers(self, ex: Executor,
-                           work_dir: str) -> list:
+    async def _oc_servers(self, ex: Executor, work_dir: str, credential_alias: str = "") -> list:
         """起/复用 **opencode serve 进程池**（进程数 = ``oc_pool_size`` = 槽数）。"""
         key = (ex.oc_serve_exe.lower(), ex.oc_provider_id, ex.oc_base_url)
         lock = self._oc_lock(key)
@@ -727,34 +728,39 @@ class ExecutorRegistry:
             pool = self._oc_pool.get(key) or []
             alive = [s for s in pool if s.alive()]
             self._oc_pool[key] = alive
-            if len(alive) < ex.oc_pool_size:
-                # ★ **一个 key 一个工位**（2026-11-03）⇒ 每个 worker 用自己的 key：
-                #   ① 配置文件按 key 分（key 写在里面）；② 内置 provider 认的就是
-                #      `OPENCODE_API_KEY` 这个**名字** ⇒ 每个 worker 的进程环境里
-                #      放**它自己那个** key ⇒ 额度 ×N。
-                key_envs = self._oc_key_envs(ex)
-                while len(alive) < ex.oc_pool_size:
-                    _i = len(alive)
-                    _kenv = key_envs[_i % len(key_envs)] if key_envs else ""
-                    cfg_path = self._oc_config_path(ex, _kenv)
-                    env_extra: dict[str, str] = {}
-                    if ex.oc_use_builtin_provider and _kenv:
-                        _k = os.environ.get(_kenv, "")
-                        if _k:
-                            env_extra["OPENCODE_API_KEY"] = _k
-                    try:
-                        srv = await oc_pool.start_oc_server(
-                            ex.oc_serve_exe, cwd=work_dir, config_path=cfg_path,
-                            env_extra=env_extra or None)
-                    except Exception as exc:  # noqa: BLE001 起不来就少几个槽
-                        logger.warning("[wb_exec] 起 opencode server 失败: %s", exc)
-                        break
-                    alive.append(srv)
-                self._oc_pool[key] = alive
-            return alive
+            aliases = self._oc_key_envs(ex) or [""]
+            # 有 Key 绑定的请求只冷启自己选中的 worker。池大小仍限制在途数，
+            # 较小的并发配置也能在不同 Key 之间串行切换。
+            if credential_alias:
+                if credential_alias not in aliases:
+                    return []
+                indices = [aliases.index(credential_alias)]
+            else:
+                indices = range(ex.oc_pool_size)
+            occupied = {getattr(s, "pool_index", -1) for s in alive}
+            for index in indices:
+                if index in occupied:
+                    continue
+                alias = aliases[index % len(aliases)]
+                cfg_path = self._oc_config_path(ex, alias)
+                secret = os.environ.get(alias, "")
+                env_extra = ({"OPENCODE_API_KEY": secret}
+                             if ex.oc_use_builtin_provider and secret else None)
+                try:
+                    srv = await oc_pool.start_oc_server(
+                        ex.oc_serve_exe, cwd=work_dir, config_path=cfg_path, env_extra=env_extra)
+                except Exception as exc:  # noqa: BLE001 调度器继续考虑其他可用 worker
+                    logger.warning("[wb_exec] 起 opencode server 失败: %s", type(exc).__name__)
+                    continue
+                srv.pool_index = index
+                srv.credential_alias = alias
+                alive.append(srv)
+            if credential_alias:
+                return [s for s in alive if getattr(s, "credential_alias", "") == credential_alias]
+            return [s for s in alive if getattr(s, "pool_index", -1) < ex.oc_pool_size]
 
     async def _acquire_oc(self, executor_id: str, work_dir: str,
-                          model: str = "", on_wait: Any = None
+                          model: str = "", on_wait: Any = None, *, credential_alias: str = "",
                           ) -> Optional[GatewayProcess]:
         """取一个 **opencode 槽**（一进程一槽；session 每次委派新建 ⇒ 一卡一目录）。
 
@@ -765,10 +771,10 @@ class ExecutorRegistry:
         ex = cfg.executor(executor_id)
         if ex is None or not ex.oc_serve_exe or ex.oc_pool_size <= 0:
             return None
-        key = (ex.oc_serve_exe.lower(), ex.oc_provider_id, ex.oc_base_url)
         waited = False
         while True:
-            servers = await self._oc_servers(ex, work_dir)
+            servers = (await self._oc_servers(ex, work_dir, credential_alias)
+                       if credential_alias else await self._oc_servers(ex, work_dir))
             if not servers:
                 return None
             target = None
@@ -777,6 +783,8 @@ class ExecutorRegistry:
                     target = s
                     break
             if target is None:
+                if credential_alias:
+                    return None
                 if not waited and on_wait is not None:
                     try:
                         on_wait()
@@ -786,12 +794,20 @@ class ExecutorRegistry:
                 await asyncio.sleep(0.5)
                 continue
             client = oc_client.OcClient(target.base_url)
+            target.busy_session = "<opening>"
             try:
                 sid = await client.create_session(
                     work_dir, permission=oc_client.FULL_ALLOW_PERMISSION)
+            except asyncio.CancelledError:
+                target.busy_session = ""
+                await client.close()
+                raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[wb_exec] 建 opencode session 失败: %s", exc)
+                target.busy_session = ""
                 await client.close()
+                if credential_alias:
+                    return None
                 await asyncio.sleep(0.5)
                 continue
             target.busy_session = sid
@@ -1095,7 +1111,9 @@ class ExecutorRegistry:
                 gw.cli_worker = worker
                 # **★ 验"能干活"**（2026-10-23 20:20）：起得来 ≠ 能调模型。
                 #   探针用**表内免费模型**；探不过就把这个进程扔掉。
-                ok, catalog = await cli_pool.probe_can_work(
+                # 新路由由每次正式请求的选模和回执验证可用性。启动健康检查
+                # 已由 start_cli_worker 完成，不另发可能过期的计费探针。
+                ok, catalog = (True, []) if cfg.quota_routing else await cli_pool.probe_can_work(
                     worker.base_url, ex.cli_probe_model or "hy3")
                 if not ok:
                     logger.warning(

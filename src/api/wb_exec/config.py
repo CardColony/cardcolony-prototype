@@ -51,6 +51,7 @@ class Executor:
     #: 默认开 —— 自己起的 CLI 也会在同一个 ``sessions/`` 目录留登记文件，
     #: 会被优先选中然后必然鉴权失败（实测踩到）。测试可关掉。
     require_desktop_owner: bool = True
+    quota_groups: dict[str, str] = field(default_factory=dict)
     #: **这个版本的桌面端主进程名**（例如国内版 ``WorkBuddy.exe``、
     #: 国际版 ``WorkBuddyAI.exe``）。
     #:
@@ -283,6 +284,8 @@ class ScopeSpec:
 @dataclass(frozen=True)
 class WbExecConfig:
     enabled: bool = False
+    quota_routing: bool = False
+    paid_fallbacks: tuple[str, ...] = ()
     executors: tuple[Executor, ...] = ()
     candidates: tuple[Candidate, ...] = ()
     fallback_models: tuple[str, ...] = ("hy3",)
@@ -299,6 +302,7 @@ class WbExecConfig:
     #:   **份额转移**给它（`picker.set_weight`）⇒ 后续所有卡自动走它。
     guards: Guards = field(default_factory=Guards)
     watchdog: Watchdog = field(default_factory=Watchdog)
+    # 兼容已有配置记录。运行中的委派失败统一报错。
     on_unavailable: str = "fallback_system"
     task: TaskSpec = field(default_factory=TaskSpec)
     scope: ScopeSpec = field(default_factory=ScopeSpec)
@@ -401,6 +405,11 @@ def _parse(raw: dict[str, Any]) -> WbExecConfig:
             sessions_dir=str(e.get("sessions_dir") or ""),
             base_url=str(e.get("base_url") or ""),
             require_desktop_owner=bool(e.get("require_desktop_owner", True)),
+            quota_groups={
+                str(alias): str(group)
+                for alias, group in (e.get("quota_groups") or {}).items()
+                if alias and group
+            },
             desktop_procs=tuple(
                 str(p) for p in (e.get("desktop_procs")
                                  or ("WorkBuddy.exe", "WorkBuddyAI.exe"))
@@ -470,8 +479,11 @@ def _parse(raw: dict[str, Any]) -> WbExecConfig:
     task = raw.get("task") or {}
     on_unavailable = raw.get("on_unavailable") or {}
     scope = raw.get("scope") or {}
+    quota_routing = raw.get("quota_routing") or {}
     return WbExecConfig(
         enabled=bool(raw.get("enabled")),
+        quota_routing=bool(quota_routing.get("enabled")),
+        paid_fallbacks=tuple(str(x) for x in quota_routing.get("paid_fallbacks", ())),
         executors=executors,
         candidates=candidates,
         fallback_models=tuple(str(m) for m in (fb.get("models") or ["hy3"]) if str(m)),

@@ -65,8 +65,6 @@ def test_t10_readonly_whitelist():
         "read_archive",
         # [F19 2026-10-31] memory_expand 展开工具（只读下探）
         "memory_expand",
-        # [wait/list_cards 只读化] wait＝声明等待不改状态；list_cards＝清单只读
-        "wait",
         "list_cards",
     } & set(card_tools.TOOL_REGISTRY)
 
@@ -209,14 +207,16 @@ async def test_e2e_tool_loop_with_slot(work, sandbox, monkeypatch):
 
     # round 5 装配线：零折叠 ⇒ 五轮工具调用/结果全部原样在场、配对完整
     wire5 = captured_wires[-1]
-    roles = [m["role"] for m in wire5]
-    assert roles == ["user"] + ["assistant", "tool"] * 4
+    first_call = next(i for i, m in enumerate(wire5) if m.get("tool_calls"))
+    assert sum(m["role"] == "user" and m["content"] == "端到端轮槽场景提问"
+               for m in wire5[:first_call]) == 1
+    assert [m["role"] for m in wire5[first_call:]] == ["assistant", "tool"] * 4
     assert json.dumps(wire5, ensure_ascii=False).count("【结论】") == 0
     # 轮 1 的调用入参原样（不再是 folded 标记）
-    a1 = wire5[1]
+    a1 = wire5[first_call]
     assert json.loads(a1["tool_calls"][0]["function"]["arguments"]) == \
         {"path": "trading-workspace/big_e2e.txt"}
-    assert wire5[2]["tool_call_id"] == a1["tool_calls"][0]["id"]
+    assert wire5[first_call + 1]["tool_call_id"] == a1["tool_calls"][0]["id"]
 
     # prompt 日志：regions 落盘；fold_ops 键因恒空而**不出现**（空则不同构）
     import glob
@@ -278,6 +278,24 @@ def test_wire_dedup_identical_large_results():
     assert tool_msgs[0]["tool_call_id"] == "call_a"
     assert messages[1]["content"] == big         # call_a 的结果（原样）
     assert messages[3]["content"] == big         # call_b 的结果（原样）
+
+
+def test_wire_keeps_earlier_evidence_until_budget_pressure(monkeypatch):
+    monkeypatch.setenv("WIRE_BUDGET_CHARS", "12000")
+    slot = ToolTurnSlot([], stable_prefix=True)
+    big = "evidence " * 500
+    _big_round(slot, "call_a", big)
+    first_wire = list(_sync_wire(slot))
+    _big_round(slot, "call_b", big)
+    next_wire = _sync_wire(slot)
+    assert next_wire[:len(first_wire)] == first_wire
+    assert "call_a" in next_wire[-1]["content"]
+    assert next_wire[-1]["tool_call_id"] == "call_b"
+
+    monkeypatch.setenv("WIRE_BUDGET_CHARS", "4700")
+    pressured = _sync_wire(slot)
+    assert pressured[-1]["content"] == big
+    assert "call_b" in pressured[1]["content"]
 
 
 def test_wire_single_result_hard_cap():
@@ -347,6 +365,51 @@ def test_long_turn_retires_archived_read_pairs_and_protects_recent_results(monke
     assert sum("原始调用与回执保留在会话" in m.get("content", "") for m in wire) == 1
     assert {"role": "user", "content": "新的回合内输入"} in wire
     assert len(messages) == 17 and messages[1]["content"] == "0" * 5000
+
+
+def test_stable_wire_reuses_compacted_prefix_until_more_space_is_needed(monkeypatch):
+    monkeypatch.setenv("CONTEXT_STABLE_TOOL_BUDGET", "1")
+    monkeypatch.setenv("WIRE_BUDGET_CHARS", "16000")
+    messages = []
+    slot = ToolTurnSlot(messages, stable_prefix=True, readonly_tools=frozenset({"read_card"}))
+    for i in range(9):
+        _big_round(slot, f"read_{i}", chr(65 + i) * 1990)
+        slot.mark_recorded()
+    previous = _sync_wire(slot)
+    assert [m["tool_call_id"] for m in previous if m["role"] == "tool"] == [
+        f"read_{i}" for i in range(2, 9)
+    ]
+
+    _big_round(slot, "read_9", "Z" * 1990)
+    slot.mark_recorded()
+    continued = _sync_wire(slot)
+    assert continued[:-2] == previous
+    assert continued[-1]["content"] == "Z" * 1990
+    assert [c["id"] for m in continued for c in m.get("tool_calls", [])] == [
+        m["tool_call_id"] for m in continued if m["role"] == "tool"
+    ]
+    assert messages[1]["content"] == "A" * 1990
+
+
+def test_stable_wire_retains_settled_results_in_a_mixed_round(monkeypatch):
+    monkeypatch.setenv("CONTEXT_STABLE_TOOL_BUDGET", "1")
+    monkeypatch.setenv("WIRE_BUDGET_CHARS", "12000")
+    monkeypatch.setenv("WIRE_OLD_RESULT_CHARS", "800")
+    messages = []
+    slot = ToolTurnSlot(messages, stable_prefix=True, readonly_tools=frozenset({"read_card"}))
+    for i in range(6):
+        _big_round(slot, f"write_{i}", chr(65 + i) * 2200)
+        messages[-2]["tool_calls"][0]["function"]["name"] = "edit_status"
+        slot.mark_recorded()
+    previous = _sync_wire(slot)
+    assert previous[1]["content"] != messages[1]["content"]
+    assert len(previous) == len(messages)
+
+    _big_round(slot, "new_read", "fresh result")
+    continued = _sync_wire(slot)
+    assert continued[:-2] == previous
+    assert continued[-1]["content"] == "fresh result"
+    assert messages[1]["content"] == "A" * 2200
 
 
 def test_old_unrecorded_and_write_pairs_are_kept_under_pressure(monkeypatch):

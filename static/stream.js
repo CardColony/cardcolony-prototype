@@ -491,7 +491,12 @@ const BOARD_CFG = Object.assign(
           fld("model", d.model), '<span class="mk">WB</span>派发', fmtData(d), "lv3");
       case "wb_exec_model":
         return makeRow(t, "执行体已就位" + fld("executor", d.executor) +
-          fld("model", d.model), '<span class="mk ok">✓</span>就位', fmtData(d), "lv3");
+          fld("model", d.model) + fld("Key 槽", d.credential_alias),
+          '<span class="mk ok">✓</span>就位', fmtData(d), "lv3");
+      case "wb_exec_cost":
+        return makeRow(t, (d.decision === "paid" ? "本轮启用付费兜底" : "免费档返回计费数据") +
+          fld("executor", d.executor) + fld("model", d.model),
+          '<span class="mk">$</span>计费', fmtData(d), "warn");
       case "wb_exec_done":
         return makeRow(t, "执行体完成" + fld("executor", d.executor) +
           fld("model", d.model) + fld("tool_calls", d.tool_calls) +

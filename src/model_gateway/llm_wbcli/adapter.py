@@ -155,7 +155,8 @@ class WbCliAdapter(LlmAdapter):
         # 高得多。模型按 <antml:invoke> 文本块发调用 ⇒
         # 系统侧 text_tool_rescue 解析成真 tool_calls 执行。
         system = str(options.system or "")
-        _tp = tool_protocol_section(options.tools)
+        # WorkBuddy 会拦截遗漏命名空间的内层标签。用独立调用块减少混写。
+        _tp = tool_protocol_section(options.tools, wrap_calls=False)
         if _tp:
             system = f"{system}\n\n{_tp}" if system else _tp
 

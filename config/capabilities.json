@@ -60,7 +60,7 @@
   {
    "code": "read_own_process",
    "name": "看自己的过程",
-   "desc": "读自己影子卡的四节过程记录、已凝练的历史条目，沿锚点把一条记忆展开到逐字原文，以及本轮原地等待（管自己这轮的节拍，不读不写）。",
+   "desc": "读自己影子卡的四节过程记录、已凝练的历史条目，沿锚点把一条记忆展开到逐字原文。",
    "applies_to": [
     "function",
     "card"
@@ -70,8 +70,7 @@
     "tools": [
      "read_shadow",
      "read_memory",
-     "memory_expand",
-     "wait"
+     "memory_expand"
     ],
     "switch": "read"
    }

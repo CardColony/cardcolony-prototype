@@ -1,5 +1,5 @@
 import { coordinationApi as api, renderCardRegion } from "./coordination.js?v=6";
-import { mountPlanBoard } from "./coordination_board.js?v=5";
+import { mountPlanBoard } from "./coordination_board.js?v=6";
 import { initModelBadge } from "./model_picker.js?v=12";
 import { API } from "./api.js?v=57";
 
@@ -31,10 +31,12 @@ function styleBoard() {
     .board-item-edit { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr));
       gap:8px; padding:10px; border-top:1px dashed var(--line); }
     .board-item-edit label { display:grid; gap:3px; font-size:12px; color:var(--dim); }
-    .board-item-edit input, .board-item-edit select { color:var(--text);
+    .board-item-edit input, .board-item-edit select, .board-item-edit textarea { color:var(--text);
       background:var(--panel); border:1px solid var(--line); border-radius:6px;
       padding:5px 7px; font:inherit; }
     .board-wide { grid-column:1/-1; }
+    .board-approach { margin:8px 0; }
+    .board-approach textarea { resize:vertical; }
     .board-edit-actions { grid-column:1/-1; display:flex; gap:8px; }
     .board-empty { color:var(--dim); padding:14px 0; }
     .board-done { margin-top:10px; }

@@ -64,13 +64,13 @@ def test_card_index_reads_only_referenced_documents(monkeypatch):
         conn.set_trace_callback(queries.append)
         monkeypatch.setattr(context_assembler.card_db, "read_sync",
                             lambda _work, read, _default: read(conn))
-        result = context_assembler._load_cards_index("work_x", "current", {"parent"})
+        result = context_assembler._load_cards_index("work_x", {"parent"})
         docs = {card["card_id"]: card["requirements"] for card in result}
-        assert docs == {"current": "", "dependency": "dependency edition",
+        assert docs == {"current": "", "dependency": "",
                         "parent": "parent edition", "unrelated": ""}
         assert "requirements" not in next(q for q in queries if "ORDER BY card_id" in q)
         document_query = next(q for q in queries if "WHERE card_id IN" in q)
-        assert "'dependency'" in document_query and "'parent'" in document_query
+        assert "'dependency'" not in document_query and "'parent'" in document_query
         assert "'unrelated'" not in document_query
 
 
